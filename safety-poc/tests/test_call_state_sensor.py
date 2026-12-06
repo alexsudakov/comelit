@@ -130,13 +130,52 @@ class CallStateIntegrationContractTests(unittest.TestCase):
         self.assertIn("self._call_state_tracker().begin(", self.runtime)
 
     def test_runtime_terminal_state_comes_from_remote_release_markers(self) -> None:
-        for marker in (
-            "R37_REMOTE_RELEASE_OBSERVED=true",
-            "R64_POST_CALL_REMOTE_RELEASE_OBSERVED=true",
-            "R64_TERMINAL_REMOTE_RELEASE_OBSERVED=true",
-        ):
-            self.assertIn(marker, self.runtime)
-        self.assertIn("self._call_state_tracker().remote_release()", self.runtime)
+        import asyncio
+        import types
+
+        tools = str(ROOT / "tests" / "miniapp" / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from optionf_pr1a_replay import _FakeProcess, _load_component_module
+
+        runtime = _load_component_module(str(ROOT), "runtime")
+        events = []
+        hass = types.SimpleNamespace(
+            bus=types.SimpleNamespace(async_fire=lambda kind, data: events.append(kind))
+        )
+
+        def adopted(generation):
+            return [
+                f"P128_RING_ADOPTED={generation}",
+                "V4_RING_OBSERVED=true",
+                "V4_RING_DIRECTION=DEVICE_TO_CLIENT",
+                "V4_RING_KIND=CALL_INIT",
+                "V4_RING_DOOR=entrance",
+                "V4_RING_SOURCE=00000643",
+                "V4_RING_RAW_PAYLOAD_EMITTED=false",
+            ]
+
+        async def run(release):
+            entry = types.SimpleNamespace(
+                async_create_background_task=lambda hass, coro, name: asyncio.create_task(coro)
+            )
+            instance = runtime.ComelitRingRuntime(
+                hass, None, entry=entry, device_uuid="", vip_token="", oauth=None
+            )
+            process = _FakeProcess([
+                *adopted(1), *adopted(2),
+                "R37_REMOTE_RELEASE_OBSERVED=true",
+                "R64_TERMINAL_REMOTE_RELEASE_OBSERVED=true",
+                f"P128_CALL_RELEASED={release}",
+            ])
+            instance._process = process
+            await instance._async_read_output(process)
+            instance._cancel_call_state_timeout()
+            return instance.call_status()["state"]
+
+        self.assertEqual(asyncio.run(run(1)), CALL_STATE_RINGING)
+        self.assertEqual(asyncio.run(run(2)), CALL_STATE_IDLE)
+        self.assertEqual(events.count(runtime.EVENT_RING), 4)
 
     def test_media_close_does_not_end_call_state(self) -> None:
         close_block = self.runtime.split(

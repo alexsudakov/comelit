@@ -32,7 +32,7 @@ from .const import (
 from .door_outcome import door_one_shot_sequence_sent
 from .media_diagnostics import MediaCallDiagnostics
 from .oauth import ComelitOAuthError, ComelitOAuthManager
-from .ring_event import RingEvent, RingObservationError, parse_v4_safe_ring
+from .ring_event import RingObservationError, parse_v4_safe_ring
 from .ring_probe_log import RING_PROBE_OWNER_LISTENER, RingProbeDisclosure
 from .ring_shadow import RingShadowController, RingShadowHook, SHADOW_OWNER_LISTENER
 from .sdp import ComelitSdpError, transform_offer
@@ -708,6 +708,10 @@ def _native_gate() -> None:
         raise ComelitRingRuntimeError("unsupported_native_architecture")
     if not _NATIVE_BINARY.is_file():
         raise ComelitRingRuntimeError("native_binary_missing")
+    # The previous packaged helper autonomously opens RTPC without the P128
+    # reservation file. Refuse to spawn it against this ownership contract.
+    if b"P128_CALL_RELEASED=%u" not in _NATIVE_BINARY.read_bytes():
+        raise ComelitRingRuntimeError("unified_native_build_required")
     if not _NATIVE_LIB.is_dir():
         raise ComelitRingRuntimeError("native_library_dir_missing")
     if not os.access(_NATIVE_BINARY, os.X_OK):
@@ -717,6 +721,36 @@ def _native_gate() -> None:
             raise ComelitRingRuntimeError("native_binary_chmod_failed") from exc
     if not os.access(_NATIVE_BINARY, os.X_OK):
         raise ComelitRingRuntimeError("native_binary_not_executable")
+
+
+class NativeMediaReservation:
+    def __init__(
+        self,
+        process: asyncio.subprocess.Process,
+        generation: int,
+        progress: Callable[[str], None] | None = None,
+    ) -> None:
+        self.process = process
+        self.generation = generation
+        self.progress = progress
+        self.opened = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.inactive = asyncio.Event()
+        self.ready = False
+        self.stopping = False
+        self.released = False
+
+    def revoke_readiness(self) -> None:
+        self.stopping = True
+        self.ready = False
+        self.opened.set()
+        self.inactive.set()
+
+    def finish(self, *, released: bool) -> None:
+        self.revoke_readiness()
+        self.released = released
+        self.progress = None
+        self.finished.set()
 
 
 class ComelitRingRuntime:
@@ -752,6 +786,10 @@ class ComelitRingRuntime:
         self._stop_unconfirmed = False
         self._offer_ready = asyncio.Event()
         self._listener_ready = asyncio.Event()
+        self._preview_control_process: asyncio.subprocess.Process | None = None
+        self._preview_generation = 0
+        self._preview_owner: NativeMediaReservation | None = None
+        self._attached_owner: NativeMediaReservation | None = None
         self._attached_media_busy = asyncio.Event()
         self._attached_media_open = asyncio.Event()
         # Set when a confirmed remote release ends a live call; used only to
@@ -1005,29 +1043,34 @@ class ComelitRingRuntime:
             return synthetic
         return self._ring_media
 
-    async def _async_start_ring_media(self, event: dict[str, object]) -> None:
-        coordinator = self._ring_media_for_event(event)
-        if coordinator is None:
+    async def _async_start_ring_media(
+        self, event: dict[str, object], owner: NativeMediaReservation
+    ) -> None:
+        if owner is not self.attached_media_owner or owner.stopping or owner.finished.is_set():
             return
+        coordinator = self._ring_media_for_event(event)
         try:
-            await coordinator.async_start_for_ring(event)
+            if coordinator is not None and await coordinator.async_start_for_ring(event, owner=owner):
+                return
+        except asyncio.CancelledError:
+            self.request_attached_stop(owner)
+            raise
         except Exception:
             _LOGGER.exception("Failed to schedule Comelit ring media lifecycle")
+        self.request_attached_stop(owner)
 
     async def _async_emit_ring_event(
         self,
         event: dict[str, object],
         *,
         require_media_start: bool = False,
-        start_ring_media: bool = True,
-        begin_call_state: bool = True,
     ) -> dict[str, object]:
         if "event_id" not in event:
             event["event_id"] = str(uuid4())
         if "timestamp" not in event:
             event["timestamp"] = datetime.now(UTC).isoformat()
 
-        if begin_call_state and event.get("synthetic") is not True:
+        if event.get("synthetic") is not True:
             panel = event.get("door")
             event_id = event.get("event_id")
             started_at = event.get("timestamp")
@@ -1055,31 +1098,7 @@ class ComelitRingRuntime:
             started = await coordinator.async_start_for_ring(dict(event))
             if not started:
                 raise ComelitRingRuntimeError("synthetic_ring_media_not_started")
-        elif start_ring_media:
-            self._entry.async_create_background_task(
-                self._hass,
-                self._async_start_ring_media(dict(event)),
-                "comelit ring media scheduler",
-            )
-
         return dict(event)
-
-    async def async_emit_media_owner_ring(self, ring: RingEvent) -> None:
-        """Publish a Ring observed on the media owner's own upstream socket.
-
-        The observation arrives on the media session this process owns, so it
-        goes through the normal publication path.  Ring media is not started
-        (the owner already holds the single upstream session) and call state is
-        untouched (only the listener sees the remote release).
-        """
-        payload: dict[str, object] = {}
-        payload.update(ring.as_dict())
-        await self._async_emit_ring_event(
-            payload, start_ring_media=False, begin_call_state=False
-        )
-        # Two identical Ring payloads can be two different calls, so the status
-        # is refreshed on every publication instead of being deduplicated.
-        self._notify_status()
 
     async def async_simulate_entrance_ring(self) -> dict[str, object]:
         """Emit one synthetic entrance ring and start the normal media lifecycle."""
@@ -1828,6 +1847,14 @@ class ComelitRingRuntime:
                     pass
 
     async def async_wait_attached_media_open(self, timeout: float = 15.0) -> bool:
+        owner = self.attached_media_owner
+        if owner is not None:
+            if not owner.opened.is_set():
+                try:
+                    await asyncio.wait_for(owner.opened.wait(), timeout=timeout)
+                except TimeoutError:
+                    return False
+            return owner is self.attached_media_owner and owner.ready
         if self.attached_media_open:
             return True
         task = self._task
@@ -1852,12 +1879,15 @@ class ComelitRingRuntime:
 
     async def async_wait_attached_media_closed(self, timeout: float) -> bool:
         """Wait for the remote/native attached media channel to close."""
-        if not self.attached_media_open:
+        owner = self.attached_media_owner
+        if owner is not None:
+            return await self._async_wait_media_terminal(owner, timeout)
+        if not self.attached_media_busy:
             return True
 
         task = self._task
         if task is None or task.done():
-            return not self.attached_media_open
+            return False
 
         closed_wait = asyncio.create_task(self._attached_media_closed.wait())
         try:
@@ -1875,41 +1905,144 @@ class ComelitRingRuntime:
                 except asyncio.CancelledError:
                     pass
 
-    async def async_stop_attached_media(self, timeout: float = 10.0) -> bool:
-        if not self.attached_media_open and not self.attached_media_busy:
-            return True
+    @property
+    def attached_media_owner(self) -> NativeMediaReservation | None:
+        return getattr(self, "_attached_owner", None)
 
-        process = self._process
-        task = self._task
+    def _send_media_command(self, owner: NativeMediaReservation, action: str) -> bool:
+        process = owner.process
         if (
-            process is None
+            process is not self._process
+            or process is not self._preview_control_process
             or process.returncode is not None
-            or task is None
-            or task.done()
+            or process.stdin is None
+            or process.stdin.is_closing()
         ):
             return False
-
-        self._attached_media_closed.clear()
         try:
-            os.kill(process.pid, signal.SIGUSR2)
-        except ProcessLookupError:
+            process.stdin.write(f"{action} {owner.generation}\n".encode("ascii"))
+        except (BrokenPipeError, ConnectionResetError):
             return False
+        return True
 
-        closed_wait = asyncio.create_task(self._attached_media_closed.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {closed_wait, task},
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            return closed_wait in done and closed_wait.result()
-        finally:
-            if not closed_wait.done():
-                closed_wait.cancel()
-                try:
-                    await closed_wait
-                except asyncio.CancelledError:
-                    pass
+    def request_preview(self, progress: Callable[[str], None]) -> NativeMediaReservation:
+        process = self._process
+        if (
+            process is None or process is not self._preview_control_process
+            or not self.listener_ready or self._stopping
+        ):
+            raise ComelitRingRuntimeError("listener_preview_not_ready")
+        current = self._preview_owner
+        if current is not None and current.process is process and not current.released:
+            raise ComelitRingRuntimeError("media_teardown_not_confirmed")
+
+        self._preview_generation += 1
+        owner = NativeMediaReservation(process, self._preview_generation, progress)
+        self._preview_owner = owner
+        if not self._send_media_command(owner, "open"):
+            owner.finish(released=False)
+            raise ComelitRingRuntimeError("listener_preview_not_ready")
+        return owner
+
+    async def async_stop_preview(self, owner: NativeMediaReservation) -> bool:
+        if (
+            owner is self._preview_owner and not owner.finished.is_set() and not owner.stopping
+        ):
+            owner.revoke_readiness()
+            if not self._send_media_command(owner, "stop"):
+                return False
+        return await self._async_wait_media_terminal(owner, timeout=16.0)
+
+    @staticmethod
+    async def _async_wait_media_terminal(owner: NativeMediaReservation, timeout: float) -> bool:
+        if not owner.finished.is_set():
+            try:
+                await asyncio.wait_for(owner.finished.wait(), timeout=timeout)
+            except TimeoutError:
+                return False
+        return owner.released
+
+    async def async_stop_attached_media(
+        self, timeout: float = 10.0, *, owner: NativeMediaReservation | None = None,
+    ) -> bool:
+        if owner is None:
+            return not self.attached_media_busy
+        if not self.request_attached_stop(owner):
+            return False
+        return await self._async_wait_media_terminal(owner, timeout)
+
+    def request_attached_stop(self, owner: NativeMediaReservation) -> bool:
+        if (
+            owner is self._attached_owner and not owner.finished.is_set() and not owner.stopping
+        ):
+            owner.revoke_readiness()
+            self._attached_media_open.clear()
+            self._notify_status()
+            return self._send_media_command(owner, "attached-stop")
+        return True
+
+    def _observe_media_control(self, process: asyncio.subprocess.Process, line: str) -> None:
+        if process is not getattr(self, "_process", None):
+            return
+        if line == "P128_CONTROL_READY=true":
+            self._preview_control_process = process
+        if process is not getattr(self, "_preview_control_process", None):
+            return
+
+        key, _, value = line.partition("=")
+        if key == "P128_PREVIEW":
+            generation, _, state = value.partition(" ")
+            owner = self._preview_owner
+            if (
+                owner is None or owner.process is not process
+                or generation != str(owner.generation) or owner.finished.is_set()
+            ):
+                return
+            if state == "active" and not owner.stopping:
+                owner.ready = True
+                if owner.progress is not None:
+                    owner.progress("P80_MEDIA_ACTIVE=true")
+                owner.opened.set()
+            elif state == "stopping":
+                owner.revoke_readiness()
+            elif state in {"released", "rejected", "uncertain"}:
+                owner.finish(released=state != "uncertain")
+        elif key == "P128_ATTACHED_OWNER":
+            current = self.attached_media_owner
+            if value.isascii() and value.isdecimal() and 0 < len(value) <= 10 and (
+                current is None or current.process is not process
+                or (current.released and int(value) > current.generation)
+            ):
+                self._attached_owner = NativeMediaReservation(process, int(value))
+                self._attached_media_busy.set()
+                self._attached_media_open.clear()
+                self._attached_media_closed.clear()
+        elif key in {"P128_ATTACHED_ACTIVE", "P128_ATTACHED_STOPPING", "P128_ATTACHED_TERMINAL"}:
+            owner = self._attached_owner
+            if (
+                owner is None or owner.process is not process or owner.finished.is_set()
+                or value != str(owner.generation)
+            ):
+                return
+            if key == "P128_ATTACHED_ACTIVE":
+                if not owner.stopping:
+                    owner.ready = True
+                    owner.opened.set()
+                    self._attached_call_handoff = False
+                    self._attached_media_open.set()
+                    self._notify_status()
+                return
+            owner.revoke_readiness()
+            self._attached_media_open.clear()
+            if key == "P128_ATTACHED_TERMINAL":
+                owner.finish(released=True)
+                self._attached_media_busy.clear()
+                self._attached_media_closed.set()
+            self._notify_status()
+        elif key.startswith("P80_"):
+            owner = self._preview_owner
+            if owner is not None and owner.process is process and owner.ready and owner.progress:
+                owner.progress(line)
 
     async def async_stop(self) -> None:
         self._stopping = True
@@ -2220,9 +2353,13 @@ class ComelitRingRuntime:
         )
 
         child_env = _native_child_env()
+        child_env["COMELIT_MEDIA_RESERVATION"] = self._hass.config.path(
+            ".storage", "comelit.media-reservation"
+        )
 
         process = await asyncio.create_subprocess_exec(
             str(_NATIVE_BINARY),
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=child_env,
@@ -2327,6 +2464,11 @@ class ComelitRingRuntime:
                 self._capture_native_failure(rc)
                 raise ComelitRingRuntimeError(f"native_exit:{rc}")
         finally:
+            if getattr(self, "_preview_control_process", None) is process:
+                self._preview_control_process = None
+                for owner in (self._preview_owner, self._attached_owner):
+                    if owner is not None and owner.process is process and not owner.finished.is_set():
+                        owner.finish(released=False)
             if process.returncode is None:
                 stopped = await self._async_stop_native_process(process)
                 if not stopped:
@@ -2349,39 +2491,67 @@ class ComelitRingRuntime:
         if not hasattr(self, "_shadow_hook"):
             self._shadow_hook = RingShadowHook(None, SHADOW_OWNER_LISTENER)
         shadow_previous_line: str | None = None
+        ring_generation = 0
+        dispatched_generation = 0
+        scoped_ring = False
+        pending_ring: dict[str, object] | None = None
         while True:
             raw = await process.stdout.readline()
             if not raw:
                 self._shadow_hook.observe_line(shadow_previous_line)
                 return
             line = raw.decode("utf-8", errors="replace").strip()
+            current_process = getattr(self, "_process", None)
+            if current_process is not None and current_process is not process:
+                return
             if shadow_previous_line is not None:
                 self._shadow_hook.observe_line(shadow_previous_line)
             shadow_previous_line = line
+            old_owner = self.attached_media_owner
+            self._observe_media_control(process, line)
+            owner = self.attached_media_owner
+            if (
+                pending_ring is not None and owner is not None and owner is not old_owner
+                and owner.generation == dispatched_generation
+            ):
+                self._entry.async_create_background_task(
+                    self._hass,
+                    self._async_start_ring_media(pending_ring, owner),
+                    "comelit ring media scheduler",
+                )
+                pending_ring = None
+            if line == "P128_CONTROL_READY=true":
+                scoped_ring = True
+            if line.startswith("P128_RING_ADOPTED="):
+                scoped_ring = True
+                value = line.partition("=")[2]
+                ring_generation = 0
+                if value.isascii() and value.isdecimal() and len(value) <= 10:
+                    ring_generation = int(value)
+                    if ring_generation > dispatched_generation:
+                        pending_ring = None
+                self._ring_lines.clear()
             self._remember_native_marker(line)
             self._media_diagnostics.observe_line(line)
             self._observe_canary_log_marker(line)
             self._observe_door_log_marker(line)
             self._record_r64_snapshot_marker(line)
             self._record_post_call_transport_marker(line)
-            if line in {
-                "R37_REMOTE_RELEASE_OBSERVED=true",
-                "R64_POST_CALL_REMOTE_RELEASE_OBSERVED=true",
-                "R64_TERMINAL_REMOTE_RELEASE_OBSERVED=true",
-            }:
+            if (
+                scoped_ring and dispatched_generation
+                and line == f"P128_CALL_RELEASED={dispatched_generation}"
+            ):
+                pending_ring = None
                 self._cancel_call_state_timeout()
-                # A confirmed remote release ends the call-bound attached media
-                # channel even when the native CLOSED marker never arrives, so a
-                # stale attached resource is no longer selectable.  busy stays
-                # set until the channel is confirmed closed: clearing it early
-                # would let a second owner start while the native side may still
-                # hold the channel.
-                self._attached_media_open.clear()
-                was_live = self._call_state_tracker().active
                 if self._call_state_tracker().remote_release():
-                    self._notify_status()
-                if was_live:
                     self._attached_call_handoff = True
+                    self._notify_status()
+            elif (
+                not scoped_ring and line == "R37_REMOTE_RELEASE_OBSERVED=true"
+            ):
+                # Legacy diagnostic reader fixtures have no call attribution.
+                self._attached_media_open.clear()
+                self._attached_call_handoff = self._call_state_tracker().active
             if (
                 line == "R64_POST_CALL_SNAPSHOT=true"
                 or line == "P116_NATIVE_EXIT_INTENTIONAL_STOP=true"
@@ -2401,11 +2571,20 @@ class ComelitRingRuntime:
                 continue
 
             if line == "R42_MEDIA_CHANNEL_ALLOCATED=true":
-                self._attached_media_busy.set()
+                if getattr(self, "_preview_control_process", None) is not process:
+                    self._attached_media_busy.set()
                 _LOGGER.info("Comelit attached inbound media channel allocated")
                 continue
 
             if line == "R42_ATTACHED_MEDIA_ACTIVE=true":
+                if getattr(self, "_preview_control_process", None) is process:
+                    continue
+                owner = self.attached_media_owner
+                if owner is not None:
+                    if owner.process is not process or owner.stopping or owner.finished.is_set():
+                        continue
+                    owner.ready = True
+                    owner.opened.set()
                 self._attached_call_handoff = False
                 self._attached_media_busy.set()
                 self._attached_media_closed.clear()
@@ -2415,11 +2594,12 @@ class ComelitRingRuntime:
                 continue
 
             if line == "R42_MEDIA_CHANNEL_CLOSED=true":
-                self._attached_media_busy.clear()
-                self._attached_media_open.clear()
-                self._attached_media_closed.set()
-                self._notify_status()
-                _LOGGER.info("Comelit attached inbound media CLOSED")
+                if self.attached_media_owner is None:
+                    self._attached_media_busy.clear()
+                    self._attached_media_open.clear()
+                    self._attached_media_closed.set()
+                    self._notify_status()
+                    _LOGGER.info("Comelit attached inbound media CLOSED")
                 continue
 
             if line.startswith("V4_DOOR_REJECT_STAGE="):
@@ -2531,10 +2711,13 @@ class ComelitRingRuntime:
                 )
                 continue
 
-            if ring is None:
+            if ring is None or (scoped_ring and ring_generation <= dispatched_generation):
                 continue
             event = ring.as_dict()
-            await self._async_emit_ring_event(event)
+            emitted = await self._async_emit_ring_event(event)
+            if scoped_ring:
+                dispatched_generation = ring_generation
+                pending_ring = emitted
             _LOGGER.warning(
                 "Comelit ring event emitted: door=%s source=%s",
                 ring.door,

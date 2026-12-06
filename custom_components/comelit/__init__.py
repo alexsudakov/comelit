@@ -263,13 +263,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             vip_token=vip_token,
             oauth=oauth,
             ring_shadow=shadow_controller,
+            runtime=runtime,
         )
         media_transports = domain_data.setdefault(DATA_MEDIA_TRANSPORTS, {})
         media_transports[entry.entry_id] = media_transport
-        # Camera state attributes are calculated on the HA event loop.
-        # Perform file stat/hash for native identity in the executor first.
         await media_transport.async_prepare_native_identity_diagnostics()
-
 
         media_manager = ComelitMediaSessionManager(
             supervisor,
@@ -278,22 +276,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass, coro, name
             ),
             ring_shadow=shadow_controller,
+            requires_listener_pause=False,
             diagnostic_status_notify=getattr(
                 supervisor, "notify_diagnostic_status", None
             ),
         )
         media_sessions = domain_data.setdefault(DATA_MEDIA_SESSIONS, {})
         media_sessions[entry.entry_id] = media_manager
-
-        # The sink is called from the media session's own stdout reader, so a
-        # publication exists only while that session owns the stream.  That is
-        # the ownership window: no separate phase gate is added, because the
-        # call is announced while teardown may already be in flight.
-        set_ring_sink = getattr(media_transport, "set_ring_event_sink", None)
-        if callable(set_ring_sink):
-            set_ring_sink(runtime.async_emit_media_owner_ring)
-        else:
-            _LOGGER.warning("Comelit media-owner ring sink is unavailable")
 
         attached_transport = ComelitAttachedRingMediaTransport(runtime)
         attached_transports = domain_data.setdefault(
@@ -302,9 +291,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         attached_transports[entry.entry_id] = attached_transport
 
         attached_session = ComelitAttachedRingMediaSession(attached_transport)
-        attached_session.set_stop_failure_recovery(
-            supervisor.async_recover_attached_media_stop_failure
-        )
         attached_sessions = domain_data.setdefault(DATA_ATTACHED_MEDIA_SESSIONS, {})
         attached_sessions[entry.entry_id] = attached_session
 

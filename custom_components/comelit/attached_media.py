@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import time
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from .h264_recovery import H264RecoveryRtpShim
 from .media_transport import (
@@ -14,6 +14,9 @@ from .media_transport import (
     MEDIA_VIDEO_MINIAPP_RTP_PORT,
     MEDIA_VIDEO_RTP_PORT,
 )
+
+if TYPE_CHECKING:
+    from .runtime import NativeMediaReservation
 
 _LOGGER = logging.getLogger(__name__)
 _ATTACHED_RUN_DIR = Path("/run/comelit-p2p")
@@ -60,11 +63,18 @@ class AttachedRingRuntime(Protocol):
     @property
     def attached_media_open(self) -> bool: ...
 
+    @property
+    def attached_media_owner(self) -> NativeMediaReservation | None: ...
+
     async def async_wait_attached_media_open(self, timeout: float) -> bool: ...
 
     async def async_wait_attached_media_closed(self, timeout: float) -> bool: ...
 
-    async def async_stop_attached_media(self, timeout: float) -> bool: ...
+    def request_attached_stop(self, owner: NativeMediaReservation) -> bool: ...
+
+    async def async_stop_attached_media(
+        self, timeout: float, *, owner: NativeMediaReservation | None = None
+    ) -> bool: ...
 
 
 class ComelitAttachedMediaError(RuntimeError):
@@ -144,6 +154,7 @@ class ComelitAttachedRingMediaTransport:
         self._runtime = runtime
         self._udp_listener_probe = udp_listener_probe or _udp_listener_bound
         self._active = False
+        self._owner: NativeMediaReservation | None = None
         self._video_recovery_shim: H264RecoveryRtpShim | None = None
         self._lock = asyncio.Lock()
         self._last_error: str | None = None
@@ -155,7 +166,12 @@ class ComelitAttachedRingMediaTransport:
             self._active
             and self._runtime.running
             and self._runtime.attached_media_open
+            and (self._owner is None or self._owner.ready)
         )
+
+    @property
+    def owner(self) -> NativeMediaReservation | None:
+        return self._owner
 
     @property
     def local_sdp_path(self) -> Path:
@@ -216,15 +232,26 @@ class ComelitAttachedRingMediaTransport:
             "attached_video_last_error": recovery.last_error,
         }
 
-    async def async_start(self, panel: str) -> None:
+    async def async_start(
+        self, panel: str, *, owner: NativeMediaReservation | None = None
+    ) -> None:
         if panel != "entrance":
             raise ComelitAttachedMediaError("unsupported_attached_media_panel")
 
         async with self._lock:
             if self.active:
+                if owner is not None and owner is not self._owner:
+                    raise ComelitAttachedMediaError("attached_media_state_mismatch")
                 return
             if not self._runtime.running or not self._runtime.listener_ready:
                 raise ComelitAttachedMediaError("listener_not_ready")
+            if owner is None and hasattr(self._runtime, "attached_media_owner"):
+                raise ComelitAttachedMediaError("attached_media_not_active")
+            if owner is not None and (
+                owner is not self._runtime.attached_media_owner
+                or owner.stopping or owner.finished.is_set()
+            ):
+                raise ComelitAttachedMediaError("attached_media_open_not_confirmed")
 
             self._last_error = None
             self._last_video_observability = {}
@@ -241,14 +268,27 @@ class ComelitAttachedRingMediaTransport:
                 await shim.async_start()
                 await asyncio.to_thread(_write_local_sdps)
                 _LOGGER.info("attached_rtp_fanout_started")
-                if not await self._runtime.async_wait_attached_media_open(
-                    _ATTACHED_MEDIA_OPEN_TIMEOUT_SECONDS
-                ):
+                if owner is None:
+                    ready = await self._runtime.async_wait_attached_media_open(
+                        _ATTACHED_MEDIA_OPEN_TIMEOUT_SECONDS
+                    )
+                else:
+                    try:
+                        await asyncio.wait_for(
+                            owner.opened.wait(), _ATTACHED_MEDIA_OPEN_TIMEOUT_SECONDS
+                        )
+                    except TimeoutError:
+                        pass
+                    ready = owner.ready and owner is self._runtime.attached_media_owner
+                if not ready:
                     raise ComelitAttachedMediaError(
                         "attached_media_open_not_confirmed"
                     )
-            except Exception as exc:
+                self._owner = owner
+            except (Exception, asyncio.CancelledError) as exc:
                 self._last_error = str(exc)
+                if owner is not None:
+                    self._runtime.request_attached_stop(owner)
                 await shim.async_stop()
                 await asyncio.to_thread(_remove_local_sdps)
                 raise
@@ -291,27 +331,37 @@ class ComelitAttachedRingMediaTransport:
 
     async def async_wait_inactive(self, timeout: float) -> bool:
         """Wait until the remote/native attached media channel closes."""
-        if not self.active:
-            return True
+        owner = self._owner
+        if owner is not None:
+            try:
+                await asyncio.wait_for(owner.finished.wait(), timeout)
+            except TimeoutError:
+                return False
+            return owner.released
         return await self._runtime.async_wait_attached_media_closed(timeout)
 
     async def async_stop(self) -> None:
         async with self._lock:
             stop_error: Exception | None = None
-            # A confirmed release clears attached_media_open before the native
-            # side reports the channel closed; the stop still has to be sent.
-            if self._runtime.attached_media_open or getattr(
-                self._runtime, "attached_media_busy", False
+            owner = self._owner
+            if owner is not None or (
+                not hasattr(self._runtime, "attached_media_owner")
+                and (self._runtime.attached_media_open or getattr(self._runtime, "attached_media_busy", False))
             ):
                 try:
-                    stopped = await self._runtime.async_stop_attached_media(
-                        _ATTACHED_MEDIA_STOP_TIMEOUT_SECONDS
-                    )
+                    if owner is None:
+                        stopped = await self._runtime.async_stop_attached_media(
+                            _ATTACHED_MEDIA_STOP_TIMEOUT_SECONDS
+                        )
+                    else:
+                        stopped = await self._runtime.async_stop_attached_media(
+                            _ATTACHED_MEDIA_STOP_TIMEOUT_SECONDS, owner=owner
+                        )
                     if not stopped:
                         stop_error = ComelitAttachedMediaError(
                             "attached_media_stop_not_confirmed"
                         )
-                except Exception as exc:
+                except (Exception, asyncio.CancelledError) as exc:
                     stop_error = exc
 
             shim = self._video_recovery_shim
@@ -328,6 +378,7 @@ class ComelitAttachedRingMediaTransport:
             if shim is not None:
                 await shim.async_stop()
             await asyncio.to_thread(_remove_local_sdps)
+            self._owner = None
 
             if stop_error is not None:
                 self._last_error = str(stop_error)
@@ -395,7 +446,8 @@ class ComelitAttachedRingMediaSession:
             await recovery()
 
     async def async_acquire(
-        self, *, panel: str, reason: str, require_active: bool = False
+        self, *, panel: str, reason: str, require_active: bool = False,
+        owner: NativeMediaReservation | None = None,
     ) -> dict[str, object]:
         if panel != "entrance":
             raise ComelitAttachedMediaError("unsupported_attached_media_panel")
@@ -415,6 +467,8 @@ class ComelitAttachedRingMediaSession:
             ):
                 raise ComelitAttachedMediaError("attached_media_not_active")
             if self.active:
+                if owner is not None:
+                    raise ComelitAttachedMediaError("attached_media_state_mismatch")
                 self._leases[reason] = self._leases.get(reason, 0) + 1
                 if reason == "miniapp_attached_view":
                     _LOGGER.info("miniapp_attached_lease_acquired")
@@ -426,7 +480,14 @@ class ComelitAttachedRingMediaSession:
             self._leases = {reason: 1}
             self._last_error = None
             try:
-                await self._transport.async_start(panel)
+                if owner is None:
+                    await self._transport.async_start(panel)
+                else:
+                    await self._transport.async_start(panel, owner=owner)
+            except asyncio.CancelledError:
+                self._panel = None
+                self._leases.clear()
+                raise
             except ComelitAttachedMediaError as exc:
                 # Preserve the transport's bounded machine-readable reason.
                 # Wrapping it as start_failed:<ExcType> destroys the exact
@@ -454,15 +515,17 @@ class ComelitAttachedRingMediaSession:
 
     async def async_wait_inactive(self, timeout: float) -> bool:
         """Wait for the authoritative inbound call media lifetime to end."""
-        if not self.active:
-            return True
         return await self._transport.async_wait_inactive(timeout)
 
-    async def async_force_stop(self, *, reason: str) -> dict[str, object]:
+    async def async_force_stop(
+        self, *, reason: str, owner: NativeMediaReservation | None = None
+    ) -> dict[str, object]:
         """Force the bounded attached-media lifecycle closed, clearing all leases."""
         if not reason or len(reason) > 64:
             raise ComelitAttachedMediaError("invalid_attached_media_reason")
         async with self._lock:
+            if owner is not None and owner is not self._transport.owner:
+                return self.status()
             self._leases.clear()
             try:
                 await self._transport.async_stop()
@@ -477,8 +540,12 @@ class ComelitAttachedRingMediaSession:
             self._panel = None
             return self.status()
 
-    async def async_release(self, *, reason: str) -> dict[str, object]:
+    async def async_release(
+        self, *, reason: str, owner: NativeMediaReservation | None = None
+    ) -> dict[str, object]:
         async with self._lock:
+            if owner is not None and owner is not self._transport.owner:
+                return self.status()
             count = self._leases.get(reason, 0)
             if count <= 1:
                 self._leases.pop(reason, None)

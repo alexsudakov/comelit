@@ -405,13 +405,29 @@ class FailingStopTransport:
 
 
 def test_failed_release_closes_admission() -> None:
-    """A failed ordinary release must also close media admission."""
+    """Only late terminal evidence reopens the persistent transport's admission."""
 
-    async def run() -> None:
+    class PreviewTransport(FailingStopTransport):
+        preview_teardown_confirmed = False
+
+        async def async_start(self, panel):
+            if self.preview_teardown_confirmed:
+                self.active = True
+            else:
+                await super().async_start(panel)
+
+        async def async_stop(self):
+            self.active = False
+            if not self.preview_teardown_confirmed:
+                await super().async_stop()
+
+    async def run(*, unified: bool) -> None:
         media = _load_component_module(str(ROOT), "media_session")
         listener = Listener()
-        transport = FailingStopTransport()
-        manager = media.ComelitMediaSessionManager(listener, transport)
+        transport = PreviewTransport() if unified else FailingStopTransport()
+        manager = media.ComelitMediaSessionManager(
+            listener, transport, requires_listener_pause=not unified
+        )
 
         await manager.async_acquire(panel="entrance", reason="camera")
         assert manager.phase == media.MEDIA_PHASE_ACTIVE
@@ -425,8 +441,16 @@ def test_failed_release_closes_admission() -> None:
             assert str(exc) == "media_teardown_unconfirmed"
         else:
             raise AssertionError("admission must be closed after a failed release")
+        if unified:
+            assert transport.stop_called == 1
+            transport.preview_teardown_confirmed = True
+            await manager.async_acquire(panel="entrance", reason="camera")
+            assert manager.phase == media.MEDIA_PHASE_ACTIVE
+            await manager.async_release(reason="camera")
+            assert manager.phase == media.MEDIA_PHASE_INACTIVE
 
-    asyncio.run(run())
+    asyncio.run(run(unified=False))
+    asyncio.run(run(unified=True))
 
 
 def test_failed_unload_is_not_reported_as_success() -> None:

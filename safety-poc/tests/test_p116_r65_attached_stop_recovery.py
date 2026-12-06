@@ -444,14 +444,16 @@ class AttachedStopRecoveryContracts(unittest.TestCase):
         self.assertIn("runtime_stop_not_confirmed", recovery)
         self.assertIn("self._attached_stop_recovery_required = False", recovery)
 
-    def test_recovery_is_wired_from_exact_attached_stop_not_confirmed_failure(self) -> None:
+    def test_unified_transport_keeps_listener_running_after_unconfirmed_stop(self) -> None:
         self.assertIn("set_stop_failure_recovery", self.attached)
         self.assertIn("attached_media_stop_not_confirmed", self.attached)
         self.assertIn("await self._async_recover_stop_not_confirmed()", self.attached)
-        self.assertIn(
+        self.assertNotIn(
             "supervisor.async_recover_attached_media_stop_failure",
             self.init,
         )
+        self.assertIn("async_stop_attached_media(", self.attached)
+        self.assertIn("owner=owner", self.attached)
 
     def test_runtime_reset_remains_the_only_attached_flag_cleanup_on_recycle(self) -> None:
         transport_stop = self.attached.split("async def async_stop", 1)[1].split(

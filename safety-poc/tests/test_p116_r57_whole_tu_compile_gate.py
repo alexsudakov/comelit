@@ -210,6 +210,19 @@ class P116R57WholeTuCompileGateTests(unittest.TestCase):
             with self.subTest(diagnostic=diagnostic):
                 self.assertNotIn(diagnostic, result.stderr)
 
+    def test_unified_transport_harness_translation_unit_compiles(self) -> None:
+        self.require_cc()
+
+        import entrance_p128_unified_transport_transform as p128
+
+        harness = (STUB_INCLUDE.parent / "p128_unified_transport_harness.c").read_text(
+            encoding="utf-8"
+        )
+        include = '#include "comelit-v4.c"'
+        self.assertIn(include, harness)
+        result = compile_whole_tu(harness.replace(include, p128.transform(self.source), 1))
+        self.assertEqual(result.returncode, 0, result.stderr[-6500:])
+
     def test_gate_catches_the_original_declaration_order_defect(self) -> None:
         """Negative control: the pre-fix ordering must FAIL this gate."""
         self.require_cc()

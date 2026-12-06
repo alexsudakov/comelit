@@ -1,0 +1,47 @@
+P128 SOURCE+BINARY CANDIDATE PROVENANCE
+=======================================
+
+produced_by=operator_controlled_build_not_developer
+developer_task=t_91640ef8
+developer_run=316
+developer_candidate_tree=226624a17dd2f4db2fa0d3ba5a064ede457bcccc
+developer_tracked_diff_sha256=51e1b16be81ffda4a380490cf0872ad951916b29201b7d722bb6edb152d635cb
+base_sha=22b3fddac0089a3e1ac8b717e2c2f70882b5b891
+
+builder=safety-poc/research/media/v1/build_p128_unified_transport.sh
+builder_sha256=4f5560676e4177dc14dd1b23b5db944938862a11e4d1223d856ecc78ea1d0bf6
+build_info=safety-poc/research/media/v1/P128_BUILD_INFO.txt
+alpine_image_id=sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
+apk_closure=/home/hermes/musl-apk-closure-p80
+apk_manifest_sha256=6da07d55894e45dab3be425b90761ea88c121dbfe89871743ef16212b3c85cc1
+compiler=cc (Alpine 15.2.0) 15.2.0
+interpreter=/lib/ld-musl-x86_64.so.1
+needed=libc.musl-x86_64.so.1,libglib-2.0.so.0,libgobject-2.0.so.0,libnice.so.10
+
+generated_source_sha256=ffe38dfbb4bbe7a0cc0da0eb647a6df6906aa96b22f03f33e62b2bcc4343fda2
+native_binary_sha256=3c8310cd24f111b9d22b43d7a6200d7d10ac2e354664323ef5d37501fff30061
+build_a_sha256=3c8310cd24f111b9d22b43d7a6200d7d10ac2e354664323ef5d37501fff30061
+build_b_sha256=3c8310cd24f111b9d22b43d7a6200d7d10ac2e354664323ef5d37501fff30061
+harness_sha256=9ab84001ee33dd590306df1859a7d8af0170c77c50b40c8cb4f7ef06fa0bc978
+reproducible_a_b_cmp=PASS
+harness_modes=PASS attached,default,reconnect
+readelf_interpreter=PASS
+readelf_needed=PASS
+glibc_symbols=absent
+
+corrections_vs_developer_candidate:
+  - file=safety-poc/research/media/v1/build_p128_unified_transport.sh
+    change=add --security-opt apparmor=unconfined to both docker run invocations
+    reason=host daemon cannot read /sys/kernel/security/apparmor/profiles; every existing ct122 builder already passes this flag; no isolation or network change (--network none retained)
+  - file=safety-poc/tests/native/p128_unified_transport_harness.c
+    change=include <sys/socket.h> and declare harness_socket/harness_sendto before including comelit-v4.c
+    reason=fortify/glib include order made the macro-renamed sendto undeclared under Alpine 15.2.0; harness-only fix, generated listener source unchanged
+  - file=safety-poc/tests/test_issue319_media_owner_call_adapter.py
+    change=current packaged comelit-v4 pin updated to the built binary
+    reason=binary identity gate
+  - file=safety-poc/tests/test_p116_r60_post_call_fast_recovery.py
+    change=prefer P128_BUILD_INFO.txt as the current binary identity metadata
+    reason=latest shipped build provenance follows the existing R63..R68 pattern
+
+production_python_behavior_changed=false
+production_native_source_changed=false

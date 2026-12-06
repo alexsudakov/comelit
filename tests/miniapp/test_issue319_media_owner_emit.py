@@ -1,10 +1,11 @@
-"""Issue #319: the media owner publishes without taking over the lifecycle."""
+"""Issue #319 Ring dispatch and owner-bound media lifecycle."""
 
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
 import sys
+import time
 import types
 
 
@@ -14,93 +15,6 @@ from optionf_pr1a_replay import _FakeProcess, _load_component_module, _media_ins
 
 
 runtime_mod = _load_component_module(str(ROOT), "runtime")
-RingEvent = runtime_mod.RingEvent
-
-
-class _Stub:
-    def __init__(self) -> None:
-        self.calls: list[tuple[dict, bool, bool]] = []
-        self.fired: list[dict] = []
-        self.media_starts = 0
-        self.call_states = 0
-        self.notifies = 0
-        self._last_published_ring = None
-        self._last_ring_event = None
-        self._hass = types.SimpleNamespace(
-            bus=types.SimpleNamespace(async_fire=self._fire)
-        )
-        self._entry = types.SimpleNamespace(
-            async_create_background_task=self._background_task
-        )
-        self._async_emit_ring_event = types.MethodType(
-            runtime_mod.ComelitRingRuntime._async_emit_ring_event, self
-        )
-
-    def _background_task(self, hass, coro, name):
-        self.media_starts += 1
-        coro.close()
-        return None
-
-    def _fire(self, event_type, payload):
-        self.fired.append({"type": event_type, "payload": dict(payload)})
-
-    def _call_state_tracker(self):
-        def begin(**kwargs):
-            self.call_states += 1
-            return False
-
-        return types.SimpleNamespace(begin=begin)
-
-    def _schedule_call_state_timeout(self, event_id):
-        return None
-
-    def _notify_status(self):
-        self.notifies += 1
-
-    def _ring_media_for_event(self, event):
-        return None
-
-
-def _ring() -> "RingEvent":
-    return RingEvent(
-        direction="DEVICE_TO_CLIENT",
-        kind="CALL_INIT",
-        door="entrance",
-        source="00000643",
-    )
-
-
-def _emit(stub) -> None:
-    asyncio.run(
-        runtime_mod.ComelitRingRuntime.async_emit_media_owner_ring(stub, _ring())
-    )
-
-
-def test_media_owner_publishes_one_event_per_observation():
-    stub = _Stub()
-    _emit(stub)
-    assert len(stub.fired) == 1
-    assert stub.fired[0]["payload"]["door"] == "entrance"
-
-
-def test_media_owner_does_not_start_ring_media_or_call_state():
-    stub = _Stub()
-    _emit(stub)
-    assert stub.media_starts == 0
-    assert stub.call_states == 0
-
-
-def test_media_owner_keeps_the_standard_payload():
-    stub = _Stub()
-    _emit(stub)
-    payload = stub.fired[0]["payload"]
-    assert payload["kind"] == "CALL_INIT"
-    assert payload["direction"] == "DEVICE_TO_CLIENT"
-    assert payload["source"] == "00000643"
-    assert "event_id" in payload
-    assert "timestamp" in payload
-
-
 FIXTURES = ROOT / "tests" / "miniapp" / "fixtures" / "optionf_pr1a"
 
 
@@ -108,94 +22,176 @@ def _lines(name: str) -> list[str]:
     return (FIXTURES / name).read_text(encoding="utf-8").splitlines()
 
 
-def test_media_reader_publishes_one_event_for_the_recorded_fixture():
-    media_transport = _load_component_module(str(ROOT), "media_transport")
-    instance, _events, _call_state, _shadow = _media_instance(
-        media_transport, shadow_enabled=False
+def _ring(generation: int) -> list[str]:
+    return [
+        f"P128_RING_ADOPTED={generation}",
+        "V4_RING_OBSERVED=true",
+        "V4_RING_DIRECTION=DEVICE_TO_CLIENT",
+        "V4_RING_KIND=CALL_INIT",
+        "V4_RING_DOOR=entrance",
+        "V4_RING_SOURCE=00000643",
+        "V4_RING_RAW_PAYLOAD_EMITTED=false",
+    ]
+
+
+def _listener():
+    events = []
+    tasks = []
+    commands = []
+    hass = types.SimpleNamespace(
+        bus=types.SimpleNamespace(async_fire=lambda kind, data: events.append((kind, data)))
     )
-    published = []
 
-    async def sink(ring):
-        published.append(ring)
+    def start_task(hass, coro, name):
+        task = asyncio.create_task(coro, name=name)
+        tasks.append(task)
+        return task
 
-    instance.set_ring_event_sink(sink)
-    asyncio.run(
-        instance._async_read_output(
-            _FakeProcess(_lines("03_media_owner_ring.golden.txt"))
+    runtime = runtime_mod.ComelitRingRuntime(
+        hass, None,
+        entry=types.SimpleNamespace(async_create_background_task=start_task),
+        device_uuid="", vip_token="", oauth=None,
+    )
+    runtime._listener_ready.set()
+    process = types.SimpleNamespace(
+        stdout=asyncio.StreamReader(),
+        returncode=None,
+        stdin=types.SimpleNamespace(is_closing=lambda: False, write=commands.append),
+    )
+    runtime._process = process
+    reader = asyncio.create_task(runtime._async_read_output(process))
+    yield_to_reader = asyncio.sleep
+
+    async def dispatch(*lines):
+        if lines:
+            process.stdout.feed_data(("\n".join(lines) + "\n").encode())
+            await yield_to_reader(0)
+            if reader.done():
+                await reader
+        else:
+            process.stdout.feed_eof()
+            await reader
+
+    return runtime, dispatch, events, tasks, commands
+
+
+def test_listener_delivers_ring_and_updates_call_state_during_preview_stop(monkeypatch):
+    sleeps = []
+
+    async def scenario():
+        boundary = asyncio.Event()
+        runtime, dispatch, events, tasks, commands = _listener()
+
+        async def advance(seconds):
+            sleeps.append(seconds)
+            await boundary.wait()
+
+        monkeypatch.setattr(runtime_mod.asyncio, "sleep", advance)
+        observed = []
+
+        async def start_media(event, *, owner):
+            observed.append((event["event_id"], owner))
+            return True
+
+        runtime.set_ring_media_coordinator(
+            types.SimpleNamespace(async_start_for_ring=start_media)
         )
-    )
-    assert len(published) == 1
-    assert published[0].door == "entrance"
+        await dispatch("P128_CONTROL_READY=true")
+        preview = runtime.request_preview(lambda line: None)
+        await dispatch("P128_PREVIEW=1 active")
+        assert preview.ready
+        await dispatch("P128_PREVIEW=1 stopping", *_ring(1), *_ring(1))
+        assert not preview.ready and not preview.finished.is_set()
+        assert len(events) == 1
+        event_type, payload = events[0]
+        assert event_type == runtime_mod.EVENT_RING
+        assert payload["door"] == "entrance"
+        assert payload["kind"] == "CALL_INIT"
+        assert payload["direction"] == "DEVICE_TO_CLIENT"
+        assert payload["source"] == "00000643"
+        assert payload["timestamp"]
+        assert runtime.call_status()["state"] == "ringing"
+        assert runtime.call_status()["event_id"] == payload["event_id"]
+        assert observed == []
+
+        await dispatch("P128_PREVIEW=1 active", "P128_PREVIEW=1 released", *_ring(2), *_ring(1))
+        assert preview.released and not preview.ready
+        assert commands == [b"open 1\n"]
+        assert len(events) == 2
+        second = events[-1][1]["event_id"]
+        assert second != payload["event_id"]
+        assert runtime.call_status()["event_id"] == second
+        await dispatch("P128_ATTACHED_OWNER=2", "P128_ATTACHED_ACTIVE=2")
+        await tasks[-1]
+        assert observed == [(second, runtime.attached_media_owner)]
+        await dispatch("P128_CALL_RELEASED=1", "P128_ATTACHED_TERMINAL=2")
+        assert runtime.call_status()["state"] == "ringing"
+
+        boundary.set()
+        await runtime._call_state_timeout_task
+        assert sleeps == [120.0, 120.0]
+        assert runtime.call_status()["last_error"] == "call_state_timeout"
+        await dispatch()
+
+    asyncio.run(scenario())
 
 
-def test_a_failing_sink_does_not_break_the_native_reader():
-    media_transport = _load_component_module(str(ROOT), "media_transport")
-    instance, _events, _call_state, _shadow = _media_instance(
-        media_transport, shadow_enabled=False
-    )
+def test_stop_revokes_readiness_and_delayed_markers_and_cleanup_are_owner_bound():
+    async def scenario():
+        runtime, dispatch, _, _, commands = _listener()
+        await dispatch("P128_CONTROL_READY=true", "P128_ATTACHED_OWNER=1", "P128_ATTACHED_ACTIVE=1")
+        old = runtime.attached_media_owner
+        assert old.ready and runtime.attached_media_open
+        assert not await runtime.async_stop_attached_media(0, owner=old)
+        assert not runtime.attached_media_open and runtime.attached_media_busy
+        assert old.stopping and not old.finished.is_set()
+        assert old.inactive.is_set()
+        assert not await runtime.async_wait_attached_media_open(0.1)
+        assert not await runtime.async_wait_attached_media_closed(0)
+        await dispatch("R42_MEDIA_CHANNEL_CLOSED=true", "P128_ATTACHED_ACTIVE=1", "P128_ATTACHED_OWNER=2")
+        assert not runtime.attached_media_open and runtime.attached_media_owner is old
+        await dispatch("P128_ATTACHED_TERMINAL=1", "P128_ATTACHED_OWNER=2", "P128_ATTACHED_ACTIVE=2")
+        current = runtime.attached_media_owner
+        await dispatch("P128_ATTACHED_TERMINAL=1", "P128_ATTACHED_OWNER=1", "P128_ATTACHED_ACTIVE=1")
+        assert await runtime.async_stop_attached_media(0.1, owner=old)
+        assert not await runtime.async_wait_attached_media_closed(0)
+        assert commands == [b"attached-stop 1\n"]
+        assert current is runtime.attached_media_owner and current.ready
+        assert runtime.attached_media_busy and runtime.attached_media_open
+        await dispatch()
 
-    async def sink(ring):
-        raise RuntimeError("publication failed")
+    asyncio.run(scenario())
 
-    instance.set_ring_event_sink(sink)
-    asyncio.run(
-        instance._async_read_output(
-            _FakeProcess(_lines("03_media_owner_ring.golden.txt"))
-        )
-    )
+
+def test_legacy_media_reader_keeps_diagnostics_during_teardown():
+    transport = _load_component_module(str(ROOT), "media_transport")
+    instance, events, _, _ = _media_instance(transport, shadow_enabled=False)
+    instance._stopping = True
+    instance._session_started_at = 0.0
+    asyncio.run(instance._async_read_output(_FakeProcess(_lines("03_media_owner_ring.golden.txt"))))
+    assert instance.ring_observed
     assert instance._media_active.is_set()
+    assert events == []
 
 
-def test_publication_is_bound_to_the_session_stdout_reader():
+def test_production_preview_uses_the_listener_ring_reader():
     source = (ROOT / "custom_components" / "comelit" / "__init__.py").read_text(
         encoding="utf-8"
     )
-    assert "set_ring_sink(runtime.async_emit_media_owner_ring)" in source
+    setup = source.split("media_transport = ComelitEntranceMediaTransport(", 1)[1]
+    transport, setup = setup.split("media_manager = ComelitMediaSessionManager(", 1)
+    assert "runtime=runtime" in transport
+    assert "requires_listener_pause=False" in setup.split("attached_transport =", 1)[0]
+    assert "set_ring_event_sink" not in source
     assert "media_manager.active" not in source
 
 
-def test_observation_read_during_teardown_is_still_published():
-    media_transport = _load_component_module(str(ROOT), "media_transport")
-    instance, _events, _call_state, _shadow = _media_instance(
-        media_transport, shadow_enabled=False
-    )
-    published = []
-
-    async def sink(ring):
-        published.append(ring)
-
-    instance.set_ring_event_sink(sink)
-    # The panel stops preview first; the Ring INVITE is read while the media
-    # teardown is already in flight.
-    instance._stopping = True
-    instance._session_started_at = 0.0
-    asyncio.run(
-        instance._async_read_output(
-            _FakeProcess(_lines("03_media_owner_ring.golden.txt"))
-        )
-    )
-    assert len(published) == 1
-    assert instance.ring_observed is True
-
-
-def test_identical_publications_still_notify_status():
-    stub = _Stub()
-    _emit(stub)
-    _emit(stub)
-    assert len(stub.fired) == 2
-    # Two identical Ring payloads may be two different calls.
-    assert stub.notifies == 2
-
-
 def test_ring_observed_is_scoped_to_the_current_session():
-    import time as _time
-
-    media_transport = _load_component_module(str(ROOT), "media_transport")
-    instance = object.__new__(media_transport.ComelitEntranceMediaTransport)
+    transport = _load_component_module(str(ROOT), "media_transport")
+    instance = object.__new__(transport.ComelitEntranceMediaTransport)
     instance._ring_observed = True
-    # A Ring seen before this session started does not belong to it.
-    instance._ring_observed_at = _time.monotonic() - 5
-    instance._session_started_at = _time.monotonic() - 1
+    instance._ring_observed_at = time.monotonic() - 5
+    instance._session_started_at = time.monotonic() - 1
     assert instance.ring_observed is False
-    instance._ring_observed_at = _time.monotonic()
+    instance._ring_observed_at = time.monotonic()
     assert instance.ring_observed is True

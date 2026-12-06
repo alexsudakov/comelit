@@ -192,6 +192,7 @@ class _MiniAppAttachedResource:
     provider: Any
     refcount: int = 0
     stream: Any | None = None
+    ring_event_id: str | None = None
 
 
 def _parse_allowed_user_ids(value: object) -> frozenset[int]:
@@ -411,7 +412,11 @@ class ComelitMiniAppController:
         if resource is not None:
             # A previously started local stream is not proof that the native
             # inbound-call channel is still open. Never join a stale owner.
-            if not getattr(resource.session, "active", False):
+            coordinator = self._attached_ring_media_coordinator()
+            if (
+                not getattr(resource.session, "active", False)
+                or resource.ring_event_id != getattr(coordinator, "active_event_id", None)
+            ):
                 raise MiniAppOperationError("attached_media_not_active")
             resource.refcount += 1
             _LOGGER.info(
@@ -422,6 +427,8 @@ class ComelitMiniAppController:
             return
 
         session, provider = self._miniapp_attached_runtime()
+        coordinator = self._attached_ring_media_coordinator()
+        ring_event_id = None
         lease_acquired = False
         consumer_acquired = False
         output_activated = False
@@ -432,6 +439,7 @@ class ComelitMiniAppController:
                 require_active=True,
             )
             lease_acquired = True
+            ring_event_id = getattr(coordinator, "active_event_id", None)
             await provider.async_acquire_consumer(_MINIAPP_ATTACHED_VIEW_REASON)
             consumer_acquired = True
             stream = await provider.async_get_stream()
@@ -508,6 +516,7 @@ class ComelitMiniAppController:
             provider=provider,
             refcount=1,
             stream=stream,
+            ring_event_id=ring_event_id,
         )
         _LOGGER.info(
             "miniapp_attached_stream_created miniapp_attached_viewers=1 "
@@ -620,10 +629,13 @@ class ComelitMiniAppController:
         reason: str,
         *,
         viewer_count: int,
+        event_id: str | None = None,
     ) -> bool:
         coordinator = self._attached_ring_media_coordinator()
         request_stop = getattr(coordinator, "async_request_stop", None)
         if not callable(request_stop):
+            return False
+        if reason != "shutdown" and event_id is None:
             return False
         started = asyncio.get_running_loop().time()
         _LOGGER.info(
@@ -631,7 +643,7 @@ class ComelitMiniAppController:
             reason,
             viewer_count,
         )
-        requested = await request_stop(reason)
+        requested = await request_stop(reason, event_id=event_id)
         elapsed_ms = max(0, round((asyncio.get_running_loop().time() - started) * 1000))
         _LOGGER.info(
             "Comelit ring_media_stop_requested reason=%s viewer_count=%s elapsed_ms=%s requested=%s",
@@ -663,6 +675,7 @@ class ComelitMiniAppController:
             self._attached_viewers.pop(key, None)
             request_stop = not self._attached_viewers
             viewer_count = len(self._attached_viewers)
+            resource = self._miniapp_attached_resource
             await self._release_miniapp_attached_resource_locked()
 
         _LOGGER.info(
@@ -673,6 +686,7 @@ class ComelitMiniAppController:
             await self._request_attached_ring_stop(
                 "viewer_lease_expired",
                 viewer_count=viewer_count,
+                event_id=resource.ring_event_id if resource is not None else None,
             )
 
     def _create_attached_viewer_expiry_task(
@@ -726,6 +740,7 @@ class ComelitMiniAppController:
         )
         request_stop = False
         viewer_count = 0
+        resource = None
 
         async with self._attached_viewer_lock:
             if action in {"open", "heartbeat"}:
@@ -764,6 +779,7 @@ class ComelitMiniAppController:
                 viewer_count = len(self._attached_viewers)
                 request_stop = existing is not None and viewer_count == 0
                 if existing is not None:
+                    resource = self._miniapp_attached_resource
                     await self._release_miniapp_attached_resource_locked()
 
         if action == "open":
@@ -780,6 +796,7 @@ class ComelitMiniAppController:
             await self._request_attached_ring_stop(
                 "viewer_closed",
                 viewer_count=viewer_count,
+                event_id=resource.ring_event_id if resource is not None else None,
             )
 
         return {
