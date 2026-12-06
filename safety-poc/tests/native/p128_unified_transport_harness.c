@@ -48,16 +48,21 @@ late_rtp(void)
     packet[8] = 0x80;
     packet[9] = 99;
     unsigned before = forwarded, notify_before = notified;
+    gboolean video_seen = p80_video_profile_seen, audio_seen = p80_audio_profile_seen;
     recv_cb(NULL, stream_id, 1, sizeof(packet), (gchar *)packet, NULL);
     assert(!failed && forwarded == before && notified == notify_before);
     packet[9] = 8;
     recv_cb(NULL, stream_id, 1, sizeof(packet), (gchar *)packet, NULL);
     assert(!failed && forwarded == before && notified == notify_before);
     assert(!p80_media_forwarding_enabled);
-    /* Unseen profiles, malformed packets and control traffic are not dropped. */
-    packet[0] = 1;
+    assert(video_seen == p80_video_profile_seen && audio_seen == p80_audio_profile_seen);
+    /* Unsupported payloads, malformed packets and control traffic pass through. */
+    packet[9] = 96;
     assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
-    packet[0] = 0;
+    packet[9] = 99;
+    write_le16(packet + 2, sizeof(packet) - 9);
+    assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
+    write_le16(packet + 2, sizeof(packet) - 8);
     packet[8] = 0;
     assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
     memset(packet, 0, sizeof(packet));
@@ -273,7 +278,9 @@ main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "normal-close") == 0) {
         for (unsigned attempt = 1; attempt <= 2; ++attempt) {
             guint16 channel = open_preview(attempt == 1 ? "open 1\n" : "open 2\n");
-            check_rtp(TRUE);
+            /* First close precedes all media; second close follows both tracks. */
+            if (attempt == 2)
+                check_rtp(TRUE);
             command(attempt == 1 ? "stop 1\n" : "stop 2\n");
             assert(preview.stop_requested && preview.release_sent);
             assert(sent_length == 44 && sent_frame[8] == R35_CTP_FLAG_DATA);
