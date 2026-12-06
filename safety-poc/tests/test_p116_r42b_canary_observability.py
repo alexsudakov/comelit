@@ -836,9 +836,10 @@ class RuntimeStatusMediaDiagnosticsTests(unittest.TestCase):
         self.assertIn("self._media_diagnostics.observe_line(line)", tree_source)
         self.assertIn('"media_diagnostics": self._media_diagnostics.snapshot()', tree_source)
 
-    def test_frozen_sigusr2_and_door_contracts_are_unaffected(self) -> None:
+    def test_attached_stop_is_owner_bound_and_door_signal_is_unchanged(self) -> None:
         source = RUNTIME.read_text(encoding="utf-8")
-        self.assertIn("os.kill(process.pid, signal.SIGUSR2)", source)
+        self.assertIn('self._send_media_command(owner, "attached-stop")', source)
+        self.assertNotIn("os.kill(process.pid, signal.SIGUSR2)", source)
         self.assertIn("os.kill(process.pid, signal.SIGUSR1)", source)
         self.assertEqual(source.count("os.kill(process.pid, signal.SIGUSR1)"), 1)
 

@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 from time import monotonic
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from homeassistant.core import HomeAssistant
 
@@ -52,6 +52,8 @@ from .const import (
     SNAPSHOT_REFRESH_TARGET_SECONDS,
 )
 from .media_session import ComelitMediaSessionError
+if TYPE_CHECKING:
+    from .runtime import NativeMediaReservation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -460,14 +462,23 @@ class RingMediaCoordinator:
             "ring_end_reason": self._ring_end_reason,
         }
 
-    async def async_start_for_ring(self, event: dict[str, object]) -> bool:
+    async def async_start_for_ring(
+        self, event: dict[str, object], *, owner: NativeMediaReservation | None = None
+    ) -> bool:
         """Start background media work for one entrance ring without blocking listener."""
         if event.get(ATTR_DOOR) != DOOR_ENTRANCE:
             return False
         event_id = event.get(ATTR_EVENT_ID)
         if not isinstance(event_id, str):
             return False
-        if self.running:
+        previous = self._task
+        if previous is not None and not previous.done():
+            if owner is None:
+                return False
+            # The native reservation already belongs to this Ring. Allow
+            # the preceding local consumers to finish releasing their ports.
+            await asyncio.shield(previous)
+        if self.running or (owner is not None and owner.stopping):
             return False
 
         paths = safe_ring_media_paths(self._media_root, event_id)
@@ -489,17 +500,21 @@ class RingMediaCoordinator:
                 door=DOOR_ENTRANCE,
                 paths=paths,
                 stop_event=self._stop_event,
+                owner=owner,
             ),
             "comelit ring media lifecycle",
         )
         return True
 
-    async def async_request_stop(self, reason: str) -> bool:
+    async def async_request_stop(self, reason: str, *, event_id: str | None = None) -> bool:
         """Request the active Ring media lifecycle to converge on teardown once."""
         if reason not in _REQUEST_STOP_REASONS:
             raise ValueError("invalid_ring_media_stop_reason")
         stop_event = self._stop_event
-        if stop_event is None or not self.running:
+        if (
+            stop_event is None or not self.running
+            or (event_id is not None and event_id != self._active_event_id)
+        ):
             return False
         if self._stop_reason is None:
             self._stop_reason = reason
@@ -529,12 +544,13 @@ class RingMediaCoordinator:
         *,
         stop_event: asyncio.Event,
         lifecycle_started: float,
+        owner: NativeMediaReservation | None = None,
     ) -> str:
         """Wait for authoritative remote close, bounded by the safety ceiling."""
         waiter = self._remote_close_waiter
         if stop_event.is_set():
             return self._stop_reason or RING_END_SHUTDOWN
-        if waiter is None:
+        if waiter is None and owner is None:
             return "recording_complete"
 
         remaining = self._hard_limit_seconds - max(
@@ -544,9 +560,13 @@ class RingMediaCoordinator:
         if remaining <= 0:
             return "hard_limit"
 
+        if owner is not None:
+            remote_wait = owner.inactive.wait()
+        else:
+            assert waiter is not None
+            remote_wait = waiter(remaining)
         remote_task = asyncio.create_task(
-            waiter(remaining),
-            name="wait Comelit remote ring media close",
+            remote_wait, name="wait Comelit remote ring media close"
         )
         stop_task = asyncio.create_task(
             stop_event.wait(),
@@ -563,6 +583,8 @@ class RingMediaCoordinator:
             if remote_task in done:
                 try:
                     if remote_task.result():
+                        if owner is not None and not owner.released:
+                            return "media_inactive"
                         self._stop_reason = self._stop_reason or RING_END_REMOTE_CLOSED
                         return "remote_closed"
                     return "remote_close_unconfirmed"
@@ -586,11 +608,15 @@ class RingMediaCoordinator:
         door: str,
         paths: RingMediaPaths,
         stop_event: asyncio.Event,
+        owner: NativeMediaReservation | None,
     ) -> None:
         acquired = False
         stream_consumer_acquired = False
         recording_event_fired = False
         snapshot_task: asyncio.Task[None] | None = None
+        recording_task: asyncio.Task[str] | None = None
+        stop_task: asyncio.Task[bool] | None = None
+        inactive_task: asyncio.Task[bool] | None = None
         lifecycle_started: float | None = None
         recording_state = RECORDING_STATE_FAILED
         recording_started: float | None = None
@@ -598,7 +624,12 @@ class RingMediaCoordinator:
         recording_failure_reason: str | None = None
         stop_completed_elapsed_ms = 0
         try:
-            await self._manager.async_acquire(panel=door, reason=_RING_MEDIA_REASON)
+            if owner is None:
+                await self._manager.async_acquire(panel=door, reason=_RING_MEDIA_REASON)
+            else:
+                await self._manager.async_acquire(
+                    panel=door, reason=_RING_MEDIA_REASON, owner=owner
+                )
             acquired = True
             lifecycle_started = self._monotonic()
             acquire_consumer = getattr(
@@ -622,8 +653,12 @@ class RingMediaCoordinator:
                 stop_event.wait(),
                 name="wait Comelit ring media recording stop",
             )
+            recording_waiters = {recording_task, stop_task}
+            if owner is not None:
+                inactive_task = asyncio.create_task(owner.inactive.wait())
+                recording_waiters.add(inactive_task)
             done, _ = await asyncio.wait(
-                {recording_task, stop_task},
+                recording_waiters,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if recording_task in done:
@@ -674,10 +709,13 @@ class RingMediaCoordinator:
             )
             recording_event_fired = True
 
-            if lifecycle_started is not None:
+            if owner is not None and owner.inactive.is_set():
+                self._ring_end_reason = RING_END_REMOTE_CLOSED if owner.released else "media_inactive"
+            elif lifecycle_started is not None:
                 self._ring_end_reason = await self._async_wait_for_remote_call_end(
                     stop_event=stop_event,
                     lifecycle_started=lifecycle_started,
+                    owner=owner,
                 )
             else:
                 self._ring_end_reason = "media_start_failed"
@@ -686,7 +724,10 @@ class RingMediaCoordinator:
                 force_stop = getattr(self._manager, "async_force_stop", None)
                 if callable(force_stop):
                     try:
-                        await force_stop(reason="ring_media_hard_limit")
+                        if owner is None:
+                            await force_stop(reason="ring_media_hard_limit")
+                        else:
+                            await force_stop(reason="ring_media_hard_limit", owner=owner)
                     except Exception:
                         self._ring_end_reason = "hard_limit_stop_failed"
                         _LOGGER.exception(
@@ -725,6 +766,14 @@ class RingMediaCoordinator:
                 recording_actual = max(0.0, self._monotonic() - recording_started)
         finally:
             stop_event.set()
+            remaining = [
+                task for task in (recording_task, stop_task, inactive_task)
+                if task is not None and not task.done()
+            ]
+            for task in remaining:
+                task.cancel()
+            if remaining:
+                await asyncio.gather(*remaining, return_exceptions=True)
             if snapshot_task is not None:
                 try:
                     await snapshot_task
@@ -745,7 +794,16 @@ class RingMediaCoordinator:
 
             if acquired:
                 try:
-                    await self._manager.async_release(reason=_RING_MEDIA_REASON)
+                    if owner is None:
+                        await self._manager.async_release(reason=_RING_MEDIA_REASON)
+                    elif owner.inactive.is_set():
+                        # An inactive native owner cannot serve its remaining
+                        # local leases. Retire only that owner's bridge.
+                        await self._manager.async_force_stop(
+                            reason="ring_media_owner_inactive", owner=owner
+                        )
+                    else:
+                        await self._manager.async_release(reason=_RING_MEDIA_REASON, owner=owner)
                 except Exception:
                     _LOGGER.exception("Comelit ring media release failed")
             if self._stop_requested_monotonic is not None:

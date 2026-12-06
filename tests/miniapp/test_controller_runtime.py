@@ -621,16 +621,23 @@ def test_bootstrap_filters_registry_and_state_attributes():
     assert "/secret/path" not in serialized
 
 
-def test_door_press_maps_semantic_target_to_exactly_one_service_call():
+@pytest.mark.parametrize(
+    ("door", "entity_id"),
+    [
+        ("entrance", "button.comelit_main_entrance_open_door"),
+        ("gate", "button.comelit_main_gate_open_door"),
+    ],
+)
+def test_door_press_maps_semantic_target_to_exactly_one_service_call(door, entity_id):
     controller, hass = _controller()
 
-    asyncio.run(controller.async_press_door("entrance"))
+    asyncio.run(controller.async_press_door(door))
 
     assert hass.services.calls == [
         (
             "button",
             "press",
-            {"entity_id": "button.comelit_main_entrance_open_door"},
+            {"entity_id": entity_id},
             True,
         )
     ]
@@ -3411,8 +3418,11 @@ class _FakeAttachedRingCoordinator:
     def __init__(self, *, requested: bool = True):
         self.requests: list[str] = []
         self.requested = requested
+        self.active_event_id = "ring-1"
 
-    async def async_request_stop(self, reason: str):
+    async def async_request_stop(self, reason: str, *, event_id=None):
+        if event_id is not None and event_id != self.active_event_id:
+            return False
         self.requests.append(reason)
         return self.requested
 
@@ -3504,7 +3514,10 @@ def test_attached_viewer_expiry_requests_single_teardown(monkeypatch):
     assert coordinator.requests == ["viewer_lease_expired"]
 
 
-def test_attached_viewer_heartbeats_keep_lease_alive_until_close(monkeypatch):
+@pytest.mark.parametrize("next_ring_during_cleanup", [False, True])
+def test_attached_viewer_heartbeats_keep_lease_alive_until_close(
+    monkeypatch, next_ring_during_cleanup
+):
     controller, hass = _controller(surveillance_label="Outside")
     coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
     token, session = controller.sessions.create(424242, 12345678)
@@ -3525,6 +3538,15 @@ def test_attached_viewer_heartbeats_keep_lease_alive_until_close(monkeypatch):
         )
         await asyncio.sleep(0)
         assert coordinator.requests == []
+        if next_ring_during_cleanup:
+            provider = coordinator.attached_provider
+            original_release = provider.async_release_consumer
+
+            async def release_consumer(reason):
+                await original_release(reason)
+                coordinator.active_event_id = "ring-2"
+
+            monkeypatch.setattr(provider, "async_release_consumer", release_consumer)
         await controller.async_attached_viewer_event(
             token,
             session,
@@ -3533,7 +3555,7 @@ def test_attached_viewer_heartbeats_keep_lease_alive_until_close(monkeypatch):
         )
 
     asyncio.run(run())
-    assert coordinator.requests == ["viewer_closed"]
+    assert coordinator.requests == ([] if next_ring_during_cleanup else ["viewer_closed"])
 
 
 def test_attached_viewer_last_close_stopped_transport_deactivate_is_best_effort(
@@ -4414,8 +4436,10 @@ class _BlockingRecordingProvider:
     def __init__(self):
         self.started = asyncio.Event()
         self.last_failure_reason = None
+        self.target_seconds = None
 
     async def async_record_mp4(self, path, *, target_seconds, stop_event):
+        self.target_seconds = target_seconds
         self.started.set()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"partial")
@@ -4443,7 +4467,6 @@ def test_ring_media_viewer_close_during_recording_truncates_and_releases(tmp_pat
         snapshot_provider=_FakeSnapshotProvider(),
         recording_provider=recorder,
         media_root=tmp_path,
-        recording_target_seconds=20,
         hard_limit_seconds=600,
         task_factory=lambda coro, name: asyncio.create_task(coro, name=name),
     )
@@ -4460,6 +4483,7 @@ def test_ring_media_viewer_close_during_recording_truncates_and_releases(tmp_pat
     status = coordinator.status()
     assert status["ring_end_reason"] == "viewer_closed"
     assert status["recording_result"]["state"] == "truncated"
+    assert recorder.target_seconds == 20
     assert manager.release_calls == ["ring_media"]
     assert manager.force_stop_calls == []
 

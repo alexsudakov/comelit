@@ -51,6 +51,8 @@ typedef gint64 goffset;
 #define G_SOURCE_CONTINUE TRUE
 #define G_SOURCE_REMOVE FALSE
 #define G_OBJECT(x) ((gpointer)(x))
+#define GPOINTER_TO_UINT(p) ((guint)(uintptr_t)(p))
+#define GUINT_TO_POINTER(u) ((gpointer)(uintptr_t)(u))
 #define G_CALLBACK(f) ((GCallback)(f))
 
 typedef void (*GCallback)(void);
@@ -59,6 +61,8 @@ typedef void (*GDestroyNotify)(gpointer data);
 typedef struct GMainLoop GMainLoop;
 typedef struct GMainContext GMainContext;
 typedef struct GChecksum GChecksum;
+typedef struct _GBytes GBytes;
+typedef struct _GHashTable GHashTable;
 typedef struct _GError GError;
 
 typedef struct _GSList GSList;
@@ -81,6 +85,7 @@ gint64 g_get_real_time();
 /* Event sources */
 guint g_timeout_add();
 guint g_timeout_add_seconds();
+gboolean g_source_remove(guint tag);
 
 /* GObject-ish */
 void g_object_get();
@@ -98,6 +103,15 @@ gboolean g_str_has_prefix();
 gint g_strcmp0();
 gpointer g_strdup();
 gpointer g_strdup_printf();
+GBytes *g_bytes_new(gconstpointer, gsize);
+guint g_bytes_hash(gconstpointer);
+gboolean g_bytes_equal(gconstpointer, gconstpointer);
+void g_bytes_unref(GBytes *);
+GHashTable *g_hash_table_new_full(
+    guint (*)(gconstpointer), gboolean (*)(gconstpointer, gconstpointer),
+    GDestroyNotify, GDestroyNotify);
+gboolean g_hash_table_contains(GHashTable *, gconstpointer);
+gboolean g_hash_table_add(GHashTable *, gpointer);
 void g_strfreev();
 gsize g_strlcpy();
 gpointer g_strndup();
@@ -125,6 +139,7 @@ void g_error_free();
 gboolean g_file_get_contents();
 gboolean g_file_set_contents();
 gboolean g_file_test();
+gchar *g_path_get_dirname(const gchar *file_name);
 void g_free();
 guint32 g_random_int();
 

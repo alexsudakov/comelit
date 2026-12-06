@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 import hashlib
 import logging
 import os
@@ -12,6 +12,7 @@ import re
 import signal
 import time
 from uuid import uuid4
+from typing import TYPE_CHECKING
 
 from aiohttp import ClientSession
 from homeassistant.config_entries import ConfigEntry
@@ -53,12 +54,14 @@ from .latency_timeline import (
 )
 from .media_diagnostics import MediaProgressDiagnostics
 from .oauth import ComelitOAuthError, ComelitOAuthManager
-from .ring_event import RingEvent
 from .ring_observation import RingObservationBuffer
 from .ring_probe_log import RING_PROBE_OWNER_MEDIA, RingProbeDisclosure
 from .ring_shadow import RingShadowController, RingShadowHook, SHADOW_OWNER_MEDIA
 from .ring_episode import RingEpisodeLedger
 from .sdp import ComelitSdpError, transform_offer
+
+if TYPE_CHECKING:
+    from .runtime import ComelitRingRuntime, NativeMediaReservation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +88,9 @@ MEDIA_VIDEO_RTP_PORT = 17899
 MEDIA_VIDEO_HA_RTP_PORT = 17999
 MEDIA_VIDEO_MINIAPP_RTP_PORT = 18099
 MEDIA_AUDIO_RTP_PORT = 17808
+_PREVIEW_VIDEO_RTP_PORT = 18199
+_PREVIEW_VIDEO_HA_RTP_PORT = 18299
+_PREVIEW_AUDIO_RTP_PORT = 18108
 
 _HEX32_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
 _NATIVE_ENV_PASSTHROUGH = frozenset({"HOME", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"})
@@ -367,6 +373,14 @@ def _write_local_sdp() -> None:
     _atomic_write(_MEDIA_LOCAL_SDP_FILE, _LOCAL_RTP_SDP.encode("ascii"))
 
 
+def _write_preview_sdp() -> None:
+    sdp = _LOCAL_RTP_SDP.replace(
+        f"m=video {MEDIA_VIDEO_HA_RTP_PORT} ", f"m=video {_PREVIEW_VIDEO_HA_RTP_PORT} "
+    ).replace(f"m=audio {MEDIA_AUDIO_RTP_PORT} ", f"m=audio {_PREVIEW_AUDIO_RTP_PORT} ")
+    _MEDIA_RUN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _atomic_write(_MEDIA_LOCAL_SDP_FILE, sdp.encode("ascii"))
+
+
 def _remove_local_sdp() -> None:
     try:
         _MEDIA_LOCAL_SDP_FILE.unlink()
@@ -478,14 +492,10 @@ def _native_gate() -> None:
 
 
 class ComelitEntranceMediaTransport:
-    """Own one native entrance media process and its cloud bootstrap.
+    """Bridge on-demand Entrance media into HA Stream.
 
-    This class assumes the persistent listener has already been paused by
-    ComelitMediaSessionManager. It never starts/stops the listener. While its
-    own media transaction is active it may own one Entrance-only Door one-shot
-    on that same CTPP; Gate and listener control remain outside this class.
-    The native helper unwraps inbound PT99/PT8 RTP to loopback ports described
-    by local_sdp_path.
+    Integration setup binds this bridge to the persistent listener. The
+    standalone transport is kept for the historical native harnesses.
     """
 
     def __init__(
@@ -498,7 +508,11 @@ class ComelitEntranceMediaTransport:
         vip_token: str,
         oauth: ComelitOAuthManager,
         ring_shadow: RingShadowController | None = None,
+        runtime: ComelitRingRuntime | None = None,
     ) -> None:
+        self._runtime = runtime
+        self._preview_owner: NativeMediaReservation | None = None
+        self._preview_sdp_write: asyncio.Future[None] | None = None
         self._hass = hass
         self._entry = entry
         self._session = session
@@ -560,12 +574,14 @@ class ComelitEntranceMediaTransport:
             attach(self._ring_episode)
         self._ring_probe_disclosure = RingProbeDisclosure(RING_PROBE_OWNER_MEDIA)
         self._ring_observation = RingObservationBuffer()
-        self._ring_event_sink: Callable[[RingEvent], Awaitable[None]] | None = None
         self._ring_observed = False
         self._ring_observed_at = None
 
     @property
     def active(self) -> bool:
+        if getattr(self, "_runtime", None) is not None:
+            owner = self._preview_owner
+            return owner is not None and owner.ready and owner.process.returncode is None
         process = self._process
         return (
             self._media_active.is_set()
@@ -579,6 +595,8 @@ class ComelitEntranceMediaTransport:
         event_id: str | None = None,
     ) -> dict[str, object]:
         """Send one Entrance Door command on the active on-demand media CTPP."""
+        if getattr(self, "_runtime", None) is not None:
+            return await self._runtime.async_open_door("entrance", event_id=event_id)
         async with self._door_lock:
             process = self._process
             if (
@@ -768,10 +786,13 @@ class ComelitEntranceMediaTransport:
 
     async def async_prepare_native_identity_diagnostics(self) -> None:
         """Refresh native identity outside HA's event loop during entry setup."""
-        await self._hass.async_add_executor_job(_native_binary_identity_diagnostics)
+        if getattr(self, "_runtime", None) is None:
+            await self._hass.async_add_executor_job(_native_binary_identity_diagnostics)
 
     def native_runtime_identity_diagnostics(self) -> dict[str, object]:
         """Return a cached snapshot: HA state attributes must not touch disk."""
+        if getattr(self, "_runtime", None) is not None:
+            return {"native_transport": "comelit-v4"}
         cache = _NATIVE_BINARY_IDENTITY_CACHE
         if cache is None:
             return {
@@ -1057,14 +1078,80 @@ class ComelitEntranceMediaTransport:
             return False
         return observed_at >= started_at
 
-    def set_ring_event_sink(
-        self, sink: Callable[[RingEvent], Awaitable[None]] | None
-    ) -> None:
-        self._ring_event_sink = sink
+    def _observe_preview_progress(self, line: str) -> None:
+        if line == "P80_VIDEO_RTP_FORWARDING=PASS":
+            self._video_forwarding.set()
+        elif line == "P80_AUDIO_RTP_FORWARDING=PASS":
+            self._audio_forwarding.set()
+        if self._progress.update_marker(line):
+            self._notify_status_bounded()
+        self._observe_latency_marker(line)
+
+    async def _async_start_preview(self) -> None:
+        if self.active:
+            return
+        self._last_error = None
+        self._progress.reset()
+        self._video_forwarding.clear()
+        self._audio_forwarding.clear()
+        self._cancel_status_notify()
+        self._last_status_notify_monotonic = None
+        timeline = self._latency_timeline
+        if timeline is not None:
+            timeline.mark(T04_TRANSPORT_START_BEGIN, asyncio.get_running_loop().time())
+        await self._async_start_video_recovery_shim()
+        write = self._hass.async_add_executor_job(_write_preview_sdp)
+        self._preview_sdp_write = write
+        await asyncio.shield(write)
+
+        assert self._runtime is not None
+        owner = self._runtime.request_preview(self._observe_preview_progress)
+        self._preview_owner = owner
+        try:
+            await asyncio.wait_for(owner.opened.wait(), timeout=_MEDIA_STARTUP_WINDOW_SECONDS)
+        except TimeoutError as exc:
+            self._last_error = "media_active_timeout"
+            raise ComelitMediaTransportError(self._last_error) from exc
+        if not self.active:
+            self._last_error = "media_start_not_confirmed"
+            raise ComelitMediaTransportError(self._last_error)
+
+    @property
+    def preview_teardown_confirmed(self) -> bool:
+        owner = self._preview_owner
+        return (
+            owner is not None and owner.released
+            and self._video_recovery_shim is None and self._preview_sdp_write is None
+        )
+
+    async def _async_stop_preview(self) -> None:
+        assert self._runtime is not None
+        owner = self._preview_owner
+        try:
+            if owner is not None and not await self._runtime.async_stop_preview(owner):
+                self._last_error = _MEDIA_TEARDOWN_UNCONFIRMED_REASON
+                raise ComelitMediaTransportError(self._last_error)
+            self._preview_owner = None
+        finally:
+            self._cancel_status_notify()
+            self._video_forwarding.clear()
+            self._audio_forwarding.clear()
+            await self._async_stop_video_recovery_shim()
+            write = self._preview_sdp_write
+            if write is not None:
+                try:
+                    await asyncio.shield(write)
+                finally:
+                    if write.done():
+                        await self._hass.async_add_executor_job(_remove_local_sdp)
+                        self._preview_sdp_write = None
 
     async def async_start(self, panel: str) -> None:
         if panel != "entrance":
             raise ComelitMediaTransportError("unsupported_media_panel")
+        if getattr(self, "_runtime", None) is not None:
+            await self._async_start_preview()
+            return
         if getattr(self, "_stop_calls_in_flight", 0):
             # A stop is still running: its verdict belongs to this owner, so a
             # new owner must not start underneath it — not even as a silent
@@ -1188,12 +1275,10 @@ class ComelitEntranceMediaTransport:
                     pass
 
     async def async_stop(self) -> None:
-        """Run one stop and keep owner transitions out while it is in flight.
-
-        A stop that is still joining its marker can outlive the owner it
-        serves; refusing a start for the duration keeps a stale stop from
-        writing its verdict into the next owner.
-        """
+        """Revoke readiness and join teardown for the current transport."""
+        if getattr(self, "_runtime", None) is not None:
+            await self._async_stop_preview()
+            return
 
         self._stop_calls_in_flight = getattr(self, "_stop_calls_in_flight", 0) + 1
         try:
@@ -1343,9 +1428,10 @@ class ComelitEntranceMediaTransport:
                     T17_FIRST_DECODABLE_FRAME, asyncio.get_running_loop().time()
                 )
 
+        preview = getattr(self, "_runtime", None) is not None
         shim = H264RecoveryRtpShim(
-            input_port=MEDIA_VIDEO_RTP_PORT,
-            output_port=MEDIA_VIDEO_HA_RTP_PORT,
+            input_port=_PREVIEW_VIDEO_RTP_PORT if preview else MEDIA_VIDEO_RTP_PORT,
+            output_port=_PREVIEW_VIDEO_HA_RTP_PORT if preview else MEDIA_VIDEO_HA_RTP_PORT,
             on_decodable_frame=on_decodable_frame,
         )
         self._video_recovery_shim = shim
@@ -1835,23 +1921,9 @@ class ComelitEntranceMediaTransport:
             except Exception:
                 _LOGGER.warning("Comelit ring observation parse failed", exc_info=True)
                 ring_event = None
-            sink = getattr(self, "_ring_event_sink", None)
             if ring_event is not None:
                 self._ring_observed = True
                 self._ring_observed_at = time.monotonic()
-            if ring_event is not None and sink is not None:
-                # Published in order, at most once per observation. The shipped
-                # sink does not suspend on this path; a sink that does hold the
-                # reader is a declared limitation, not a silent drop.
-                try:
-                    await sink(ring_event)
-                except asyncio.CancelledError:
-                    _LOGGER.warning("Comelit media-owner ring publication cancelled")
-                except Exception:
-                    _LOGGER.warning(
-                        "Comelit media-owner ring publication failed",
-                        exc_info=True,
-                    )
             self._remember_native_marker(line)
             self._observe_latency_marker(line)
             self._observe_native_stage_marker(line)

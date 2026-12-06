@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Build the unified transport on the pinned R68 listener source."""
+
+import argparse
+import hashlib
+from pathlib import Path
+
+import entrance_p116_r68_ringid_probe_transform as r68
+
+R68_SOURCE_SHA256 = "566ff0e554f3f2b1c7b2c89bfc1b7b3cdbb0d40a0c1eeba79500ad6f20cba420"
+PREVIEW = Path(__file__).with_name("entrance_p128_preview.c")
+
+
+def replace(source: str, old: str, new: str) -> str:
+    if source.count(old) != 1:
+        raise ValueError(f"P128 source anchor mismatch: {old.strip()!r}")
+    return source.replace(old, new, 1)
+
+
+def transform(source: str) -> str:
+    source = r68.transform(source)
+    if hashlib.sha256(source.encode()).hexdigest() != R68_SOURCE_SHA256:
+        raise ValueError("P128 R68 source digest mismatch")
+
+    for old, new in (
+        ("#include <errno.h>", "#include <errno.h>\n#include <fcntl.h>"),
+        ('#define RUN_DIR     "/run/comelit-p2p"',
+         '#ifndef RUN_DIR\n#define RUN_DIR     "/run/comelit-p2p"\n#endif'),
+        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_R54_INVITE_ACK,"),
+        ("static unsigned r42_attempted_call_generation = 0;",
+         """static unsigned r42_attempted_call_generation = 0;
+static gboolean p128_reserve(void);
+static void p128_attached_stop(guint64 generation);
+static gboolean p128_ignore_invite(const guint8 *body, guint len);
+static gboolean p128_reserved;
+static guint16 p128_allocate_channel(void);
+static gboolean p128_call_ambiguous;
+static gint64 p128_call_admission_deadline;
+static gboolean p128_control_open;
+static unsigned p128_attached_generation;
+static unsigned p128_attached_connection;
+static guint16 p128_attached_channel;
+static guint8 p128_attached_source[10], p128_attached_dest[10];
+static gint64 p128_attached_deadline;
+static gboolean p128_attached_stopping;
+static gboolean p128_attached_release;
+static gboolean p128_attached_release_ambiguous;
+static gboolean p128_attached_close;
+static unsigned p128_attached_stop_flushed;
+static guint8 p128_attached_sequence, p128_attached_ack;
+static gint64 p128_attached_refresh_deadline;
+
+static R35MediaRequestSources
+r42_media_profile(guint16 channel)
+{
+    return (R35MediaRequestSources){
+        .form = R35_FORM_TUNNEL,
+        .video_request = 1,
+        .media_channel_id = channel,
+        .max_rtp_payload = 0xffffu,
+        .profile_halfwords = {0x0320u, 0x01e0u, 0x0140u},
+        .profile_halfword_3 = 0x00f0u,
+        .profile_byte_4 = 0x10u,
+    };
+}"""),
+        ("    guint16 seed;\n    guint16 channel_id;\n\n    if (!r35_call_ready",
+         "    guint16 channel_id;\n\n    if (!r35_call_ready"),
+        ("""    seed = (guint16)(g_random_int() & 0x7fffu);
+    channel_id = v4_allocate_channel_id(seed);
+    if (channel_id == 0u)
+        return FALSE;""",
+         """    channel_id = p128_allocate_channel();
+    if (!channel_id || !p128_reserve())
+        return TRUE; /* Keep CALL_INIT signaling independent of reservation. */"""),
+        ("    r42_media_channel_id = channel_id;",
+         """    r42_media_channel_id = channel_id;
+    p128_attached_generation = g_r35_session.call_generation;
+    p128_attached_connection = g_r35_session.call_ctp_connection;
+    p128_attached_channel = channel_id;
+    memcpy(p128_attached_source, g_r35_session.source_logical, 10);
+    memcpy(p128_attached_dest, g_r35_session.dest_logical, 10);
+    p128_attached_deadline = g_get_monotonic_time() + 600 * (gint64)G_USEC_PER_SEC;
+    p128_attached_release = FALSE;
+    p128_attached_release_ambiguous = FALSE;
+    p128_attached_close = FALSE;
+    p128_attached_stop_flushed = 0;
+    p128_attached_refresh_deadline = 0;
+    p128_attached_stopping = FALSE;
+    printf("P128_ATTACHED_OWNER=%u\\n", p128_attached_generation);"""),
+        ("""    memset(&src, 0, sizeof(src));
+    src.form = R35_FORM_TUNNEL;
+    src.video_request = 1;
+    src.profile_selector = 0;
+    src.media_channel_id = (unsigned)r42_media_channel_id;
+    src.max_rtp_payload = 0xffffu;
+    src.channel_profile_word = 0u;
+    src.profile_halfwords[0] = 0x0320u;
+    src.profile_halfwords[1] = 0x01e0u;
+    src.profile_halfwords[2] = 0x0140u;
+    src.profile_halfword_3 = 0x00f0u;
+    src.profile_byte_4 = 0x10u;
+
+    r42_media_stage = R42_MEDIAREQ_OPEN_TX;""",
+         """    src = r42_media_profile(r42_media_channel_id);
+
+    r42_media_stage = R42_MEDIAREQ_OPEN_TX;"""),
+        ("    rc = r35_enable_rtp(&g_r35_session, (unsigned)r42_media_channel_id);",
+         """    if (p128_attached_stopping)
+        return TRUE;
+    rc = r35_enable_rtp(&g_r35_session, (unsigned)r42_media_channel_id);"""),
+        ("            r58_stop_publish_closed();",
+         """            /* P12 completion already proves the STOP write. The
+             * local R58 disposal marker cannot release the reservation. */
+            p128_attached_stop_flushed = p128_attached_generation;"""),
+        ("""            if (!r42_queue_mediareq_open()) {""",
+         """            if (p128_attached_stopping) {
+                /* No MEDIAREQ OPEN was queued. Only the RTPC needs closing. */
+                p128_attached_stop_flushed = p128_attached_generation;
+                if (!r42_queue_media_channel_close())
+                    r42_media_stage = R42_MEDIA_FAILED;
+            } else if (!r42_queue_mediareq_open()) {"""),
+        ("""    case R54_TX_STATE_MEDIA_TRIGGER_READY:
+        if (!r54_trigger_r42_media_open""",
+         """    case R54_TX_STATE_MEDIA_TRIGGER_READY:
+        if (!p128_control_open || !r35_call_ready(&g_r35_session) ||
+            p128_call_ambiguous ||
+            g_get_monotonic_time() >= p128_call_admission_deadline) {
+            g_r54_tx_state = R54_TX_STATE_IDLE;
+            return TRUE;
+        }
+        if (p128_reserved)
+            return TRUE; /* Keep this transaction's first OPEN eligible. */
+        if (!r54_trigger_r42_media_open"""),
+        ("static void\np12_tx_completed(P12TxKind kind)",
+         "static gboolean p12_parse_control_response(const guint8 *, guint, guint16,\n"
+         "    guint16, gboolean, guint16 *, guint16 *);\n\n"
+         + PREVIEW.read_text(encoding="utf-8") + "\n\n"
+         "static void\np12_tx_completed(P12TxKind kind)"),
+        ("        case P12_TX_R54_INVITE_ACK:\n",
+         """        case P12_TX_PREVIEW:
+            preview_tx_completed();
+            break;
+
+        case P12_TX_PREVIEW_RELEASE_ACK:
+            preview.peer_release_pending = FALSE;
+            preview_try_terminal();
+            break;
+
+        case P12_TX_R54_INVITE_ACK:
+"""),
+        ("""        case P12_TX_R67_ATTACHED_REFRESH:
+            if (!r67_attached_refresh_tx_completed()) {""",
+         """        case P12_TX_R67_ATTACHED_REFRESH:
+            if (r67_attached_refresh_tx_completed()) {
+                if (!p128_attached_stopping &&
+                    p128_attached_generation == g_r35_session.call_generation)
+                    p128_attached_refresh_deadline = g_get_monotonic_time() +
+                        P12_STEP_TIMEOUT_SECONDS * (gint64)G_USEC_PER_SEC;
+            } else {"""),
+        ("    p12_tx_completed(completed);\n    return TRUE;",
+         """    p12_tx_completed(completed);
+    if (!p12_tx_pending && g_r54_tx_state == R54_TX_STATE_NEED_INVITE_ACK)
+        (void)r54_tx_drive();
+    return TRUE;"""),
+        ("        if (r66_call_time_door_note_control_response(request_id, body, body_len)) {",
+         """        if (preview_receive(request_id, body, body_len)) {
+            p12_consume_post_ack(frame_len);
+            continue;
+        }
+
+        if (r66_call_time_door_note_control_response(request_id, body, body_len)) {"""),
+        ("""    if (prefix == 0x1800u && action == 0x0000u) {
+        g_r66_call_time_door_ack_observed = TRUE;""",
+         """    R35CtpEnvelopeView view;
+    if (prefix == 0x1800u && action == 0x0000u &&
+        r35_call_ready(&g_r35_session) &&
+        g_r66_call_time_door_generation == g_r35_session.call_generation &&
+        r35_parse_ctp_envelope(body, body_len, &view) &&
+        view.connection == (g_r35_session.call_ctp_connection ^ 0x8000u) &&
+        view.acknowledgement == g_r66_call_time_door_sequence_after &&
+        memcmp(view.source_raw, g_r35_session.dest_logical, 10) == 0 &&
+        memcmp(view.dest_raw, g_r35_session.source_logical, 10) == 0) {
+        g_r66_call_time_door_ack_observed = TRUE;"""),
+        ("                v4_ring_observed =\n                    TRUE;",
+         """                p128_call_admission_deadline = g_get_monotonic_time() +
+                    120 * (gint64)G_USEC_PER_SEC;
+                if (p128_call_ambiguous &&
+                    r35_read_be16(body + 2) == (preview.connection ^ 0x8000u) &&
+                    preview.stage != PREVIEW_IDLE)
+                    preview_uncertain(); /* The same pair cannot demux both calls. */
+                else
+                    preview_stop();
+                if (p128_attached_generation &&
+                    r35_read_be16(body + 2) == (p128_attached_connection ^ 0x8000u))
+                    p128_attached_release_ambiguous = TRUE;
+                p128_attached_stop(p128_attached_generation);
+                printf("P128_RING_ADOPTED=%u\\n", g_r35_session.call_generation + 1u);
+                v4_ring_observed =
+                    TRUE;"""),
+        ('    printf("R42_ATTACHED_MEDIA_ACTIVE=true\\n");',
+         '    printf("P128_ATTACHED_ACTIVE=%u\\n", p128_attached_generation);'),
+        ("    r58_stop_drive(&g_r35_session);\n    fflush(stdout);",
+         "    fflush(stdout);"),
+        ("""    if (g_r54_call_adoption.diag.peer_capabilities_seen) {
+        r54_tx_terminal_failure(R53_STAGE_MEDIA_TRIGGER_REJECTED);""",
+         """    if (g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY &&
+        peer_view->sequence == g_r54_pending_peer_view.sequence)
+        return TRUE;
+    if (g_r54_call_adoption.diag.peer_capabilities_seen) {
+        r54_tx_terminal_failure(R53_STAGE_MEDIA_TRIGGER_REJECTED);"""),
+        ("""                    int r37_on_current_call =
+                        (r37_local_connection == g_r35_session.call_ctp_connection);""",
+         """                    int r37_on_current_call =
+                        !p128_call_ambiguous &&
+                        r37_local_connection == g_r35_session.call_ctp_connection &&
+                        memcmp(r37_view.source_raw, g_r35_session.dest_logical, 10) == 0 &&
+                        memcmp(r37_view.dest_raw, g_r35_session.source_logical, 10) == 0;"""),
+        ("""                        R35Result r37_rc = r37_handle_capability_cleared(
+                            &g_r35_session, &g_r37_telemetry, R35_FORM_TUNNEL);
+                        (void)p12_flush_tx();""",
+         """                        p128_attached_stop(g_r35_session.call_generation);
+                        if (g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY)
+                            g_r54_tx_state = R54_TX_STATE_IDLE;"""),
+        ("""                        R35Result r37_rc = r37_handle_remote_release(
+                            &g_r35_session, &g_r37_telemetry, R35_FORM_TUNNEL);
+                        (void)p12_flush_tx();""",
+         """                        p128_attached_stop(g_r35_session.call_generation);
+                        r35_teardown_call(&g_r35_session);
+                        g_r54_tx_state = R54_TX_STATE_IDLE;
+                        printf("P128_CALL_RELEASED=%u\\n", g_r35_session.call_generation);"""),
+        ("    r37_install_bounded_stop_control();",
+         """    p128_control_init();"""),
+        ("""    if (!g_file_test(STOP_FILE, G_FILE_TEST_EXISTS))
+        return G_SOURCE_CONTINUE;""",
+         """    if (!g_file_test(STOP_FILE, G_FILE_TEST_EXISTS)) {
+        p128_tick();
+        return G_SOURCE_CONTINUE;
+    }"""),
+        ("static gboolean\nstop_check_cb(gpointer data)",
+         "static void p128_tick(void);\n\nstatic gboolean\nstop_check_cb(gpointer data)"),
+        ("static gboolean\np80_try_forward_wrapped_rtp(",
+         "static gboolean p128_preview_rtp;\n\nstatic gboolean\np80_try_forward_wrapped_rtp("),
+        ("""    guint16 port = payload_type == 99u
+        ? P80_VIDEO_RTP_PORT : P80_AUDIO_RTP_PORT;
+
+    if (!*target_ready)""",
+         """    guint16 port = payload_type == 99u
+        ? P80_VIDEO_RTP_PORT : P80_AUDIO_RTP_PORT;
+    if (p128_preview_rtp)
+        port = payload_type == 99u ? 18199u : 18108u;
+    if (*target_ready)
+        target->sin_port = htons(port);
+
+    if (!*target_ready)"""),
+    ):
+        source = replace(source, old, new)
+
+    stop_tx = source.index("        case P12_TX_R35_MEDIA_STOP:")
+    close_tx = source.index("        case P12_TX_R42_MEDIA_CHANNEL_CLOSE:", stop_tx)
+    stop_completion = replace(
+        source[stop_tx:close_tx],
+        "                    g_r35_session.call_generation",
+        "                    p128_attached_generation",
+    )
+    source = source[:stop_tx] + stop_completion + source[close_tx:]
+
+    legacy_stop_result = r'''                        printf(
+                            "R37_PROTOCOL_STOP_RESULT=%s\n",
+                            r37_rc == R35_OK ? "STOP_SENT" : "NO_OP"
+                        );
+'''
+    if source.count(legacy_stop_result) != 2:
+        raise ValueError("P128 protocol STOP result anchors changed")
+    source = source.replace(legacy_stop_result, "")
+
+    # A new explicit action may still use the ordinary listener Door path.
+    # A call-time write must not interleave with the stopped owner's sequence.
+    door_media_ready = "        r42_media_stage == R42_MEDIA_ACTIVE;"
+    if source.count(door_media_ready) != 2:
+        raise ValueError("P128 call-time Door eligibility anchors changed")
+    source = source.replace(
+        door_media_ready, "        !p128_attached_stopping &&\n" + door_media_ready
+    )
+
+    close = source.index("            if (r42_media_stage == R42_MEDIA_CHANNEL_CLOSE_WAIT) {",
+                         source.index("            /* R42_ATTACHED_TRIGGER_BEGIN */"))
+    capabilities = source.index("            /* R42_CAPABILITIES_DIAGNOSTICS_BEGIN */", close)
+    source = source[:close] + source[capabilities:]
+    # Keep R68 body fingerprints as diagnostics. Suppression uses the exact
+    # CTP INVITE transaction key within this registered transport.
+    start = source.index("    gchar *digest =", source.index("\nv4_ring_is_retransmit("))
+    end = source.index("    g_free(digest);", start)
+    source = source[:start] + """    if (p128_ignore_invite(body, body_len))
+        return TRUE;
+    gchar *digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, body, body_len);
+    if (digest) {
+        printf("V4_RING_FRAME_SHA256=%s\\n", digest);
+        v4_ring_probe_emit(body, body_len, "INITIAL");
+    }
+""" + source[end:]
+    source = replace(source, "    return duplicate;\n}", "    return FALSE;\n}")
+
+    # Admit terminal evidence for the exact old media transaction even if
+    # R54 has already adopted another inbound call on this transport.
+    return replace(
+        source,
+        "        if (preview_receive(request_id, body, body_len)) {",
+        """        guint16 attached_close_word;
+        if (request_id == 0 && p128_attached_generation &&
+            p128_attached_stop_flushed == p128_attached_generation &&
+            r42_media_stage == R42_MEDIA_CHANNEL_CLOSE_WAIT &&
+            p12_parse_control_response(body, body_len, 4, p128_attached_channel,
+                FALSE, NULL, &attached_close_word)) {
+            if (attached_close_word == 0) {
+                p128_attached_close = TRUE;
+                r42_media_stage = R42_MEDIA_CLOSED;
+                r42_media_channel_id = 0;
+                p128_attached_terminal();
+            } else {
+                r42_media_stage = R42_MEDIA_FAILED;
+            }
+            p12_consume_post_ack(frame_len);
+            continue;
+        }
+        if (request_id == v4_ctpp_channel_id && p128_attached_generation) {
+            R35CtpEnvelopeView view;
+            if (r35_parse_ctp_envelope(body, body_len, &view) &&
+                view.connection == (p128_attached_connection ^ 0x8000u) &&
+                memcmp(view.source_raw, p128_attached_dest, 10) == 0 &&
+                memcmp(view.dest_raw, p128_attached_source, 10) == 0) {
+                if (p128_attached_refresh_deadline &&
+                    g_get_monotonic_time() < p128_attached_refresh_deadline &&
+                    view.flags == 0 && view.inner_len == 0 &&
+                    view.acknowledgement == g_r67_attached_refresh_sequence_after) {
+                    p128_attached_refresh_deadline = 0;
+                    printf("P128_ATTACHED_REFRESH_ACK=STRUCTURAL\\n");
+                    p12_consume_post_ack(frame_len);
+                    continue;
+                }
+                if ((view.flags == R35_CTP_FLAG_DATA || view.flags == R37_CTP_FLAG_FIN) &&
+                    view.inner_len >= 2u && r35_read_be16(view.inner_body) == R37_OP_RELEASE) {
+                    if (p128_attached_release_ambiguous) {
+                        /* No release attribution is safe for this reused pair. */
+                        p12_consume_post_ack(frame_len);
+                        continue;
+                    }
+                    p128_attached_release = TRUE;
+                    p128_attached_terminal();
+                }
+            }
+        }
+        if (preview_receive(request_id, body, body_len)) {""",
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    options = parser.parse_args()
+    options.output.write_text(transform(options.source.read_text(encoding="utf-8")), encoding="utf-8")

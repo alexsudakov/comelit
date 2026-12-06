@@ -1,0 +1,370 @@
+/* Compile with generated comelit-v4.c and the listener's normal dependencies.
+ * Only the wire and clock are substituted. No listener bootstrap is called. */
+#include <assert.h>
+#include <sys/socket.h>
+
+int harness_socket(int, int, int);
+ssize_t harness_sendto(int, const void *, size_t, int,
+    const struct sockaddr *, socklen_t);
+
+#define RUN_DIR "."
+#define main listener_main
+#define pseudo_tcp_socket_send harness_tcp_send
+#define pseudo_tcp_socket_get_error harness_tcp_error
+#define g_get_monotonic_time harness_time
+#define socket harness_socket
+#define sendto harness_sendto
+#include "comelit-v4.c"
+#undef sendto
+#undef socket
+#undef g_get_monotonic_time
+#undef pseudo_tcp_socket_get_error
+#undef pseudo_tcp_socket_send
+#undef main
+
+static guint8 sent_frame[512];
+static guint sent_length, sends, forwarded, stops;
+static gboolean block_write;
+static gint64 time_us = G_USEC_PER_SEC;
+static int commands;
+static PseudoTcpSocket *const stream = (PseudoTcpSocket *)&sent_frame;
+
+gint
+harness_tcp_send(PseudoTcpSocket *socket, const gchar *bytes, guint32 len)
+{
+    assert(socket == stream && len <= sizeof(sent_frame));
+    if (block_write)
+        return -1;
+    memcpy(sent_frame, bytes, len);
+    sent_length = len;
+    ++sends;
+    if (len == 23 && read_le32(sent_frame + 4) == 0 &&
+        memcmp(sent_frame + 16, "RTPC", 4) == 0)
+        assert(access(p128_marker, F_OK) == 0);
+    if (len == 68 && read_le32(sent_frame + 4) == v4_ctpp_channel_id &&
+        r35_read_be16(sent_frame + 16) == 0x0011 && sent_frame[18] == 0x94) {
+        assert(read_le16(sent_frame + 24) ==
+            (p128_attached_generation ? p128_attached_channel : preview.channel));
+        ++stops;
+    }
+    return len;
+}
+
+gint
+harness_tcp_error(PseudoTcpSocket *socket)
+{
+    assert(socket == stream && block_write);
+    return EWOULDBLOCK;
+}
+
+gint64
+harness_time(void)
+{
+    return time_us;
+}
+
+int
+harness_socket(int domain, int type, int protocol)
+{
+    assert(domain == AF_INET && type == SOCK_DGRAM && protocol == 0);
+    return 17;
+}
+
+ssize_t
+harness_sendto(int fd, const void *buf, size_t len, int flags,
+    const struct sockaddr *address, socklen_t address_length)
+{
+    const struct sockaddr_in *target = (const struct sockaddr_in *)address;
+    const guint8 *rtp = buf;
+    assert(fd == 17 && !flags && len == 13 && address_length == sizeof(*target));
+    assert((rtp[1] == 99 && ntohs(target->sin_port) == 18199) ||
+           (rtp[1] == 8 && ntohs(target->sin_port) == 18108));
+    assert(target->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    ++forwarded;
+    return len;
+}
+
+static void
+tick(void)
+{
+    assert(stop_check_cb(NULL) == G_SOURCE_CONTINUE);
+    assert(pseudo_tcp == stream && v4_listener_ready && v4_registered && !failed);
+}
+
+static void
+command(const char *text)
+{
+    size_t length = strlen(text);
+    assert(write(commands, text, length) == (ssize_t)length);
+    tick();
+}
+
+static void
+receive(guint32 channel, const guint8 *body, guint len)
+{
+    assert(post_ack_capture_len == 0);
+    post_ack_capture[0] = 0;
+    post_ack_capture[1] = 6;
+    write_le16(post_ack_capture + 2, len);
+    write_le32(post_ack_capture + 4, channel);
+    memcpy(post_ack_capture + 8, body, len);
+    post_ack_capture_len = len + 8;
+    assert(p12_process_post_uaut());
+    assert(post_ack_capture_len == 0 && !failed);
+}
+
+static void
+peer_message(guint16 connection, guint8 flags, guint8 sequence, guint8 ack,
+    const guint8 *inner, guint len)
+{
+    guint8 packet[72] = {0};
+    guint trailer = 8u + (len + 3u) / 4u * 4u;
+    packet[0] = flags;
+    packet[1] = 0x18;
+    r35_write_be16(packet + 2, connection);
+    packet[4] = sequence;
+    packet[5] = ack;
+    r35_write_be16(packet + 6, len);
+    if (len)
+        memcpy(packet + 8, inner, len);
+    memset(packet + trailer, 0xff, 4);
+    memcpy(packet + trailer + 4, V4_ENTRANCE, sizeof(V4_ENTRANCE));
+    memcpy(packet + trailer + 14, V4_FULL_ADDRESS, sizeof(V4_FULL_ADDRESS));
+    receive(v4_ctpp_channel_id, packet, trailer + 24);
+}
+
+static void
+peer_ctp(guint8 flags, guint8 sequence, guint8 ack, const guint8 *inner, guint len)
+{
+    peer_message(preview.connection ^ 0x8000u, flags, sequence, ack, inner, len);
+}
+
+static void
+incoming_ring(guint16 connection, guint8 opaque)
+{
+    const guint8 invite[40] = {0, 1, 0x49, 0x49, opaque};
+    peer_message(connection, 0xc0, 7, 0, invite, sizeof(invite));
+}
+
+static void
+incoming_capabilities(guint16 connection)
+{
+    const guint8 capabilities[8] = {0, 3, 0x50, 0x07, 0x1b};
+    peer_message(connection, R35_CTP_FLAG_DATA, 8, 0, capabilities, sizeof(capabilities));
+}
+
+static void
+rtpc_response(guint16 opcode, guint16 channel)
+{
+    guint8 packet[12] = {0};
+    write_le16(packet, opcode == 2 ? 0xabcd : 0x01ef);
+    write_le16(packet + 2, opcode);
+    write_le32(packet + 4, 4);
+    write_le16(packet + 8, channel);
+    receive(0, packet, sizeof(packet));
+}
+
+static void
+expect_mediareq(guint8 action, guint16 channel)
+{
+    assert(sent_length == 68 && read_le32(sent_frame + 4) == v4_ctpp_channel_id);
+    assert(r35_read_be16(sent_frame + 14) == 26);
+    assert(r35_read_be16(sent_frame + 16) == 0x0011 && sent_frame[18] == action);
+    assert(read_le16(sent_frame + 24) == channel);
+}
+
+static guint16
+open_preview(const char *start)
+{
+    command(start);
+    assert(access(p128_marker, F_OK) == 0 && preview.stage == PREVIEW_INVITE);
+    assert(sent_length == 80 && read_le32(sent_frame + 4) == v4_ctpp_channel_id);
+    assert(sent_frame[8] == 0xc0 && sent_frame[17] == 1);
+
+    peer_ctp(0, 0, 1, NULL, 0);
+    tick();
+    assert(sent_length == 48 && r35_read_be16(sent_frame + 16) == 3);
+    const guint8 capabilities[8] = {0, 3, 0x49, 0, 0x1b};
+    peer_ctp(0x40, 0, 2, capabilities, sizeof(capabilities));
+    tick();
+    assert(sent_length == 40 && sent_frame[8] == 0);
+    tick();
+    assert(sent_length == 23 && read_le32(sent_frame + 4) == 0);
+    assert(memcmp(sent_frame + 16, "RTPC", 4) == 0);
+    guint16 channel = read_le16(sent_frame + 20);
+    assert(channel && !p80_media_forwarding_enabled);
+    rtpc_response(2, channel);
+    tick();
+    expect_mediareq(0x14, channel);
+    assert(preview.stage == PREVIEW_ACTIVE && p80_media_forwarding_enabled);
+    return channel;
+}
+
+static void
+check_rtp(gboolean active)
+{
+    guint8 wrapped[21] = {0};
+    write_le16(wrapped + 2, 13);
+    wrapped[8] = 0x80;
+    wrapped[9] = 99;
+    wrapped[20] = 0x65;
+    assert(p80_try_forward_wrapped_rtp(wrapped, sizeof(wrapped)) == active);
+    wrapped[9] = 8;
+    assert(p80_try_forward_wrapped_rtp(wrapped, sizeof(wrapped)) == active);
+}
+
+int
+main(int argc, char **argv)
+{
+    assert(argc == 1 || (argc == 2 &&
+        (strcmp(argv[1], "attached") == 0 || strcmp(argv[1], "reconnect") == 0)));
+    int pipe_ends[2];
+    assert(pipe(pipe_ends) == 0);
+    if (pipe_ends[0] != STDIN_FILENO) {
+        assert(dup2(pipe_ends[0], STDIN_FILENO) == STDIN_FILENO);
+        close(pipe_ends[0]);
+    }
+    commands = pipe_ends[1];
+    assert(setenv("COMELIT_MEDIA_RESERVATION", "./reservation", 1) == 0);
+    p128_control_init();
+    pseudo_tcp = stream;
+    pseudotcp_open = TRUE;
+    v4_listener_ready = TRUE;
+    v4_registered = TRUE;
+    v4_ctpp_channel_id = 77;
+    p12_stage = P12_STAGE_V4_LISTEN_RING;
+
+    if (argc == 2 && strcmp(argv[1], "attached") == 0) {
+        incoming_ring(0x4300, 0);
+        incoming_capabilities(0x4300);
+        guint16 channel = p128_attached_channel;
+        assert(channel && p128_attached_generation == 1);
+        assert(p128_attached_deadline == time_us + 600 * (gint64)G_USEC_PER_SEC);
+        expect_mediareq(0x14, channel);
+        assert(r42_media_stage == R42_MEDIA_ACTIVE && p80_media_forwarding_enabled);
+
+        assert(g_r67_attached_refresh_timer_source_id);
+        r67_remove_attached_refresh_timer("harness");
+        assert(r67_attached_refresh_delay_cb(GUINT_TO_POINTER(1)) == G_SOURCE_REMOVE);
+        expect_mediareq(0x14, channel);
+        unsigned ack = g_r67_attached_refresh_sequence_after;
+        assert(p128_attached_refresh_deadline);
+        peer_message(0x4301, 0, 0, ack, NULL, 0);
+        assert(p128_attached_refresh_deadline);
+        peer_message(0x4300, 0, 0, ack, NULL, 0);
+        assert(!p128_attached_refresh_deadline);
+
+        block_write = TRUE;
+        command("attached-stop 1\n");
+        assert(p128_attached_stopping && !p80_media_forwarding_enabled && stops == 0);
+        rtpc_response(2, channel);
+        rtpc_response(4, channel);
+        assert(!p80_media_forwarding_enabled && !p128_attached_close);
+        time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC;
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        assert(stops == 1);
+        rtpc_response(4, channel);
+        assert(p128_reserved && p128_attached_generation == 1);
+        const guint8 release[2] = {0, 0x0e};
+        peer_message(0x4300, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+        assert(!p128_reserved && !p128_attached_generation && access(p128_marker, F_OK) != 0);
+        return 0;
+    }
+
+    if (argc == 2) {
+        assert(access(p128_marker, F_OK) == 0);
+        command("open 1\n");
+        assert(sends == 0 && preview.stage == PREVIEW_IDLE);
+        incoming_ring(0x4300, 0);
+        assert(g_r35_session.call_generation == 1 && g_r54_call_adoption.diag.invite_ack_sent);
+        incoming_capabilities(0x4300);
+        assert(g_r54_peer_data_ack_flushed && !p128_attached_generation &&
+            access(p128_marker, F_OK) == 0);
+        return 0;
+    }
+
+    guint16 first = open_preview("open 1\n");
+    check_rtp(TRUE);
+    assert(forwarded == 2);
+    time_us += 15 * G_USEC_PER_SEC;
+    tick();
+    expect_mediareq(0x14, first);
+    assert(preview.stage == PREVIEW_ACTIVE && preview.refresh_pending);
+    peer_ctp(0, 0, preview.refresh_ack - 1, NULL, 0);
+    assert(preview.refresh_pending);
+    peer_ctp(0, 0, preview.refresh_ack, NULL, 0);
+    assert(!preview.refresh_pending);
+
+    assert(preview.hard_deadline == (1 + 600) * (gint64)G_USEC_PER_SEC);
+    time_us = preview.hard_deadline;
+    tick();
+    assert(r35_read_be16(sent_frame + 16) == 0x70 && preview.release_sent);
+    check_rtp(FALSE);
+    tick();
+    /* The STOP flush can immediately hand off the same TX slot to CLOSE. */
+    assert(preview.stage == PREVIEW_TERMINAL && sent_length == 18 && stops == 1);
+    assert(read_le16(sent_frame + 8) == 0x01ef && read_le16(sent_frame + 16) == first);
+    rtpc_response(4, first + 1);
+    rtpc_response(4, first);
+    assert(access(p128_marker, F_OK) == 0 && preview.stage == PREVIEW_TERMINAL);
+    peer_ctp(0, 1, preview.release_ack, NULL, 0);
+    assert(access(p128_marker, F_OK) != 0 && preview.stage == PREVIEW_IDLE);
+
+    guint16 second = open_preview("open 2\n");
+    assert(second > first);
+    guint before = sends;
+    command("stop 1\n");
+    assert(preview.stage == PREVIEW_ACTIVE && sends == before);
+    const guint8 release[2] = {0, 0x0e};
+    peer_ctp(R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+    incoming_ring(0x4300, 0);
+    assert(g_r35_session.call_generation == 1 && g_r54_call_adoption.diag.invite_ack_sent);
+    assert(preview.stop_requested && !preview.close_confirmed && access(p128_marker, F_OK) == 0);
+    check_rtp(FALSE);
+    before = sends;
+    incoming_ring(0x4300, 1); /* Same CTP transaction, changed opaque bytes. */
+    assert(g_r35_session.call_generation == 1 && sends == before);
+    incoming_capabilities(0x4300);
+    assert(g_r54_peer_data_ack_flushed && !p128_attached_generation);
+    assert(g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY);
+    assert(r42_attempted_call_generation == 0);
+
+    incoming_ring(0x4301, 0); /* Identical payload, different transaction. */
+    assert(g_r35_session.call_generation == 2 && g_r54_call_adoption.diag.invite_ack_sent);
+    incoming_ring(0x4300, 0);
+    peer_message(0x4300, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+    assert(g_r35_session.call_generation == 2 && r35_call_ready(&g_r35_session));
+    incoming_capabilities(0x4301);
+    incoming_capabilities(0x4301); /* Peer data replay during deferred admission. */
+    assert(g_r54_peer_data_ack_flushed && !p128_attached_generation);
+    assert(g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY);
+
+    tick(); /* Peer RELEASE ACK. */
+    tick(); /* MEDIAREQ STOP and RTPC CLOSE. */
+    assert(preview.stage == PREVIEW_TERMINAL && stops == 2);
+    time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC;
+    tick();
+    rtpc_response(4, first);
+    assert(preview.stage == PREVIEW_TERMINAL && p128_reserved && !p128_attached_generation);
+    rtpc_response(4, second);
+    assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+    tick();
+    guint16 attached = p128_attached_channel;
+    assert(attached > second && p128_attached_generation == 2);
+    assert(r42_attempted_call_generation == 2);
+    expect_mediareq(0x14, attached);
+
+    before = sends;
+    command("attached-stop 1\n");
+    rtpc_response(4, second);
+    assert(sends == before && r42_media_stage == R42_MEDIA_ACTIVE);
+    peer_message(0x4301, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+    assert(!r35_call_ready(&g_r35_session) && p128_attached_stopping);
+    tick();
+    assert(stops == 3 && !p80_media_forwarding_enabled);
+    assert(r42_media_stage == R42_MEDIA_CHANNEL_CLOSE_WAIT);
+    /* Leave this absent CLOSE dirty for the separate reconnect invocation. */
+    assert(access(p128_marker, F_OK) == 0 && p128_attached_generation == 2);
+    return 0;
+}
