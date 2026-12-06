@@ -1,0 +1,40 @@
+# Матрица завершения Comelit
+
+Для каждой строки вести OFFLINE / PHYSICAL / NOT_RUN / BLOCKED отдельно, exact candidate, evidence, результат и остаточный риск. Старый live PASS на иной версии полезен как регрессия, не автоматически новый live PASS. Не требовать повторной физической Door/Gate активации ради формального отчёта, но не объявлять её проверенной без evidence.
+
+| ID | Сценарий | Критерий |
+|---|---|---|
+| A01 | HACS install/update | Корректная упаковка, manifest/version, bundled helper/libraries; совместимость config entry/entities; installed content readback |
+| A02 | Startup/listener | READY, штатная ротация/reconnect, нет лишних owners; отсутствие media startup из idle |
+| A03 | Normal preview | Явное открытие, декодируемый RTP/video, нормальное закрытие, доказанный terminal, listener продолжает работу, повторное открытие |
+| A04 | Media failure | Malformed/missing ACK, notify failure, EOF, timeout, cancellation, abrupt exit, reload; нет ложного release, повторного owner; при подтверждённом освобождении нет ложной блокировки |
+| A05 | Reservation | Owner/generation isolation, legacy marker, I/O uncertainty, stale responses, concurrent entries; старый owner не очищает новый, unknown stays closed |
+| A06 | Incoming Ring idle | Один реальный Ring → один comelit_ring, authoritative ringing, panel correct, backend remote release → idle |
+| A07 | Ring during preview | Не потерять и не продублировать Ring, корректный handoff, at most one upstream, без обязательной непрерывности старого RTP |
+| A08 | Distinct/retransmitted calls | Проверенная transaction attribution, delayed/duplicate/stale/ambiguous frames; нельзя invent native call ID |
+| A09 | Recording/snapshots | Integration-owned snapshot updates, 20 s retained recording, shared stream; просмотр/Ignore/record completion не завершают call |
+| A10 | Attached viewer | Join-only live owner; отсутствие active channel → bounded refusal, no hidden fallback owner; viewer close не останавливает чужой lease |
+| A11 | Lifetime | 600 s absolute ceiling, no extension, 60 s warm park only approved Entrance path; thumbnail/preload не открывают media |
+| A12 | HA Card | Общий UI, explicit Entrance, surveillance label/allowlist, focus once on new Ring, independent tabs, no hidden decoder |
+| A13 | Mini App | Server auth allowlist, shared card, WebCodecs/WSS, корректные fallbacks, close/cancellation, no leaked source or HLS capability |
+| A14 | Ring Telegram | Один message, snapshots edits, retained recording, backend state lifecycle; no switch toggle, no duplicate Ring action |
+| A15 | Door/Gate | One explicit accepted action→one press, nonce/mapping/auth, no retry; preserve owner restrictions; physical outcome separate |
+| A16 | OAuth/config | Safe refresh persistence/reconfigure, no token disclosure, no unauthorized replacement |
+| A17 | Native build | Project recipe, pinned verified inputs and dependency manifests, deterministic A/B hashes, BUILD_INFO/provenance, actual packaged binary identity |
+| A18 | Regression/CI | Base-owned policy, focused+full suites, compiled native harness, browser regressions, applicable GitHub test/offline-safety/validate-hacs/package |
+| A19 | Acceptance identity | Independent verification/review on immutable exact candidate, no fake native verdict, no unresolved material defect |
+| A20 | Recovery/operations | Bounded normal operation, explicit safe failure status, documented operator path for unprovable recovery; no extra service |
+
+## Проверки
+Прочитать актуальную [.dev/hermes-dev.yaml](../../.dev/hermes-dev.yaml), workflows и effective branch policy. На срезе семь base-owned commands: pytest tests/miniapp (Python 3.12), compileall miniapp/tests, node --check host.js, webcodecs.js, vendor/hls.min.js, comelit-card.js, sh safety-poc/scripts/dev_v2_offline_safety.sh; git diff --check дополнительно. Проверить реальные browser suites tests/miniapp/viewer.browser.cjs и webcodecs.browser.cjs по существующему CI, не подменять node --check; #348 фиксирует gap Native VERIFY. Не ослаблять policy для зелёного статуса. Для changed native inputs — штатная build recipe и full native regression; при неизменных inputs не пересобирать без причины.
+
+Локальные тесты не являются native VERIFY/Critic. До qualified PR согласовать с владельцем либо штатную Hermes-регистрацию локально подготовленного immutable candidate по реально поддерживаемому prepared/adopt contract, либо отдельный независимый квалификационный процесс с теми же обязательными проверками и без ложных Hermes receipts. Не обходить действующие gates или STOP. Review оценивает весь кандидат, блокирует материальные реалистичные дефекты и concrete safety/authority failures; Advisory не требует rework.
+
+## Physical acceptance (только отдельно авторизованные действия)
+1. Read-only preflight: exact installed files/helper, listener READY, call idle, no conflicting owners, reservation admission known, доступность нужных UI; установить baseline counters.
+2. Test A: обычное явное открытие/закрытие preview, terminal и listener; повторное открытие только если входит в согласованный budget.
+3. Test B: Ring из idle, доставка, recording/snapshot, call end.
+4. Test C: Ring во время preview, handoff, recording/viewer, terminal и follow-up open в согласованном лимите.
+Сценарии B/C — здесь план coverage, точная очередность и лимиты нового прогона согласовываются отдельно. Старый лимит P128 не переносить. При FAIL остановить следующие live шаги; сохранить безопасные маркеры, не повторять автоматически. Door/Gate отдельно; no live actions by default.
+
+Completion: все обязательные строки удовлетворены доказательствами или явным owner-approved disposition, квалифицированный PR, отдельный approved merge/deployment, актуальные physical results. При неустранимой material partial — BLOCKED/NOT_ACCEPTED, не формальный PASS. #319 закрывать только после доказанной соответствующей функциональной приёмки и решения владельца.
