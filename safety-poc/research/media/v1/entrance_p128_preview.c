@@ -227,15 +227,18 @@ preview_capabilities(void)
 static void
 preview_send_release(void)
 {
-    guint8 body[48] = {0};
-    preview_header(body, R35_CTP_FLAG_DATA, 14);
-    body[9] = 0x70;
-    memcpy(body + 10, preview_local, 10);
-    body[20] = 1;
-    memset(body + 24, 0xff, 4);
-    memcpy(body + 28, preview_local, 10);
-    memcpy(body + 38, preview_peer, 10);
-    (void)preview_queue(v4_ctpp_channel_id, body, sizeof(body));
+    /* Official-app capture a77103a1: CTP RELEASE, reason 0. The inner
+     * opcode is 0x000e; it is distinct from the CTP inner-length field. */
+    const guint8 body[3] = {0, R37_OP_RELEASE, 0};
+    guint8 packet[R45_PACKET_MAX_LEN];
+    unsigned length;
+    if (!r45_build_packet(packet, &length, R35_CTP_FLAG_DATA,
+            preview.connection, preview.sequence, preview.ack,
+            body, sizeof(body), preview_local, preview_peer)) {
+        preview_uncertain();
+        return;
+    }
+    (void)preview_queue(v4_ctpp_channel_id, packet, length);
 }
 
 static void

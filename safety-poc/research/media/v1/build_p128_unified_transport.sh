@@ -88,5 +88,8 @@ if [[ $# == 1 ]]; then
             /build/p128-harness attached
             /build/p128-harness
             /build/p128-harness reconnect
+            mkdir normal-close
+            cd normal-close
+            /build/p128-harness normal-close
         '
 fi

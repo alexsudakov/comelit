@@ -239,7 +239,33 @@ r42_media_profile(guint16 channel)
         ("static gboolean\nstop_check_cb(gpointer data)",
          "static void p128_tick(void);\n\nstatic gboolean\nstop_check_cb(gpointer data)"),
         ("static gboolean\np80_try_forward_wrapped_rtp(",
-         "static gboolean p128_preview_rtp;\n\nstatic gboolean\np80_try_forward_wrapped_rtp("),
+         """static gboolean p128_preview_rtp;
+
+/* A stopped receiver can still receive in-flight media. Consume only a
+ * structurally valid RTP packet with an already learned wrapper profile;
+ * never feed that media into PseudoTCP or learn a profile while inactive. */
+static gboolean
+p128_drop_stopped_rtp(const guint8 *packet, guint len)
+{
+    guint8 pt;
+    if (p80_media_forwarding_enabled || !packet || len < 20u ||
+        p80_read_le16(packet + 2u) + 8u != len ||
+        !p80_rtp_v2_shape(packet + 8u, len - 8u, &pt))
+        return FALSE;
+    const guint8 profile[6] = {
+        packet[0], packet[1], packet[4], packet[5], packet[6], packet[7]
+    };
+    return (pt == 99u && p80_video_profile_seen &&
+            memcmp(profile, p80_video_profile, sizeof(profile)) == 0) ||
+           (pt == 8u && p80_audio_profile_seen &&
+            memcmp(profile, p80_audio_profile, sizeof(profile)) == 0);
+}
+
+static gboolean
+p80_try_forward_wrapped_rtp("""),
+        ("    if (p80_try_forward_wrapped_rtp((const guint8 *)buf, len))",
+         """    if (p128_drop_stopped_rtp((const guint8 *)buf, len) ||
+        p80_try_forward_wrapped_rtp((const guint8 *)buf, len))"""),
         ("""    guint16 port = payload_type == 99u
         ? P80_VIDEO_RTP_PORT : P80_AUDIO_RTP_PORT;
 

@@ -40,7 +40,7 @@ jobs:
           assert pin_match, "media helper SHA pin missing"
           assert sha256((root / "native/comelit-media").read_bytes()).hexdigest() == pin_match.group(1)
           assert sha256((root / "native/comelit-v4").read_bytes()).hexdigest() == (
-              "3c8310cd24f111b9d22b43d7a6200d7d10ac2e354664323ef5d37501fff30061"
+              "d44f68ce01c1f871329c5db5aeea095ff514c65b7523a235089e491fd2b5ff4a"
           )
 
           included = sorted(
