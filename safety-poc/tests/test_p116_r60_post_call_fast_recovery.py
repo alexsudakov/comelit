@@ -30,6 +30,7 @@ R66_BUILD_INFO = MEDIA_V1 / "P116_R66_BUILD_INFO.txt"
 R67_BUILD_INFO = MEDIA_V1 / "P116_R67_BUILD_INFO.txt"
 R68_BUILD_INFO = MEDIA_V1 / "P116_R68_BUILD_INFO.txt"
 R128_BUILD_INFO = MEDIA_V1 / "P128_BUILD_INFO.txt"
+R129_BUILD_INFO = MEDIA_V1 / "P129_BUILD_INFO.txt"
 SUPERSEDED_R67_BINARY_SHA256 = "eabda869783f9b1efb578e3801b0b0e50c70fd52932960ba22c95003e28fbacb"
 R68_TRANSFORM = MEDIA_V1 / "entrance_p116_r68_ringid_probe_transform.py"
 # The shipped R68 listener artifact was rebuilt in the CORR-2 round with the
@@ -135,7 +136,9 @@ class R60A3A5PseudoTcpForensicTests(unittest.TestCase):
         # The latest shipped build's repository metadata becomes the
         # current binary identity gate.
         current_build_info = (
-            R128_BUILD_INFO
+            R129_BUILD_INFO
+            if R129_BUILD_INFO.is_file()
+            else R128_BUILD_INFO
             if R128_BUILD_INFO.is_file()
             else R68_BUILD_INFO
             if R68_BUILD_INFO.is_file()

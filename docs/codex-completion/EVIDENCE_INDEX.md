@@ -28,3 +28,11 @@ Official-app active-preview incoming Ring evidence (PR #334 / Issue #319): obser
 | Current HA logs/entity/installed hashes | HA | Fresh read-only preflight and acceptance |
 
 No claim that all old local files still exist. Ask owner for exact console location if missing; prefer sanitized extraction at source. P128 live Test A lacks wire capture of failing packet and native stderr details, so exact libnice reject cause remains NOT_PROVEN. Use official libnice 0.1.22 source and existing captures first; only propose new bounded live capture if offline gap materially blocks progress, with separate authorization and local handling.
+
+## P129 ACK follow-up (2026-12-07)
+
+| Evidence | Location | Meaning |
+|---|---|---|
+| P129 offline build identity | safety-poc/research/media/v1/P129_BUILD_INFO.txt | Exact inputs, reproducible A/B output hashes, and packaged b30 native helper |
+| P129 qualification and limitations | docs/codex-completion/P129_ACK_FOLLOWUP.md | Capture-derived ACK behavior, tests, and outstanding gates; not a native VERIFY receipt |
+| P129 status markers | docs/codex-completion/P129_BUILD_PROVENANCE.txt | Current local qualification and publication state |

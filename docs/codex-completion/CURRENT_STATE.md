@@ -33,3 +33,7 @@ P129 — обычный preview teardown + корректный terminal lifecyc
 - [#349](https://github.com/alexsudakov/comelit/pull/349) OPEN — исторический FINALIZE PR; проверить identity и назначение, не merge по названию.
 
 Следующая сессия перечитывает свежие main, PR/Issues, P129 status и deployed runtime. Никакое значение из этого среза не считается актуальным автоматически.
+
+## Current 2026-12-07 update
+
+See [P129 ACK follow-up](P129_ACK_FOLLOWUP.md). The b30 candidate is local and offline-qualified only; independent review, publication, installation, and physical acceptance remain pending. The b29 physical release failure remains preserved.
