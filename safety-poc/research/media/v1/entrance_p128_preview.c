@@ -124,6 +124,10 @@ static struct {
     gboolean released;
     gboolean release_sent;
     guint8 release_ack;
+    gboolean release_bad_envelope;
+    gboolean release_other_transaction;
+    gboolean release_unexpected_ack;
+    gboolean release_other_response;
     gboolean peer_release_pending;
     gboolean media_sent;
     gboolean opened;
@@ -163,6 +167,12 @@ preview_uncertain(void)
         return;
     r42_listener_rtp_arm(FALSE);
     p128_preview_rtp = FALSE;
+    if (preview.stage == PREVIEW_RELEASE && preview.release_sent && !preview.released) {
+        printf("P128_PREVIEW_RELEASE_TIMEOUT=%llu %d%d%d%d\n",
+            (unsigned long long)preview.generation,
+            !!preview.release_bad_envelope, !!preview.release_other_transaction,
+            !!preview.release_unexpected_ack, !!preview.release_other_response);
+    }
     preview.stage = PREVIEW_UNCERTAIN;
     preview_report("uncertain", preview.generation);
 }
@@ -363,14 +373,32 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
         }
     }
 
+    if (request_id != v4_ctpp_channel_id)
+        return FALSE;
+    gboolean awaiting_release = preview.stage == PREVIEW_RELEASE &&
+        preview.release_sent && !preview.released;
     R35CtpEnvelopeView view;
-    if (request_id != v4_ctpp_channel_id ||
-        !r35_parse_ctp_envelope(body, len, &view) ||
-        (view.flags & R35_CTP_FLAG_SYN_MASK) ||
+    if (!r35_parse_ctp_envelope(body, len, &view)) {
+        if (awaiting_release)
+            preview.release_bad_envelope = TRUE;
+        return FALSE;
+    }
+    if ((view.flags & R35_CTP_FLAG_SYN_MASK) ||
         view.connection != (preview.connection ^ 0x8000u) ||
         memcmp(view.source_raw, preview_peer, sizeof(preview_peer)) != 0 ||
-        memcmp(view.dest_raw, preview_local, sizeof(preview_local)) != 0)
+        memcmp(view.dest_raw, preview_local, sizeof(preview_local)) != 0) {
+        if (awaiting_release)
+            preview.release_other_transaction = TRUE;
         return FALSE;
+    }
+    if (awaiting_release) {
+        if (view.flags == 0 && view.inner_len == 0) {
+            if (view.acknowledgement != preview.release_ack)
+                preview.release_unexpected_ack = TRUE;
+        } else {
+            preview.release_other_response = TRUE;
+        }
+    }
 
     gboolean peer_release =
         (view.flags == R35_CTP_FLAG_DATA && view.inner_len == 14u &&
