@@ -20,7 +20,7 @@ The native harness checks the emitted empty ACK bytes, exact sequence/ACK fields
 
 ## Offline qualification performed
 
-- Pinned offline native build completed; A/B generated source and binary matched. Native helper SHA-256: `540f2b9b4190477a4945f047eb548094ceebb40182d4441df8ed920a3e04286a`.
+- Pinned offline native build completed; A/B generated source and binary matched. Native helper SHA-256: `7ae6987d76dfd38e23a82120cd66794ca82eacc3de95f6660b5800d78dd47aaf`.
 - Native harness modes `attached`, default, `reconnect`, and `normal-close` completed successfully in the network-disabled build container.
 - `pytest -q tests/miniapp`: 614 passed. Project offline-safety: exit 0, 2564 tests passed. `compileall`, the four acceptance JavaScript syntax checks, viewer browser tests, WebCodecs browser tests, and git diff --check passed.
 - The first broad pytest -q invocation was not a supported project command and stopped at collection because safety-poc/src and the repository namespace path were not on PYTHONPATH. It is not counted as a test pass or as an acceptance failure; project-defined suites were run separately.
@@ -35,3 +35,7 @@ Exact build inputs and hashes are recorded in [P129_BUILD_INFO.txt](../../safety
 3. Run supported GitHub checks/package, then follow the already authorized merge and installation route without changing the existing reservation during build or copy.
 4. After the installed b30 listener is verified READY/idle, perform only the bounded Entrance preview acceptance. Keep the reservation on any ambiguous RELEASE/CLOSE outcome. Ring and Door/Gate remain outside this camera test.
 5. Update the acceptance matrix with exact installed identity and observed result. Do not equate transport ACK, video delivery, or process exit with remote media release.
+
+## Independent review update
+
+Local review R1 of PR #373 at 5788d93117de3ee7b3504901ce7f66328575c729 found one P1: an identical retransmission while its control ACK is pending could be rejected as UNCERTAIN. This candidate coalesces that duplicate with the existing pending ACK and adds a regression harness case. Review R2 of the updated exact head remains pending; this is separate from native Hermes VERIFY/Critic.

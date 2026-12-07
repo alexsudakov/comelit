@@ -420,6 +420,10 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
             view.sequence == preview.control_ack_sequence &&
             preview.ack == (guint8)(view.sequence + 1u);
         if ((expected || duplicate) && view.acknowledgement == preview.sequence) {
+        /* An identical retransmission is already covered by this queued ACK. */
+        if (duplicate && p12_tx_pending &&
+            p12_tx_kind == P12_TX_PREVIEW_CONTROL_ACK)
+            return TRUE;
             guint8 packet[R45_PACKET_MAX_LEN];
             unsigned length;
             if (expected) {

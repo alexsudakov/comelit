@@ -262,6 +262,35 @@ check_preview_control_ack(void)
     assert(memcmp(sent_frame + 20, preview_local, sizeof(preview_local)) == 0);
     assert(memcmp(sent_frame + 30, preview_peer, sizeof(preview_peer)) == 0);
 
+    /* Coalesce a duplicate while its exact ACK is still queued. */
+    uint8_t pending_packet[R45_PACKET_MAX_LEN];
+    unsigned pending_length;
+    assert(r45_build_packet(pending_packet, &pending_length, 0,
+                            preview.connection, preview.sequence, preview.ack,
+                            NULL, 0, preview_local, preview_peer));
+    /* Seed the writer state that remains after an EWOULDBLOCK write. */
+    memcpy(p12_tx, pending_packet, pending_length);
+    p12_tx_len = pending_length;
+    p12_tx_offset = 0;
+    p12_tx_kind = P12_TX_PREVIEW_CONTROL_ACK;
+    p12_tx_pending = TRUE;
+    assert(p12_tx_pending && p12_tx_kind == P12_TX_PREVIEW_CONTROL_ACK &&
+           p12_tx_len == pending_length && p12_tx_offset == 0 &&
+           memcmp(p12_tx, pending_packet, pending_length) == 0);
+    before = sends;
+    peer_ctp(R35_CTP_FLAG_DATA, sequence, tx_sequence, connect,
+             sizeof(connect));
+    assert(sends == before && p12_tx_pending &&
+           p12_tx_kind == P12_TX_PREVIEW_CONTROL_ACK &&
+           p12_tx_len == pending_length && p12_tx_offset == 0 &&
+           memcmp(p12_tx, pending_packet, pending_length) == 0);
+    assert(preview.stage == stage && preview.sequence == tx_sequence &&
+           preview.ack == acknowledged && p128_reserved);
+    assert(p12_flush_tx());
+    assert(sends == before + 1 && sent_length == pending_length &&
+           memcmp(sent_frame, pending_packet, pending_length) == 0);
+    assert(!p12_tx_pending && preview.ack == acknowledged && p128_reserved);
+
     before = sends;
     peer_ctp(R35_CTP_FLAG_DATA, sequence, tx_sequence, connect, sizeof(connect));
     assert(sends == before + 1 && preview.ack == acknowledged);
