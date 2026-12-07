@@ -340,7 +340,7 @@ class Issue319MediaOwnerCallAdapterTests(unittest.TestCase):
     def test_packaged_native_helpers_match_base_evidence(self):
         expected = {
             "comelit-media": "b046e50bc9927c8947e9811cee20276d945c989389abe5ac37a6ee46a5416dab",
-            "comelit-v4": "f21a87ccc90bf0cf750adb923652909cf5db0b5aab879d1e950d1587dc9b38e3",
+            "comelit-v4": "540f2b9b4190477a4945f047eb548094ceebb40182d4441df8ed920a3e04286a",
         }
         native = ROOT.parent / "custom_components" / "comelit" / "native"
         for name, digest in expected.items():

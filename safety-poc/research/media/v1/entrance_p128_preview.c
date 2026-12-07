@@ -129,6 +129,8 @@ static struct {
     gboolean release_unexpected_ack;
     gboolean release_other_response;
     gboolean peer_release_pending;
+    gboolean control_ack_valid;
+    guint8 control_ack_sequence;
     gboolean media_sent;
     gboolean opened;
     gboolean close_confirmed;
@@ -409,6 +411,30 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
         /* Discard old-preview frames. On a reused pair, only RELEASE is
          * ambiguous here, so leave the new call's signaling to R54. */
         return g_r35_session.call_ctp_connection != preview.connection || peer_release;
+    }
+    if ((preview.stage == PREVIEW_ACTIVE || preview.stage == PREVIEW_RELEASE) &&
+        view.flags == R35_CTP_FLAG_DATA && view.inner_len == 2u &&
+        r35_read_be16(view.inner_body) == 0x000cu) {
+        gboolean expected = view.sequence == preview.ack;
+        gboolean duplicate = preview.control_ack_valid &&
+            view.sequence == preview.control_ack_sequence &&
+            preview.ack == (guint8)(view.sequence + 1u);
+        if ((expected || duplicate) && view.acknowledgement == preview.sequence) {
+            guint8 packet[R45_PACKET_MAX_LEN];
+            unsigned length;
+            if (expected) {
+                preview.ack = (guint8)(view.sequence + 1u);
+                preview.control_ack_valid = TRUE;
+                preview.control_ack_sequence = view.sequence;
+            }
+            if (!r45_build_packet(packet, &length, 0, preview.connection,
+                    preview.sequence, preview.ack, NULL, 0, preview_local, preview_peer) ||
+                !p12_queue_vip_frame(v4_ctpp_channel_id, packet, length,
+                    P12_TX_PREVIEW_CONTROL_ACK) ||
+                !p12_flush_tx())
+                preview_uncertain();
+        }
+        return TRUE;
     }
     if (peer_release) {
         preview.ack = view.sequence + 1u;

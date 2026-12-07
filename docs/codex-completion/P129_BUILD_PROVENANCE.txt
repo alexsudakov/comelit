@@ -1,0 +1,27 @@
+phase=P129_PREVIEW_CONTROL_ACK_FOLLOWUP
+base_commit=ba5a64056e531be27de0194e6cf5f8723cbcfd6c
+candidate_version=1.7.32b30
+candidate_commit=UNCOMMITTED_AT_BUILD
+change=ACK exact observed CTP DATA 0x000c in owned preview stages
+reservation_release=UNCHANGED exact RELEASE proof plus RTPC CLOSE proof
+physical_b29=FAIL_UNCONFIRMED_RELEASE after moving video
+physical_b30=NOT_RUN
+native_build=PASS
+reproducible_a_b=PASS
+native_harness=PASS attached default reconnect normal-close
+miniapp_pytest=PASS 614
+offline_safety=PASS 2564
+node_syntax=PASS four acceptance files
+viewer_browser=PASS
+webcodecs_browser=PASS
+compileall=PASS
+validate_hacs_structure=PASS (offline safety)
+embedded_miniapp_structure=PASS (offline safety)
+native_VERIFY=NOT_CLAIMED
+native_Critic=NOT_CLAIMED
+independent_review=PENDING
+merge=NOT_DONE
+deployment=NOT_DONE
+physical_b30=NOT_RUN
+
+Final ACK-state rebuild: reproducible A/B outputs both SHA-256 540f2b9b4190477a4945f047eb548094ceebb40182d4441df8ed920a3e04286a. Exact build inputs and generated-source hashes are recorded in P129_BUILD_INFO.txt.

@@ -241,6 +241,46 @@ open_preview(const char *start)
 }
 
 static void
+check_preview_control_ack(void)
+{
+    const guint8 connect[2] = {0, 0x0c};
+    guint8 sequence = preview.ack;
+    guint8 acknowledged = (guint8)(sequence + 1u);
+    guint8 tx_sequence = preview.sequence;
+    unsigned before = sends;
+    PreviewStage stage = preview.stage;
+
+    peer_ctp(R35_CTP_FLAG_DATA, sequence, tx_sequence, connect, sizeof(connect));
+    assert(sends == before + 1 && preview.ack == acknowledged);
+    assert(preview.stage == stage && preview.sequence == tx_sequence);
+    assert(!preview.released && !preview.peer_release_pending && p128_reserved);
+    assert(sent_length == 40 && sent_frame[8] == 0);
+    assert(r35_read_be16(sent_frame + 10) == preview.connection);
+    assert(sent_frame[12] == tx_sequence && sent_frame[13] == acknowledged);
+    assert(r35_read_be16(sent_frame + 14) == 0);
+    assert(memcmp(sent_frame + 16, "\xff\xff\xff\xff", 4) == 0);
+    assert(memcmp(sent_frame + 20, preview_local, sizeof(preview_local)) == 0);
+    assert(memcmp(sent_frame + 30, preview_peer, sizeof(preview_peer)) == 0);
+
+    before = sends;
+    peer_ctp(R35_CTP_FLAG_DATA, sequence, tx_sequence, connect, sizeof(connect));
+    assert(sends == before + 1 && preview.ack == acknowledged);
+    assert(sent_frame[12] == tx_sequence && sent_frame[13] == acknowledged);
+    assert(!preview.released && !preview.peer_release_pending && p128_reserved);
+
+    before = sends;
+    peer_ctp(R35_CTP_FLAG_DATA, (guint8)(acknowledged + 1u), tx_sequence,
+        connect, sizeof(connect));
+    assert(sends == before && preview.ack == acknowledged);
+    peer_ctp(R35_CTP_FLAG_DATA, (guint8)(acknowledged - 2u), tx_sequence,
+        connect, sizeof(connect));
+    assert(sends == before && preview.ack == acknowledged);
+    const guint8 other[2] = {0, 0x0d};
+    peer_ctp(R35_CTP_FLAG_DATA, acknowledged, tx_sequence, other, sizeof(other));
+    assert(sends == before && preview.ack == acknowledged);
+}
+
+static void
 check_rtp(gboolean active)
 {
     guint8 wrapped[21] = {0};
@@ -278,6 +318,7 @@ main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "normal-close") == 0) {
         for (unsigned attempt = 1; attempt <= 2; ++attempt) {
             guint16 channel = open_preview(attempt == 1 ? "open 1\n" : "open 2\n");
+            check_preview_control_ack();
             /* First close precedes all media; second close follows both tracks. */
             if (attempt == 2)
                 check_rtp(TRUE);
