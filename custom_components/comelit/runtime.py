@@ -2007,6 +2007,23 @@ class ComelitRingRuntime:
                 owner.revoke_readiness()
             elif state in {"released", "rejected", "uncertain"}:
                 owner.finish(released=state != "uncertain")
+        elif key == "P128_PREVIEW_RELEASE_TIMEOUT":
+            generation, _, flags = value.partition(" ")
+            owner = self._preview_owner
+            if (
+                owner is not None
+                and owner.process is process
+                and generation == str(owner.generation)
+                and not owner.finished.is_set()
+                and len(flags) == 4
+                and set(flags) <= {"0", "1"}
+            ):
+                _LOGGER.warning(
+                    "Comelit preview RELEASE unconfirmed "
+                    "(invalid envelope=%s, other transaction=%s, "
+                    "unexpected ACK=%s, other response=%s)",
+                    *[flag == "1" for flag in flags],
+                )
         elif key == "P128_ATTACHED_OWNER":
             current = self.attached_media_owner
             if value.isascii() and value.isdecimal() and 0 < len(value) <= 10 and (
