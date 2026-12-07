@@ -129,6 +129,10 @@ static struct {
     gboolean release_unexpected_ack;
     gboolean release_other_response;
     gboolean peer_release_pending;
+    guint control_ack_seen;
+    guint control_ack_rejected;
+    guint control_ack_queued;
+    guint control_ack_flushed;
     gboolean control_ack_valid;
     guint8 control_ack_sequence;
     gboolean media_sent;
@@ -170,6 +174,10 @@ preview_uncertain(void)
     r42_listener_rtp_arm(FALSE);
     p128_preview_rtp = FALSE;
     if (preview.stage == PREVIEW_RELEASE && preview.release_sent && !preview.released) {
+        printf("P130_PREVIEW_RELEASE_DIAG=%llu %u %u %u %u\n",
+            (unsigned long long)preview.generation,
+            preview.control_ack_seen, preview.control_ack_rejected,
+            preview.control_ack_queued, preview.control_ack_flushed);
         printf("P128_PREVIEW_RELEASE_TIMEOUT=%llu %d%d%d%d\n",
             (unsigned long long)preview.generation,
             !!preview.release_bad_envelope, !!preview.release_other_transaction,
@@ -415,15 +423,16 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
     if ((preview.stage == PREVIEW_ACTIVE || preview.stage == PREVIEW_RELEASE) &&
         view.flags == R35_CTP_FLAG_DATA && view.inner_len == 2u &&
         r35_read_be16(view.inner_body) == 0x000cu) {
+        preview.control_ack_seen++;
         gboolean expected = view.sequence == preview.ack;
         gboolean duplicate = preview.control_ack_valid &&
             view.sequence == preview.control_ack_sequence &&
             preview.ack == (guint8)(view.sequence + 1u);
         if ((expected || duplicate) && view.acknowledgement == preview.sequence) {
-        /* An identical retransmission is already covered by this queued ACK. */
-        if (duplicate && p12_tx_pending &&
-            p12_tx_kind == P12_TX_PREVIEW_CONTROL_ACK)
-            return TRUE;
+            /* An identical retransmission is already covered by this queued ACK. */
+            if (duplicate && p12_tx_pending &&
+                p12_tx_kind == P12_TX_PREVIEW_CONTROL_ACK)
+                return TRUE;
             guint8 packet[R45_PACKET_MAX_LEN];
             unsigned length;
             if (expected) {
@@ -434,9 +443,15 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
             if (!r45_build_packet(packet, &length, 0, preview.connection,
                     preview.sequence, preview.ack, NULL, 0, preview_local, preview_peer) ||
                 !p12_queue_vip_frame(v4_ctpp_channel_id, packet, length,
-                    P12_TX_PREVIEW_CONTROL_ACK) ||
-                !p12_flush_tx())
+                    P12_TX_PREVIEW_CONTROL_ACK)) {
                 preview_uncertain();
+                return TRUE;
+            }
+            preview.control_ack_queued++;
+            if (!p12_flush_tx())
+                preview_uncertain();
+        } else {
+            preview.control_ack_rejected++;
         }
         return TRUE;
     }
