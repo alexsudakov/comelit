@@ -11,6 +11,7 @@ ssize_t harness_sendto(int, const void *, size_t, int,
 #define main listener_main
 #define pseudo_tcp_socket_send harness_tcp_send
 #define pseudo_tcp_socket_get_error harness_tcp_error
+#define pseudo_tcp_socket_notify_packet harness_tcp_notify
 #define g_get_monotonic_time harness_time
 #define socket harness_socket
 #define sendto harness_sendto
@@ -19,15 +20,54 @@ ssize_t harness_sendto(int, const void *, size_t, int,
 #undef socket
 #undef g_get_monotonic_time
 #undef pseudo_tcp_socket_get_error
+#undef pseudo_tcp_socket_notify_packet
 #undef pseudo_tcp_socket_send
 #undef main
 
 static guint8 sent_frame[512];
 static guint sent_length, sends, forwarded, stops;
 static gboolean block_write;
+static unsigned notified;
 static gint64 time_us = G_USEC_PER_SEC;
 static int commands;
 static PseudoTcpSocket *const stream = (PseudoTcpSocket *)&sent_frame;
+
+gboolean
+harness_tcp_notify(PseudoTcpSocket *socket, const gchar *bytes, guint32 len)
+{
+    assert(socket == stream && bytes && len);
+    ++notified;
+    return FALSE; /* A media datagram is invalid PseudoTCP input. */
+}
+
+static void
+late_rtp(void)
+{
+    guint8 packet[38] = {0};
+    write_le16(packet + 2, sizeof(packet) - 8);
+    packet[8] = 0x80;
+    packet[9] = 99;
+    unsigned before = forwarded, notify_before = notified;
+    gboolean video_seen = p80_video_profile_seen, audio_seen = p80_audio_profile_seen;
+    recv_cb(NULL, stream_id, 1, sizeof(packet), (gchar *)packet, NULL);
+    assert(!failed && forwarded == before && notified == notify_before);
+    packet[9] = 8;
+    recv_cb(NULL, stream_id, 1, sizeof(packet), (gchar *)packet, NULL);
+    assert(!failed && forwarded == before && notified == notify_before);
+    assert(!p80_media_forwarding_enabled);
+    assert(video_seen == p80_video_profile_seen && audio_seen == p80_audio_profile_seen);
+    /* Unsupported payloads, malformed packets and control traffic pass through. */
+    packet[9] = 96;
+    assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
+    packet[9] = 99;
+    write_le16(packet + 2, sizeof(packet) - 9);
+    assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
+    write_le16(packet + 2, sizeof(packet) - 8);
+    packet[8] = 0;
+    assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
+    memset(packet, 0, sizeof(packet));
+    assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
+}
 
 gint
 harness_tcp_send(PseudoTcpSocket *socket, const gchar *bytes, guint32 len)
@@ -217,7 +257,8 @@ int
 main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 &&
-        (strcmp(argv[1], "attached") == 0 || strcmp(argv[1], "reconnect") == 0)));
+        (strcmp(argv[1], "attached") == 0 || strcmp(argv[1], "reconnect") == 0 ||
+         strcmp(argv[1], "normal-close") == 0)));
     int pipe_ends[2];
     assert(pipe(pipe_ends) == 0);
     if (pipe_ends[0] != STDIN_FILENO) {
@@ -233,6 +274,42 @@ main(int argc, char **argv)
     v4_registered = TRUE;
     v4_ctpp_channel_id = 77;
     p12_stage = P12_STAGE_V4_LISTEN_RING;
+
+    if (argc == 2 && strcmp(argv[1], "normal-close") == 0) {
+        for (unsigned attempt = 1; attempt <= 2; ++attempt) {
+            guint16 channel = open_preview(attempt == 1 ? "open 1\n" : "open 2\n");
+            /* First close precedes all media; second close follows both tracks. */
+            if (attempt == 2)
+                check_rtp(TRUE);
+            command(attempt == 1 ? "stop 1\n" : "stop 2\n");
+            assert(preview.stop_requested && preview.release_sent);
+            assert(sent_length == 44 && sent_frame[8] == R35_CTP_FLAG_DATA);
+            assert(r35_read_be16(sent_frame + 14) == 3);
+            assert(r35_read_be16(sent_frame + 16) == R37_OP_RELEASE);
+            assert(sent_frame[18] == 0);
+            check_rtp(FALSE);
+            late_rtp();
+            tick();
+            assert(preview.stage == PREVIEW_TERMINAL);
+            rtpc_response(4, channel + 1);
+            peer_ctp(0, 0, preview.release_ack - 1, NULL, 0);
+            assert(p128_reserved && preview.stage == PREVIEW_TERMINAL);
+            if (attempt == 1) {
+                rtpc_response(4, channel);
+                assert(p128_reserved);
+                peer_ctp(0, 0, preview.release_ack, NULL, 0);
+            } else {
+                peer_ctp(0, 0, preview.release_ack, NULL, 0);
+                assert(p128_reserved);
+                rtpc_response(4, channel);
+            }
+            assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+            late_rtp();
+            assert(access(p128_marker, F_OK) != 0);
+            assert(v4_listener_ready && pseudotcp_open && !failed);
+        }
+        return 0;
+    }
 
     if (argc == 2 && strcmp(argv[1], "attached") == 0) {
         incoming_ring(0x4300, 0);
@@ -299,7 +376,12 @@ main(int argc, char **argv)
     assert(preview.hard_deadline == (1 + 600) * (gint64)G_USEC_PER_SEC);
     time_us = preview.hard_deadline;
     tick();
-    assert(r35_read_be16(sent_frame + 16) == 0x70 && preview.release_sent);
+    /* Capture-derived RELEASE contract, independent of the serializer. */
+    assert(sent_length == 44 && preview.release_sent);
+    assert(sent_frame[8] == R35_CTP_FLAG_DATA);
+    assert(r35_read_be16(sent_frame + 14) == 3);
+    assert(r35_read_be16(sent_frame + 16) == R37_OP_RELEASE);
+    assert(sent_frame[18] == 0);
     check_rtp(FALSE);
     tick();
     /* The STOP flush can immediately hand off the same TX slot to CLOSE. */

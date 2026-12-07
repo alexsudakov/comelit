@@ -239,7 +239,28 @@ r42_media_profile(guint16 channel)
         ("static gboolean\nstop_check_cb(gpointer data)",
          "static void p128_tick(void);\n\nstatic gboolean\nstop_check_cb(gpointer data)"),
         ("static gboolean\np80_try_forward_wrapped_rtp(",
-         "static gboolean p128_preview_rtp;\n\nstatic gboolean\np80_try_forward_wrapped_rtp("),
+         """static gboolean p128_preview_rtp;
+
+/* In-flight media can arrive even if STOP preceded the first RTP packet.
+ * A valid wrapper has a nonzero length in bytes 2..3, so its first four
+ * bytes cannot be the zero PseudoTCP conversation. No profile is learned. */
+_Static_assert(PSEUDOTCP_CONVERSATION == 0, "Recheck RTP/PseudoTCP demux");
+static gboolean
+p128_drop_stopped_rtp(const guint8 *packet, guint len)
+{
+    guint8 pt;
+    if (p80_media_forwarding_enabled || !packet || len < 20u ||
+        p80_read_le16(packet + 2u) + 8u != len ||
+        !p80_rtp_v2_shape(packet + 8u, len - 8u, &pt))
+        return FALSE;
+    return pt == 99u || pt == 8u;
+}
+
+static gboolean
+p80_try_forward_wrapped_rtp("""),
+        ("    if (p80_try_forward_wrapped_rtp((const guint8 *)buf, len))",
+         """    if (p128_drop_stopped_rtp((const guint8 *)buf, len) ||
+        p80_try_forward_wrapped_rtp((const guint8 *)buf, len))"""),
         ("""    guint16 port = payload_type == 99u
         ? P80_VIDEO_RTP_PORT : P80_AUDIO_RTP_PORT;
 

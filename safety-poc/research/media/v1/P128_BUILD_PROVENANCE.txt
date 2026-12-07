@@ -1,47 +1,44 @@
-P128 SOURCE+BINARY CANDIDATE PROVENANCE
-=======================================
-
-produced_by=operator_controlled_build_not_developer
-developer_task=t_91640ef8
-developer_run=316
-developer_candidate_tree=226624a17dd2f4db2fa0d3ba5a064ede457bcccc
-developer_tracked_diff_sha256=51e1b16be81ffda4a380490cf0872ad951916b29201b7d722bb6edb152d635cb
-base_sha=22b3fddac0089a3e1ac8b717e2c2f70882b5b891
-
-builder=safety-poc/research/media/v1/build_p128_unified_transport.sh
-builder_sha256=4f5560676e4177dc14dd1b23b5db944938862a11e4d1223d856ecc78ea1d0bf6
-build_info=safety-poc/research/media/v1/P128_BUILD_INFO.txt
-alpine_image_id=sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
+P129 PREVIEW TEARDOWN CANDIDATE PROVENANCE
+produced_by=owner_authorized_local_executor
+base_sha=908fae7c8c7f68c60b2b949cdb5d006ad419fde7
+architecture=P128_unified_transport
+change=correct_RELEASE_opcode_and_demux_inflight_RTP_including_early_close
+native_VERIFY=NOT_CLAIMED
+native_Critic=NOT_CLAIMED
+physical_acceptance=NOT_RUN
+production_deployment=NOT_DONE
+independent_review=required_before_qualified_PR
+build_recipe=safety-poc/research/media/v1/build_p128_unified_transport.sh
 apk_closure=/home/hermes/musl-apk-closure-p80
+apk_manifest=MANIFEST.sha256
+reproducible_a_b_cmp=PASS
+harness_modes=PASS_attached_default_reconnect_normal-close
+regression_old_recv_path=assertion_failure_late_rtp_with_NOTIFY_PACKET_FAIL_LEN38
+miniapp_tests=614_PASS
+offline_safety_tests=2564_PASS
+playwright=1.62.1
+viewer_browser=PASS
+webcodecs_browser=PASS
+capture_release_sha256=a77103a1c55330b7245e33a0003b877897308efa278e48574265411327775bc5
+capture_overlap_sha256=c6cc6cf4ca35efe25e0564bd9c025d43bb7d5253f1ce265ce078e539fc1f6ec5
+raw_captures_public=false
+unknown_remote_release_remains_blocked=true
+legacy_marker_automatic_removal=false
+version_note=existing_b26_manifest_no_release_or_installation_performed
+phase=P128_UNIFIED_NATIVE_TRANSPORT_STAGE_2_AND_3
+builder_sha256=ca2fbffed77b93be0c6b80c5cc697e0efc3eebe2c4f2ffdcf674ed2f882682c3
+base_source_sha256=5827d9fd043b85fc0c59a31661a1a125c6b239771e2a70c3e5afdd95f1a03c73
+r68_source_sha256=566ff0e554f3f2b1c7b2c89bfc1b7b3cdbb0d40a0c1eeba79500ad6f20cba420
+r68_transform_sha256=07e89b14a8aae4f5630b24f4bff29043e9d71b1659bfe786836258e64579fd84
+preview_source_sha256=6bd057d5506a0b689506b2128bf2f2a4c60001d0b3d65a4434607acf21428a94
+transform_sha256=9cbef6607acd66fe168f5a146e8f9d6dff26fe7fcf187a0d98edef5735eacd42
+harness_source_sha256=650532221768cc388d68697690c92f71839a5dbc35748be7beba60bc4c0e2c7b
+alpine_image_id=sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
 apk_manifest_sha256=6da07d55894e45dab3be425b90761ea88c121dbfe89871743ef16212b3c85cc1
 compiler=cc (Alpine 15.2.0) 15.2.0
+generated_source_sha256=da9047f8685bd8cc049f122bc2b7bc9c9894354912f7450a4d0b170eb6f43721
+native_binary_sha256=6c391624979edabc50cc56bd6c8419e20ca2bd4b42822a1ed70b70a81ca67576
+build_b_sha256=6c391624979edabc50cc56bd6c8419e20ca2bd4b42822a1ed70b70a81ca67576
+harness_sha256=c08b6fd37a2baf19729aab9cd4ec61a507d7a36cfb5c6d686580a338b8161a4a
 interpreter=/lib/ld-musl-x86_64.so.1
 needed=libc.musl-x86_64.so.1,libglib-2.0.so.0,libgobject-2.0.so.0,libnice.so.10
-
-generated_source_sha256=ffe38dfbb4bbe7a0cc0da0eb647a6df6906aa96b22f03f33e62b2bcc4343fda2
-native_binary_sha256=3c8310cd24f111b9d22b43d7a6200d7d10ac2e354664323ef5d37501fff30061
-build_a_sha256=3c8310cd24f111b9d22b43d7a6200d7d10ac2e354664323ef5d37501fff30061
-build_b_sha256=3c8310cd24f111b9d22b43d7a6200d7d10ac2e354664323ef5d37501fff30061
-harness_sha256=9ab84001ee33dd590306df1859a7d8af0170c77c50b40c8cb4f7ef06fa0bc978
-reproducible_a_b_cmp=PASS
-harness_modes=PASS attached,default,reconnect
-readelf_interpreter=PASS
-readelf_needed=PASS
-glibc_symbols=absent
-
-corrections_vs_developer_candidate:
-  - file=safety-poc/research/media/v1/build_p128_unified_transport.sh
-    change=add --security-opt apparmor=unconfined to both docker run invocations
-    reason=host daemon cannot read /sys/kernel/security/apparmor/profiles; every existing ct122 builder already passes this flag; no isolation or network change (--network none retained)
-  - file=safety-poc/tests/native/p128_unified_transport_harness.c
-    change=include <sys/socket.h> and declare harness_socket/harness_sendto before including comelit-v4.c
-    reason=fortify/glib include order made the macro-renamed sendto undeclared under Alpine 15.2.0; harness-only fix, generated listener source unchanged
-  - file=safety-poc/tests/test_issue319_media_owner_call_adapter.py
-    change=current packaged comelit-v4 pin updated to the built binary
-    reason=binary identity gate
-  - file=safety-poc/tests/test_p116_r60_post_call_fast_recovery.py
-    change=prefer P128_BUILD_INFO.txt as the current binary identity metadata
-    reason=latest shipped build provenance follows the existing R63..R68 pattern
-
-production_python_behavior_changed=false
-production_native_source_changed=false
