@@ -2007,6 +2007,25 @@ class ComelitRingRuntime:
                 owner.revoke_readiness()
             elif state in {"released", "rejected", "uncertain"}:
                 owner.finish(released=state != "uncertain")
+        elif key == "P130_PREVIEW_RELEASE_DIAG":
+            fields = value.split()
+            owner = self._preview_owner
+            if (
+                owner is not None
+                and owner.process is process
+                and not owner.finished.is_set()
+                and len(fields) == 5
+                and fields[0] == str(owner.generation)
+                and all(
+                    field.isascii() and field.isdecimal() and len(field) <= 10
+                    for field in fields[1:]
+                )
+            ):
+                _LOGGER.warning(
+                    "Comelit preview control ACK (seen=%s, rejected=%s, "
+                    "queued=%s, flushed=%s)",
+                    *fields[1:],
+                )
         elif key == "P128_PREVIEW_RELEASE_TIMEOUT":
             generation, _, flags = value.partition(" ")
             owner = self._preview_owner

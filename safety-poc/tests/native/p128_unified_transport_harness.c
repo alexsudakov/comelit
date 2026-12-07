@@ -263,6 +263,10 @@ check_preview_control_ack(void)
     assert(memcmp(sent_frame + 30, preview_peer, sizeof(preview_peer)) == 0);
 
     /* A real EWOULDBLOCK leaves the framed ACK pending for duplicate coalescing. */
+    guint seen = preview.control_ack_seen;
+    guint rejected = preview.control_ack_rejected;
+    guint queued = preview.control_ack_queued;
+    guint flushed = preview.control_ack_flushed;
     block_write = TRUE;
     before = sends;
     peer_ctp(R35_CTP_FLAG_DATA, sequence, tx_sequence, connect,
@@ -284,6 +288,8 @@ check_preview_control_ack(void)
            preview.ack == acknowledged && p128_reserved);
     block_write = FALSE;
     assert(p12_flush_tx());
+    assert(preview.control_ack_seen == seen + 2 && preview.control_ack_rejected == rejected &&
+           preview.control_ack_queued == queued + 1 && preview.control_ack_flushed == flushed + 1);
     assert(sends == before + 1 && sent_length == pending_length &&
            memcmp(sent_frame, pending_packet, pending_length) == 0);
     assert(!p12_tx_pending && preview.ack == acknowledged && p128_reserved);

@@ -195,3 +195,29 @@ def test_ring_observed_is_scoped_to_the_current_session():
     assert instance.ring_observed is False
     instance._ring_observed_at = time.monotonic()
     assert instance.ring_observed is True
+
+
+def test_preview_release_diagnostics_log_only_current_owner(caplog):
+    async def scenario():
+        runtime, dispatch, _, _, _ = _listener()
+        await dispatch("P128_CONTROL_READY=true")
+        preview = runtime.request_preview(lambda line: None)
+        await dispatch("P128_PREVIEW=1 active", "P128_PREVIEW=1 stopping")
+        await dispatch(
+            "P130_PREVIEW_RELEASE_DIAG=2 9 0 9 9",
+            "P130_PREVIEW_RELEASE_DIAG=1 x 0 0 0",
+            "P130_PREVIEW_RELEASE_DIAG=1 5 1 3 2",
+            "P128_PREVIEW_RELEASE_TIMEOUT=1 0000",
+            "P128_PREVIEW=1 uncertain",
+            "P130_PREVIEW_RELEASE_DIAG=1 9 0 9 9",
+        )
+        messages = [r.getMessage() for r in caplog.records]
+        diagnostics = [msg for msg in messages if "preview control ACK" in msg]
+        assert diagnostics == [
+            "Comelit preview control ACK (seen=5, rejected=1, queued=3, flushed=2)"
+        ]
+        assert any("preview RELEASE unconfirmed" in msg for msg in messages)
+        assert preview.finished.is_set() and not preview.released
+        await dispatch()
+
+    asyncio.run(scenario())

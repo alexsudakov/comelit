@@ -147,6 +147,7 @@ r42_media_profile(guint16 channel)
             break;
 
         case P12_TX_PREVIEW_CONTROL_ACK:
+            preview.control_ack_flushed++;
             break;
 
         case P12_TX_R54_INVITE_ACK:
