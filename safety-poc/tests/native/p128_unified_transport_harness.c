@@ -302,6 +302,8 @@ main(int argc, char **argv)
                 0, 0, preview.release_ack, NULL, 0);
             tick();
             assert(sends == before_ack && !preview.released && !preview.close_confirmed);
+            assert(preview.release_unexpected_ack && preview.release_other_transaction);
+            assert(!preview.release_bad_envelope && !preview.release_other_response);
             assert(p128_reserved && access(p128_marker, F_OK) == 0);
             peer_ctp(0, 0, preview.release_ack, NULL, 0);
             assert(preview.released && p128_reserved);
@@ -324,6 +326,13 @@ main(int argc, char **argv)
         command("stop 3\n");
         unsigned before_timeout = sends;
         guint8 old_ack = preview.release_ack;
+        assert(!preview.release_unexpected_ack && !preview.release_other_transaction);
+        const guint8 malformed[32] = {0};
+        receive(v4_ctpp_channel_id, malformed, sizeof(malformed));
+        const guint8 other_response[2] = {0, 3};
+        peer_ctp(R35_CTP_FLAG_DATA, 0, old_ack, other_response, sizeof(other_response));
+        assert(preview.release_bad_envelope && preview.release_other_response);
+        assert(!preview.released && sends == before_timeout);
         time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC + 1;
         tick();
         assert(preview.stage == PREVIEW_UNCERTAIN && p128_reserved);
