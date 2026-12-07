@@ -27,3 +27,5 @@ physical_b30=NOT_RUN
 Final ACK-state rebuild: reproducible A/B outputs both SHA-256 7ae6987d76dfd38e23a82120cd66794ca82eacc3de95f6660b5800d78dd47aaf. Exact build inputs and generated-source hashes are recorded in P129_BUILD_INFO.txt.
 
 independent_review_r1=FAIL (pending identical ACK retransmission); corrected and covered in current candidate; independent R2 pending
+
+final_harness_backpressure=PASS (real block_write/EWOULDBLOCK; framed VIP ACK retained, duplicate coalesced, flush and replay verified)

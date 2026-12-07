@@ -38,4 +38,4 @@ Exact build inputs and hashes are recorded in [P129_BUILD_INFO.txt](../../safety
 
 ## Independent review update
 
-Local review R1 of PR #373 at 5788d93117de3ee7b3504901ce7f66328575c729 found one P1: an identical retransmission while its control ACK is pending could be rejected as UNCERTAIN. This candidate coalesces that duplicate with the existing pending ACK and adds a regression harness case. Review R2 of the updated exact head remains pending; this is separate from native Hermes VERIFY/Critic.
+Local review R1 of PR #373 at 5788d93117de3ee7b3504901ce7f66328575c729 found one P1: an identical retransmission while its control ACK is pending could be rejected as UNCERTAIN. The code now coalesces that duplicate with the existing pending ACK. The regression harness uses its block_write fixture to force EWOULDBLOCK, confirms the framed ACK remains byte-identical while pending, then flushes it and checks replay. Review R2 of the final exact head remains pending; this is separate from native Hermes VERIFY/Critic.
