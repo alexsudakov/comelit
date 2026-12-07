@@ -289,25 +289,49 @@ main(int argc, char **argv)
             assert(sent_frame[18] == 0);
             check_rtp(FALSE);
             late_rtp();
+            /* A peer may delay/coalesce ACKs. Do not send STOP/CLOSE before
+             * the RELEASE ACK, as observed in the official app captures. */
+            unsigned before_ack = sends;
+            for (unsigned wait = 0; wait < 3; ++wait)
+                tick();
+            assert(sends == before_ack && preview.stage == PREVIEW_RELEASE);
+            rtpc_response(4, channel); /* Premature CLOSE cannot prove release. */
+            peer_ctp(0, 0, preview.release_ack - 1, NULL, 0);
+            peer_ctp(0, 0, preview.release_ack + 1, NULL, 0);
+            peer_message((preview.connection ^ 0x8000u) + 1u,
+                0, 0, preview.release_ack, NULL, 0);
+            tick();
+            assert(sends == before_ack && !preview.released && !preview.close_confirmed);
+            assert(p128_reserved && access(p128_marker, F_OK) == 0);
+            peer_ctp(0, 0, preview.release_ack, NULL, 0);
+            assert(preview.released && p128_reserved);
             tick();
             assert(preview.stage == PREVIEW_TERMINAL);
+            assert(sent_length == 18 && read_le32(sent_frame + 4) == 0);
+            assert(read_le16(sent_frame + 10) == 3);
+            assert(read_le16(sent_frame + 16) == channel);
             rtpc_response(4, channel + 1);
-            peer_ctp(0, 0, preview.release_ack - 1, NULL, 0);
-            assert(p128_reserved && preview.stage == PREVIEW_TERMINAL);
-            if (attempt == 1) {
-                rtpc_response(4, channel);
-                assert(p128_reserved);
-                peer_ctp(0, 0, preview.release_ack, NULL, 0);
-            } else {
-                peer_ctp(0, 0, preview.release_ack, NULL, 0);
-                assert(p128_reserved);
-                rtpc_response(4, channel);
-            }
+            assert(p128_reserved && !preview.close_confirmed);
+            rtpc_response(4, channel);
             assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
             late_rtp();
             assert(access(p128_marker, F_OK) != 0);
             assert(v4_listener_ready && pseudotcp_open && !failed);
         }
+        /* An absent ACK remains a bounded failure; never infer release or
+         * continue the teardown writes when it has not been proved. */
+        (void)open_preview("open 3\n");
+        command("stop 3\n");
+        unsigned before_timeout = sends;
+        guint8 old_ack = preview.release_ack;
+        time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC + 1;
+        tick();
+        assert(preview.stage == PREVIEW_UNCERTAIN && p128_reserved);
+        assert(sends == before_timeout && access(p128_marker, F_OK) == 0);
+        peer_ctp(0, 0, old_ack, NULL, 0);
+        command("open 4\n");
+        assert(preview.stage == PREVIEW_UNCERTAIN && p128_reserved);
+        assert(sends == before_timeout && !p80_media_forwarding_enabled);
         return 0;
     }
 
@@ -384,13 +408,18 @@ main(int argc, char **argv)
     assert(sent_frame[18] == 0);
     check_rtp(FALSE);
     tick();
-    /* The STOP flush can immediately hand off the same TX slot to CLOSE. */
+    assert(preview.stage == PREVIEW_RELEASE && stops == 0);
+    peer_ctp(0, 1, preview.release_ack, NULL, 0);
+    assert(preview.released && p128_reserved);
+    tick();
+    /* After RELEASE proof, STOP can hand the same TX slot to CLOSE. */
     assert(preview.stage == PREVIEW_TERMINAL && sent_length == 18 && stops == 1);
     assert(read_le16(sent_frame + 8) == 0x01ef && read_le16(sent_frame + 16) == first);
     rtpc_response(4, first + 1);
-    rtpc_response(4, first);
+    time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC;
+    tick(); /* Matching CLOSE remains admissible while awaiting terminal. */
     assert(access(p128_marker, F_OK) == 0 && preview.stage == PREVIEW_TERMINAL);
-    peer_ctp(0, 1, preview.release_ack, NULL, 0);
+    rtpc_response(4, first);
     assert(access(p128_marker, F_OK) != 0 && preview.stage == PREVIEW_IDLE);
 
     guint16 second = open_preview("open 2\n");

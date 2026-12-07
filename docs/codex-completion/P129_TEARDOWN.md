@@ -1,15 +1,13 @@
-# P129 preview teardown candidate
+# P129 preview teardown
 
-The unified P128 architecture is retained. The official-app capture with SHA256 a77103a1c55330b7245e33a0003b877897308efa278e48574265411327775bc5 establishes CTP DATA RELEASE with inner opcode 0x000e, length 3, reason 0. P128 incorrectly sent opcode 0x0070 with length 14. The preview now uses the existing packet serializer with the observed RELEASE body.
+The unified P128 architecture is retained. The b27 candidate corrected the RELEASE body to CTP DATA opcode 0x000e, length 3, reason 0. It also keeps valid late RTP off the PseudoTCP receive path after forwarding is disarmed, including close before first RTP.
 
-A separate deterministic defect occurs after RTP disarm: the old recv_cb sends in-flight wrapped RTP to PseudoTCP because forwarding is disabled. The new guard consumes structurally valid supported RTP while forwarding is off, including before the first media packet. A compile-time assertion pins PseudoTCP conversation zero; valid wrapped RTP has nonzero length in bytes 2..3, so these formats cannot overlap. It neither forwards nor learns inactive profiles. Unsupported payload types, malformed packets and PseudoTCP control traffic retain their existing handling. Generic PseudoTCP failure handling is unchanged. An offline recv_cb regression reproduces NOTIFY_PACKET failure on the old dispatch path and passes on the corrected path. Without a wire capture of failing Test A, its precise packet/cause remains unproven.
+## Physical Test A on b27
 
-## Terminal and recovery contract
+The owner saw moving video in Mini App and the local receiver counted up to 700 video packets. Closing the viewer resulted in an unconfirmed teardown and a retained reservation. The original native process survived and the listener remained READY. Read-only inspection identified TERMINAL with release_sent=true, released=false and close_confirmed=true. The reason why the RELEASE acknowledgement was absent or rejected on the live wire remains unproven.
 
-Release still requires the generation-scoped peer release/ACK and matching RTPC close confirmation. Local process exit, timeout, reconnect and viewer close do not release the durable reservation. Normal-close regression covers two explicit open/close cycles (before first RTP and after both tracks), wrong ACK/channel rejection and both ACK/CLOSE arrival orders. A late confirmation is accepted while the same native transaction is awaiting terminal; no second owner is admitted in the meantime.
+## RELEASE ordering in b28
 
-If a native failure or legacy marker leaves remote ownership unknown, keep media blocked, preserve the marker and evidence, and obtain an explicit owner decision after read-only diagnosis. There is no automatic marker deletion or blind recovery command. Any operational reset/removal requires separate authorization and independently established remote release; restarting HA or the listener alone is insufficient proof.
+Three frozen official-app captures (SHA256 prefixes a77103a1, c6cc6cf4 and f15bb192) show the matching RELEASE ACK before the next outgoing CTP write. The b27 implementation could send STOP and CLOSE while that acknowledgement was outstanding. A compiled regression with a delayed peer ACK reproduces the premature write on the b27 source. The b28 helper waits within the existing RELEASE stage deadline for matching release evidence before proceeding. A later or foreign ACK cannot substitute for the expected one. The final RTPC CLOSE response must still match the reserved channel.
 
-## Qualification boundary
-
-The project build recipe performs reproducible A/B builds and compiled attached/default/reconnect/normal-close tests. Build information and binary pins refer to the packaged helper. Local offline tests are separate from native VERIFY/Critic. Qualified PR requires independent review and mandatory GitHub checks. Existing 1.7.32b26 manifest is retained for this development candidate; no HACS release, deployment or new live test is authorized or claimed. Historical HOLD and native results remain unchanged.
+Compiled regressions cover two normal close and reopen cycles, close before first RTP, late packets, wrong and future ACKs, premature or wrong channel CLOSE, the hard deadline, delayed matching CLOSE, and a missing ACK that keeps the reservation and rejects a new open. Peer-initiated release retains the existing path. Reservation disposition after uncertainty remains an operator decision. A new physical Test A on b28 is pending.

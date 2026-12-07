@@ -457,9 +457,15 @@ preview_drive(void)
 
     if (preview.stop_requested && preview.stage != PREVIEW_RTPC_CLOSE &&
         preview.stage != PREVIEW_TERMINAL && preview.stage != PREVIEW_RTPC_REPLY) {
-        if (!preview.released && !preview.release_sent) {
-            preview_set_stage(PREVIEW_RELEASE);
-            preview_send_release();
+        /* The app waits for the exact RELEASE acknowledgement before the
+         * next CTP write. Pipelining STOP lets a cumulative ACK skip the
+         * RELEASE value that qualifies our terminal proof. */
+        if (!preview.released) {
+            if (!preview.release_sent) {
+                preview_set_stage(PREVIEW_RELEASE);
+                preview_send_release();
+            }
+            return;
         } else if (preview.media_sent) {
             preview_set_stage(PREVIEW_STOP);
             preview_media(TRUE);
