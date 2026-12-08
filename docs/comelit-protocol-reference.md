@@ -490,6 +490,18 @@ A (installed b31 baseline executed on 2026-12-08, §18) = readback exact install
 Exit 0 = PASS_OFFLINE_ONLY, 1 = observation mismatch, 2 = BLOCKED/input or launcher failure. A passing fixture is not a new experiment or a reason to clear reservations. H1–H6 LIVE_CAUSALITY=NOT_PROVEN after baseline §18; comparative candidate runs remain NOT_RUN. Candidate live matrix requires separately owner-authorized OPS; no automatic actuation or capture of private data is supplied by the offline research runner.
 
 
+### 17.5 LIVE evidence on b33 — ordinary Entrance preview
+
+Physical test on 2026-12-08 with Home Assistant running the receive-only candidate from [PR #378](https://github.com/alexsudakov/comelit/pull/378). Qualified source commit `f76703c0e59ea6bf2b5464ae8d6f2086bd4e863a`. Both captures had zero kernel-reported drops. RTP span is measured on the selected upstream flow. Playback timing in Telegram Mini App is a separate measurement.
+
+| Observation | Evidence |
+|---|---|
+| Scoped CTP acknowledgements | The shorter b33 capture saw one inbound `0x000c` and one inbound `MEDIAREQ10` OPEN (`0x18`) after video OPEN. Each received the exact scoped empty ACK without a retransmission. Both sides sent empty DATA around 20 seconds after video OPEN and each received its exact ACK. No repeated video OPEN was observed in this capture. |
+| Sustained video | A separate control run produced 5,397 upstream video RTP packets over 105.05 s, with a maximum observed interpacket gap of 62 ms. The user manually closed Telegram Mini App after observing moving video. The WebCodecs server recorded approximately 104 s from its first video send to `client_close`. The 75 s upstream criterion passed. |
+| Ordered teardown and reservation | The passive observer recorded the video RTPC CLOSE request before local RELEASE. It observed both scoped acknowledgements and the final video `MEDIAREQ26` STOP (`0x94`, DATA+FIN `0x60`). In the 105 s run, RELEASE ACK arrived after 91 ms. The same native helper remained active and the reservation was absent after teardown without manual intervention during the run. |
+
+These observations establish that the combined b33 profile sustained a receive-only preview and completed normal teardown in this setup. Individual effects of ACK handling, empty DATA and teardown ordering remain unisolated. A separate immediate reopen failed in the Mini App with `intercom_media_start_failed` before video delivery, while the first WebCodecs handler was still finishing. That run does not establish a CTP or device-level cause. Track immediate reopen and WebCodecs teardown in [issue #380](https://github.com/alexsudakov/comelit/issues/380). Ring handoff and reload acceptance remain outstanding.
+
 ## 18. LIVE baseline b31 — 2026-12-08: verified RX defect and incomplete teardown
 
 ### 18.1 Provenance and scope
