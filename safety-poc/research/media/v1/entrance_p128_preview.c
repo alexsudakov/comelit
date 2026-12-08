@@ -133,6 +133,8 @@ static struct {
     guint control_ack_rejected;
     guint control_ack_queued;
     guint control_ack_flushed;
+    guint pre_release_control_reject_mask;
+    guint release_control_reject_mask;
     gboolean control_ack_valid;
     guint8 control_ack_sequence;
     gboolean media_sent;
@@ -178,6 +180,9 @@ preview_uncertain(void)
             (unsigned long long)preview.generation,
             preview.control_ack_seen, preview.control_ack_rejected,
             preview.control_ack_queued, preview.control_ack_flushed);
+        printf("P131_PREVIEW_CONTROL_REJECT=%llu %u %u\n",
+            (unsigned long long)preview.generation,
+            preview.pre_release_control_reject_mask, preview.release_control_reject_mask);
         printf("P128_PREVIEW_RELEASE_TIMEOUT=%llu %d%d%d%d\n",
             (unsigned long long)preview.generation,
             !!preview.release_bad_envelope, !!preview.release_other_transaction,
@@ -452,6 +457,16 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
                 preview_uncertain();
         } else {
             preview.control_ack_rejected++;
+            /* Categories only: no wire sequence numbers or peer data. */
+            guint reasons = (expected || duplicate) ? 0u : 1u;
+            if (view.acknowledgement != preview.sequence) {
+                reasons |= view.acknowledgement == (guint8)(preview.sequence - 1u)
+                    ? 2u : 4u;
+            }
+            if (awaiting_release)
+                preview.release_control_reject_mask |= reasons;
+            else
+                preview.pre_release_control_reject_mask |= reasons;
         }
         return TRUE;
     }
