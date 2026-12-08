@@ -1,0 +1,554 @@
+# Comelit ViP — протокол, экспериментальные доказательства и правила интеграции
+
+**Дата среза:** 2026-12-08, обновлено по LIVE b31 (14:42:49 UTC). **Статус:** консолидированный технический справочник по исследованному подмножеству протокола, не официальная спецификация производителя и не декларация полной физической приёмки.
+
+**Исследованный source baseline:** [0b1eea1d063d879bc2685cedbdbe9449b1b5fce0](https://github.com/alexsudakov/comelit/commit/0b1eea1d063d879bc2685cedbdbe9449b1b5fce0), tree `46b66342747a6fffc1597ec31af26098d3f599fc`. Manifest: `1.7.32b31`; README обозначает стабильную ветку 1.7.31. Это разные понятия; ни одно само по себе не подтверждает установленную версию. P130 — диагностический, а не физически квалифицированный релиз. Фактический readback HA b31 и native SHA256, отрицательный LIVE-тест и ограничения наблюдения приведены в §18. История исследовательских фаз сохранена; этот документ её не переписывает и не разрешает повторное выполнение экспериментов.
+
+## 1. Как читать доказательства
+
+| Маркер | Что действительно означает |
+|---|---|
+| PROVEN_STATIC | Установлено из конкретного исходного кода или ранее проверенного статического анализа официального клиента. Не означает, что код исполнялся. |
+| PROVEN_OFFLINE | Проверено offline-парсером, compiled/synthetic harness, differential test или декодированием замороженного захвата. Не означает принятие пакетов реальным устройством. |
+| CAPTURE_VALIDATED | Структурное отношение установлено в указанном сетевом захвате. Не универсальный закон для всех устройств/версий. |
+| LIVE_POSITIVE / LIVE_NEGATIVE | Конкретный ограниченный опыт на устройстве подтвердил / опроверг указанное свойство в своих условиях. Не общий PASS всей системы. |
+| OBSERVED | Реальный факт из отчёта, лога или наблюдения владельца; причинность и недоступные первичные данные не додумываются. |
+| PARTIAL | Закрыта только часть вопроса. |
+| NOT_PROVEN / UNKNOWN | Нет достаточного доказательства. |
+| REJECTED | Гипотеза не согласуется с указанным доказательством; исторический артефакт не удаляется. |
+| BLOCKED / NOT_RUN | Проверка не завершена или не запускалась; это не отрицательный результат протокола. |
+
+У факта могут одновременно быть разные уровни доказательности: например, wire layout подтверждён захватом, генератор — compiled harness, физическая работоспособность именно текущей сборки — ещё нет.
+
+**Метод исходной консолидации (до дополнений §17–18).** Прочитаны актуальный общий [контракт Hermes](https://github.com/alexsudakov/hermes-dev-v2/blob/main/docs/project-instructions-general.md), дерево Comelit (1035 записей, без truncation), выбранные первичные research reports, текущие Python/C участки, native transform/harness, release reports, issue/PR metadata и предоставленные исторические handoff. Ссылки ниже ведут к источникам и не заменяют их. Полный построчный аудит всех 1035 записей, повторная верификация всех исторических экспериментов и переанализ сырых PCAP/APK в этом срезе не выполнялись. Частные артефакты CT120/CT122 не доступны непосредственно через GitHub. Их сохранённые результаты приводятся по атрибутированным отчётам, а не как новое доказательство. Новых тестов, сетевых запросов к Comelit, действий с HA или физическим оборудованием не выполнялось.
+
+### 1.1 Резюме состояния
+
+| Возможность | Доказанность | Ограничение |
+|---|---|---|
+| Cloud P2P bootstrap, ICE, PseudoTCP, ViP auth/config, CTPP | LIVE_POSITIVE исторических реализаций; PROVEN_STATIC текущих путей | Не гарантирует media READY или доступность другого клиента |
+| Persistent Ring listener | LIVE_POSITIVE для входящего Entrance | Gate incoming Ring и глобальная call identity не доказаны в сопоставимой мере |
+| Entrance Door без активного media | LIVE_POSITIVE исторических одноразовых физических испытаний | Физический эффект не следует из generic ACK |
+| Gate | OBSERVED: владелец подтвердил открытие на 1.7.32b1 | Нет контролируемой сквозной трассы actuation; активный media-профиль не доказан |
+| Самостоятельный просмотр Entrance | LIVE_POSITIVE на прежних реализациях и b26–b31 для получения движущегося видео | Нормальное завершение и повторное открытие текущего unified preview не стабилизированы |
+| Входящий Ring → attached media → video/snapshot | LIVE_POSITIVE R57 | Тогда же STOP timeout; не сквозной PASS |
+| H.264 / PCMA receive/depacketization | CAPTURE_VALIDATED + PROVEN_OFFLINE, video delivery LIVE_POSITIVE | Фиксированная геометрия, payload types и длительность не универсальны |
+| Продление старого preview посредством refresh | LIVE_POSITIVE R65, 115 s | Причина внутреннего cutoff не доказана; нынешний P128 иной call-bound механизм |
+| Ring прерывает активное preview официального приложения | CAPTURE_VALIDATED, независимое наблюдение UI | Не доказана внутренняя причина в firmware |
+| P128 unified ownership/handoff | PROVEN_OFFLINE на квалифицированном кандидате | #319 OPEN; физические B/C не завершены |
+| Preview RELEASE/RTPC CLOSE b31 | PROVEN_STATIC и offline harness; физическое отсутствие подтверждения RELEASE; LIVE §18: пропущен ACK на MEDIAREQ10, RTP 15.98 s | Конкретный RX defect подтверждён; причинность cutoff/RELEASE ещё не закрыта; нельзя автоматически снять reservation |
+| Answer, Hangup, full-duplex audio | NOT_PROVEN для production | Отдельный scope; наличие входящего/исходящего PCMA не доказывает управление разговором |
+
+## 2. Архитектура и границы
+
+Comelit ViP в исследованной установке — не обычная IP-камера, с которой достаточно один раз получить RTSP URL. Управление домофоном использует cloud-assisted P2P, ICE, PseudoTCP, Viper channels, CTP call signaling и отдельный медиатранспорт. В составе проекта существуют обычные HA камеры, но их RTSP/HLS/WebCodecs не надо смешивать с Comelit Entrance.
+
+```text
+Home Assistant / Comelit config entry
+   ├─ OAuth + cloud P2P negotiation (HTTPS, SDP)
+   ├─ native listener: ICE → PseudoTCP → ViP framing
+   │     ├─ authorization / configuration / CTPP registration
+   │     ├─ CTP call signaling, incoming Ring, explicit Door/Gate
+   │     └─ unified preview / attached call media (P128+)
+   ├─ one upstream media owner, independent consumer leases
+   │     └─ wrapped RTP → local RTP/SDP → HA Stream or Mini App
+   └─ backend call state, Ring recording/snapshot events, UI
+```
+
+HA — production owner; CT120 и Hermes/CT122 — development/evidence only. Native helper + bundled libraries поставляются в компоненте, HACS — installation/update. Старые BridgeClient, signed P13/P14 interfaces и отдельный media helper являются историческими/совместимыми путями, не требованием нового сервера. См. [README](../README.md), [HA target architecture](ha-integration-target-architecture.md), [integration initialization](../custom_components/comelit/__init__.py), [native runtime](../custom_components/comelit/runtime.py).
+
+### 2.1 Три поколения ownership
+
+1. **Ранний research P30–P78.** Раздельные эксперименты с signaling, RTPC, transport/decoder; гипотеза о coexistence persistent listener оставалась открытой.
+2. **Старое production media (P80–P127).** Отдельный media-owner bootstrap требовал остановить/поставить на паузу persistent listener, запретить reconnect, подтвердить отсутствие его сессии, затем запустить отдельный media helper. После подтверждённого teardown — восстановить listener. Attached inbound Ring отдельно переиспользовал listener. См. [исторический media architecture](intercom-media-session-architecture.md) и [camera-owned lifecycle](camera-owned-media-lifecycle.md).
+3. **P128+ / текущий unified transport.** Предпросмотр и attached media управляются одним persistent native listener и используют текущую регистрацию. Python передаёт команды текущему процессу, scoped generation, а не создаёт вторую P2P-сессию. Старые pause/start правила применимы только к старому separate-owner path, не являются инструкцией останавливать P128 listener для каждого preview. В codebase сохранились оба пути. См. [P128 #366](https://github.com/alexsudakov/comelit/pull/366), [P128 C](../safety-poc/research/media/v1/entrance_p128_preview.c), [P128 transform](../safety-poc/research/media/v1/entrance_p128_unified_transport_transform.py), [media transport](../custom_components/comelit/media_transport.py).
+
+Общий инвариант всех поколений: один upstream media owner, не один downstream viewer; один writer, привязка всех сообщений к текущей транзакции, отсутствие противоречивых владельцев.
+
+## 3. Cloud, авторизация и установление P2P
+
+### 3.1 Cloud bootstrap
+
+[cloud.py](../custom_components/comelit/cloud.py): `async_negotiate_p2p` отправляет HTTPS POST `/servicerest/p2p/start` к официальному API. JSON содержит device UUID, authMode `user_viper_token`, VIP secret, timeout и base64 локального SDP; protocol name `viper_p2p_v2`, version 1. Authorization — OAuth bearer. Ответ должен быть успешным HTTP, JSON object, `data.sdp` nonempty valid base64 UTF-8 и структурно допустимый remote SDP. Реальные UUID, токены, SDP и endpoints установки не публикуются.
+
+[oauth.py](../custom_components/comelit/oauth.py) реализует refresh access token с запасом времени 300 s, раздельную классификацию ошибок/reauth. Один разрешённый bootstrap retry после HTTP 401 и refresh — не retry Door и не повторный physical actuation. [sdp.py](../custom_components/comelit/sdp.py) преобразует и проверяет offer; недопустимые или неоднозначные поля отклоняются. [Диагностика response.result](p2p-response-result-inspection.md): SUCCESS/TIMEOUT/UNKNOWN — классификация, не root cause; payload не логировать.
+
+### 3.2 Подтверждённая инициализация официального приложения
+
+[Official app reset/init PCAP, 2026-11-04](research/issue-319-official-app-init-pcap-2026-11-04.md): SHA256 bf75508f7e0ef4cb0eadf5c888a624d4cb206219735f290d52a8c80117b3f8c7; 555 IPv4 packets, 35 STUN, две ICE/PseudoTCP сессии. В первой `server-info → user-cloud-activation → access → get-configuration` с JSON response-code 200; вторая access/configuration, CTPP, CSPB, INFO, ECHO, server-info, push-info и keep-alive. Это захват инициализации, не Ring. TLS трафик не раскрывает HTTP content; push-info response-code 200 не доказывает доставку push; причина окончания первой сессии не доказана.
+
+[Native frozen base](../safety-poc/research/door/v1_5_7/comelit-v4-persistent-ctpp-door.c) реализует real ICE/PseudoTCP transport, ECHO, UAUT auth, UCFG configuration, CTPP/CSPB open/init/ACK, receiver и persistent Ring/Door dispatch. Read-only proof P12: CONNECT → AUTHENTICATE → LOAD_CONFIGURATION → DISCOVER_TARGETS → CLOSE. Session/control writes допустимы только в рамках соответствующей авторизации; они не являются relay commands. [P12 readiness](../safety-poc/docs/P12_READONLY_TRANSPORT_READINESS.md).
+
+**Не доказано:** универсальный onboarding всех устройств, полностью автоматическое получение VIP token (#341), механизм push как production trigger, внутренние причины облачных таймаутов и политика количества сессий на всех прошивках. Нельзя считать HTTP/ICE/PseudoTCP ready доказательством завершения регистрации и тем более media readiness.
+
+## 4. Wire model: разделять уровни
+
+### 4.1 Внешний транспорт и ViP frame
+
+CAPTURE_VALIDATED: выбранная ICE lane содержит STUN, PseudoTCP сегменты и прямые Viper-wrapped datagrams. В исследованных PseudoTCP captures — 24-byte transport header, sequence at offset 4; контрольный stream реконструируется с учётом последовательности/повторов/конфликтов. Не классифицировать packet только по длине.
+
+Внешнее ViP framing имеет 8-byte overhead, family `0x0006`, little-endian длину тела и request/channel handle. Native writer `p12_queue_vip_frame` — единственная точка внешнего framing; уже сформированный ViP frame нельзя повторно подавать как body (двойные 8 bytes). Нулевой request/channel применяется для CONTROL, зарегистрированный CTPP handle — для CTP. Direct RTP datagrams несут аналогичный 8-byte wrapper. Источники: [wire shape reconciliation](../safety-poc/docs/WIRE_SHAPE_RECONCILIATION.md), [native writer](../safety-poc/research/door/v1_5_7/comelit-v4-persistent-ctpp-door.c), [PCAP parser report](research/issue-319-official-app-ring-interrupt-active-preview-2026-11-04.md).
+
+### 4.2 Viper channel control: ABCD OPEN and 01EF CLOSE
+
+| Примитив | Подтверждённое структурное отношение |
+|---|---|
+| OPEN | ABCD family, opcode 1, declared payload length 7, envelope 15 bytes, channel tag (CTPP/CSPB/RTPC по соответствующему профилю), target at bytes 12:14 LE, one-byte transport at byte 14 |
+| RESPONSE | opcode 2, declared payload length 4, envelope 12 bytes; echo того же target, проверка status/reserved; opposite direction; уникальное ранее выданное OPEN |
+| CLOSE | family 0x01EF (LE `ef 01`), opcode 3, 10 bytes, declared length 2, target LE16 at offset 8; CAPTURE_VALIDATED 2026-12-08 |
+| CLOSE RESPONSE | family 0x01EF, opcode 4, 12 bytes, declared length 4, same target at offset 8, status at offset 10; match opposite direction and outstanding current channel operation |
+| RTPC OPEN trailer | P70/P71: transport=1 для RTPC из native channel map, а не нулевой pad и не часть target ID |
+| Runtime allocation | P73: low15 counter seed from runtime rand; upper halfword/state, increment mod 0x8000, skip occupied incl. MGMT id 0, bounded exhaustion. P74 связывает генерацию с allocator state. P128 allocator имеет свою защиту от повторного использования пар; не переносить старые IDs. |
+
+[Control pairing P68](../safety-poc/research/media/v1/P68_CONTROL_PAIRING.md), [P69](../safety-poc/research/media/v1/P69_OPEN_TRAILER.md), [P70 static native](../safety-poc/research/media/v1/P70_RTPC_OPEN_STATIC_PROVENANCE.md), [P73 allocator](../safety-poc/research/media/v1/P73_RTPC_TARGET_ID_STATIC_PROVENANCE.md), [P74 composition](../safety-poc/research/media/v1/P74_ALLOCATOR_BACKED_RTPC_MEDIA_GENERATION.md), [P75](../safety-poc/research/media/v1/P75_RTPC_CONTROL_MEDIA_STATE_MACHINE.md), [P76 C parity](../safety-poc/research/media/v1/P76_RTPC_C_RUNTIME_PARITY.md).
+
+REJECTED: P67 zero-filled template and nearest-response echo; P68 zero OPEN trailer; P72 caller-supplied observed IDs как окончательная генерация. P75 требует независимого pairing обоих ответов; жёсткий общий порядок всех независимых device CONTROL responses не нужен. P76 доказал offline Python/C parity, reused registered CTPP, no second OPEN, Door unreachable, но сам не выполнял live media.
+
+### 4.3 Внутренний CTP envelope
+
+R30 уточнил слой, раньше ошибочно названный prefix/action. Ниже byte offsets — zero-based внутри payload ViP CTPP, не внутри UDP.
+
+| Offset | Size | Meaning |
+|---|---:|---|
+| 0 | 1 | flags (SYN/DATA/FIN family, empty ACK flags=0 в проверенных профилях) |
+| 1 | 1 | CTP version 0x18 |
+| 2 | 2 | direction-specific CTP connection, BE |
+| 4 | 1 | sequence (modulo 256) |
+| 5 | 1 | acknowledgement |
+| 6 | 2 | inner body length N, BE; **не opcode** |
+| 8 | N | inner body, actual opcode begins here where applicable |
+| after body | variable | padding to 4-byte alignment |
+| after padding | 4 | terminal marker |
+| next | 10 | source logical address |
+| next | 10 | destination logical address |
+
+PROVEN_STATIC / CAPTURE_VALIDATED по [R30 envelope](../safety-poc/research/media/v1/P116_R30_CALL_BOUND_CTP_ENVELOPE_RECOVERY.md), [R35 native serializer](../safety-poc/research/media/v1/entrance_p116_r35_attached_media_native_transform.py), [R42 physical capture](../safety-poc/research/media/v1/P116_R42_PHYSICAL_CALL_CAPTURE_AND_ATTACHED_RUNTIME.md). Exact length, version, flags, inner bounds, padding/trailer, address roles, current request/channel и direction проверяются совместно. Не использовать substring match как production parser. Actual semantic opcode читается из validated inner_body, а не из length field.
+
+**Четыре разные identity:**
+
+- outer registered CTPP channel;
+- CTP connection pair (для захваченного call направление меняет high bit XOR 0x8000);
+- allocated Viper RTPC media RX channel (связан с media OPEN/STOP и direct RTP);
+- локальная generation/owner и HA event_id.
+
+Они не взаимозаменяемы. В R42 подтверждена связь actual allocated media RX channel → MEDIAREQ26 OPEN → inbound RTP → STOP, а не channel = call CTP = CTPP. Даже корректная пара CTP не является глобальным native physical call ID между регистрациями. Локальный hash, таймер, generation, UUID события не могут заменять доказанную identity.
+
+### 4.4 Примитивы CTP и границы классификации
+
+| Semantic | Evidence |
+|---|---|
+| INVITE | inner opcode 0x0001, SYN profile flags 0xc0, inner length 40; это наблюдаемый CALL_INIT в listener path |
+| CAPABILITIES | inner opcode 0x0003, 8-byte body, capability word LE32; исторически local 0x27, peer 0x1b в official captures и R57; не универсальная константа для всех peers |
+| ALERTING | call adoption signaling; подтверждено R54/R57 |
+| empty ACK | flags=0, inner length 0, matching connection/roles and expected ack; transport ACK — иной уровень |
+| empty DATA | flags=0x40, inner length 0, total CTP length 32; 13/13 scoped empty ACK with acknowledgement equal to the DATA sequence (no +1). Observed approx. 20 s cadence; probable transaction keepalive, causality not proven. |
+| DATA+FIN | flags=0x60; final client MEDIAREQ26 STOP in 10/10 investigated video sessions. Not itself proof of remote resource release. |
+| MEDIAREQ | inner opcode 0x0011; observed short len10 action 0x18 OPEN/0x98 STOP (audio-related), long len26 action 0x14 OPEN/0x94 STOP (video-related); channel LE16 at inner offset 8. Separate profiles; LIVE §18: five inbound len10 OPEN copies with same seq=2, no CTP ACK advancing past that message; b31 has no matching handler. Causal role and full bidirectional audio requirements for video-only remain unproven. |
+| RELEASE | inner opcode 0x000e; P129 ordinary preview local close corrected DATA length 3, reason 0; peer release в других структурно валидных формах требует своего classifier |
+| control DATA 0x000c | flags=0x40, inner length 2; 9/9 successful previews before first video OPEN; scoped empty ACK=(seq+1) mod 256 incl. 255→0. P130/b31 handles it only in ACTIVE/RELEASE, a source-level discrepancy. LIVE §18: first post-OPEN frame has piggyback ack=2, retry ack=3, HA ACKs retry; not proven root cause. |
+| generic 0x1800 | исторический outer-prefix representation ACK, не специальное video ACK и не физический Door ACK |
+
+Источник [R52 capability correlation](../safety-poc/research/media/v1/P116_R52_OFFICIAL_CAPTURE_CAPABILITY_WORD_CORRELATION.md), [official overlap](research/issue-319-official-app-ring-interrupt-active-preview-2026-11-04.md), [R57](../safety-poc/research/media/v1/P116_R57_CANARY2_LIVE_RESULT.md), [P129 follow-up](codex-completion/P129_ACK_FOLLOWUP.md), [current native preview](../safety-poc/research/media/v1/entrance_p128_preview.c). Исторические названия `0x0028`, `0x0008`, `0x000A`, `0x001A` в ранних reports не переносить механически как actual inner opcode. Сопоставлять слой и конкретный профиль.
+
+### 4.5 TX/RX scheduling
+
+Base P12 writer — single pending slot; queue → complete flush → transition. Partial writes/EWOULDBLOCK не дают права освободить slot, повторить сообщение или увеличить sequence. Каждое completion относится к своему kind/owner. Device CAPABILITIES может прийти до окончания local triplet — буферизовать validated fields и ACK после допустимого flush, не путать очередь с отправкой. Duplicate, stale, future, foreign or malformed responses не закрывают ожидаемую stage. ACK может быть cumulative, но нельзя подменять им точное release proof другой транзакции.
+
+Источники: [base C](../safety-poc/research/door/v1_5_7/comelit-v4-persistent-ctpp-door.c), [R54 transform](../safety-poc/research/media/v1/entrance_p116_r54_call_adoption_listener_transform.py), [R56 TX scheduling](../safety-poc/research/media/v1/P116_R56_TX_SCHEDULING_AND_QUEUE_ATTRIBUTION_CORRECTIVE.md), [#319 R10 fake harness](../safety-poc/research/media/v1/ISSUE_319_R10_MEDIA_OWNER_CALL_ADAPTER_RESULT.md), [P128 transform](../safety-poc/research/media/v1/entrance_p128_unified_transport_transform.py). R10 моделирует приоритет adoption над refresh, отсутствие повторов и одного writer, но модель не разрешает production TX.
+
+## 5. Door и Gate (подъезд и калитка)
+
+### 5.1 История доказательства
+
+Ранний safety-PoC v0.4–v0.6: synthetic six-write model (две группы INIT/COMMAND/CONFIRM), outer framing parity; без реальных actuator bytes/network. Этот исторический six-write fixture не является актуальным standalone native profile. P13 физическая функциональность подтверждена отдельно: протокол UNKNOWN_OUTCOME, Door-specific ACK UNPROVEN, оператор наблюдал OPENED. G1B повторил отдельно разрешённую single-use acceptance на immutable release; no resend. P14 перевёл концепцию в reusable service; не активировать старые одноразовые gates.
+
+Источник [historical Door transaction](../safety-poc/docs/CONTROL_PLANE_AND_TRANSACTION.md), [P13 hardening & physical evidence](../safety-poc/docs/P13_PRODUCTION_HARDENING.md), [P14](../safety-poc/docs/P14_HOME_ASSISTANT_ONE_SHOT_SERVICE.md), [transport boundary](../safety-poc/docs/TRANSPORT_BOUNDARY_CONTRACT.md).
+
+### 5.2 Топология
+
+`entrance` и `gate` — разные semantic targets, разные peer roles. Historic Ring mapping входящего Entrance доказан физическим вызовом; Gate peer идентификация независимо подтверждена R63 passive capture, конфигурация `action=peer` с output-index. R63 не увидел actuation body в этом захвате: connection attempts не равны открытию. Применён параметризованный peer/TAP algorithm с provenance из ранее проверенной реализации; см. [R61](../safety-poc/research/media/v1/P116_R61_GATE_ACTUATION_PROFILE_FORENSIC.md), [R63](../safety-poc/research/media/v1/P116_R63_GATE_PEER_TAP_ACTUATION.md), [Gate validation](gate-live-validation.md). Значения адресов конкретной установки здесь сознательно не дублируются.
+
+На 2026-10-03 владелец наблюдал открытие Gate на 1.7.32b1. Это OBSERVED physical effect; controlled trace NOT_RUN, не доказательство wire ACK semantics или Gate incoming Ring/video. Текущий `const.py` допускает оба semantic targets с validated capability flags, но флаг в source сам по себе не заменяет эксперимент. [const](../custom_components/comelit/const.py), [ring mapping](../custom_components/comelit/ring_event.py).
+
+### 5.3 Выбор профиля
+
+| Context | Исторически подтверждённый или реализованный путь | Предел |
+|---|---|---|
+| Listener idle/ready, standalone | Persistent CTPP five-write peer/TAP profile; reused connection, без нового CTPP | Один user operation, не пять пользовательских действий; generic response не physical feedback |
+| Attached real call with active media | R66/1.7.10 CALL_TIME_SINGLE, одна 48-byte call-bound запись для Entrance, актуальная CTP connection/sequence | Gate не повышен до этого профиля; initial R66 wrong-profile defect исправлялся до release; физическая приёмка именно новой версии отдельно |
+| Старый separately bootstrapped preview | P122, 1.7.11–1.7.13: одна 48-byte active-video Entrance write на существующем media CTPP | Gate blocked; первый P122 press был подтверждён владельцем физически, второй старой версии был отклонён до TX |
+| P123 manual repeat | Separate new user operation after 1000 ms settle, provenance последнего completed Door TX, no overlapping send | Offline harness показал второй write только после settle; не трактовать это как автоматический retry или подтверждение второй физической операции |
+| P128 unified | Текущая native transform увязывает call/preview owner и sequence, gated call-time TX на одной регистрации | Старые live profiles не доказывают все актуальные combinations; при busy/ambiguous ownership reject, не создавать второй tunnel |
+
+Источники: [R66](../safety-poc/research/media/v1/P116_R66_CALL_TIME_DOOR_SINGLE_MESSAGE.md), [1.7.10](releases/1.7.10-door-active-call-single-message.md), [1.7.11](releases/1.7.11-on-demand-media-door.md), [P122 gate correction](../safety-poc/research/media/v1/P122_ACTIVE_MEDIA_ELIGIBILITY_RESULT.md), [P123 observation](../safety-poc/research/media/v1/P123_MANUAL_P122_DOOR_REPEAT_SCOPE.md), [1.7.13 promotion](releases/1.7.13-repeat-manual-p122-door.md), [current outcome classifier](../custom_components/comelit/door_outcome.py), [button](../custom_components/comelit/button.py), [supervisor](../custom_components/comelit/supervisor.py).
+
+P122 важный урок: старый predicate `ENTRANCE_SIGNAL_OBSERVE_MEDIA` был несовместим с P85 production transition `ENTRANCE_SIGNAL_DONE`; обновление scope readiness, а не изменение Door wire profile. P123 исправил смешение session-wide lockout и in-flight operation; это не снятие общего one-shot требования.
+
+Исторические standalone profile five-write sequence и active-call one-write opcode/roles документированы в R63/R66 и release reports; разные форматы описывают разные wire layers, поэтому не собирать пакет из их названий. Реальные command payload, apartment IDs, relay destination и секреты установки в этот публичный справочник не включаются. Для разработки используется существующий target-parameterized serializer, а не literal capture replay.
+
+### 5.4 Непреложные правила
+
+- Только явное действие пользователя, semantic target allowlist и backend eligibility; one accepted request → at most one actuation operation. На frontend один button.press; Mini App одноразовый action nonce. Double-click/busy/inflight обрабатываются на своём уровне.
+- PROVEN_NOT_SENT/REJECTED до необратимого send; после частичного/неподтверждённого send — UNKNOWN_OUTCOME/AMBIGUOUS. Никогда retry из-за неизвестности. Отдельное новое ручное нажатие после завершения предыдущей операции — не retry.
+- `door_one_shot_sequence_sent` в текущем коде: standalone 5 writes, CALL_TIME_SINGLE 1 write и committed sequence, existing CTPP reused, допустимый outcome ACKED/UNKNOWN_OUTCOME. Это local TX evidence, не физический результат.
+- Generic ACK, protocol ACK, initiated, завершение HA service и физическое открытие — четыре разных события. Только независимое наблюдение/feedback даёт право утверждать physical effect. Не выводить физическое открытие из успешного HTTP.
+- Media lifecycle, reconnect, diagnostics, thumbnail, Ring notification никогда сами не вызывают Door/Gate. Live verification требует отдельного разрешения, no retry.
+
+## 6. Входящий звонок и call state
+
+### 6.1 Listener и detection
+
+`ring_event.py`: closed mapping, только DEVICE_TO_CLIENT CALL_INIT с согласованным panel, отсутствие/conflict/unknown fail closed. Первичный [Ring Event Contract](../safety-poc/docs/RING_EVENT_CONTRACT.md) физически подтверждает Entrance, но не глобальный call_id. `runtime.py` нормализует native markers, backend event `comelit_ring`, локальный event_id связывает snapshot, recording, UI и interaction. `sensor.comelit_call_state` — backend authority, не DOM/video state. `call_state.py` содержит idle/ringing/answering/in_call/ending/error; текущий tracker begin→ringing, remote_release→idle, ошибки active call→error; наличие enum answering/in_call не реализует Answer/duplex. Runtime timeout 120 s — bounded local call state error, не remote release.
+
+### 6.2 Входящая attached media: почему bare MEDIAREQ26 не работает
+
+R29I: один real incoming call, один bare registered-CTPP mediareq26, 30.015 s observation, video/audio 0/0, без peer media-open response. Это LIVE_NEGATIVE конкретного bare path. R29A static доказал `CallFsm::start_videorx → csp_send_mediareq26 → ctp_write(call_ctp_id,msg,26)` и allocation Viper media RX. R30 восстановил отсутствующий CTP envelope, R35/R42 привязали его к call transaction. [R29A wire](../safety-poc/research/media/v1/P116_R29A_INBOUND_MEDIA_WIRE_CONTRACT.md), [R30 negative and correction](../safety-poc/research/media/v1/P116_R30_CALL_BOUND_CTP_ENVELOPE_RECOVERY.md).
+
+R42 official incoming capture: reported INVITE, MEDIAREQ26 OPEN, first RTP ~395 ms после OPEN, STOP, ~51.7 s decoded H.264 320×240 ~25 fps. Raw capture был недоступен в R42 worktree. 2026-12-08 raw PCAP re-read: SHA256 107e39f517aefe3023b9c2af1047657879715ac77d7d744a1619d1155b1213cd; first MEDIAREQ26 OPEN +8.685 s after INVITE, first RTP +0.395 s after OPEN, 5260 video RTP packets / 1294 distinct RTP timestamps / 51.736 s. CAPTURE_VALIDATED for signaling and RTP; prior decode geometry not re-decoded. Call pair XOR 0x8000 и actual allocated RTPC channel relation — capture facts. R43–R54 восстановили adoption serializers, capabilities provenance и scheduling, R44–R46 simulated peer/harness, R55–R57 refined diagnostics.
+
+```text
+incoming INVITE
+  → validate transaction, source/dest, generation
+  → INVITE ACK flush
+  → local CAPABILITIES flush
+  → local ALERTING flush
+  → peer CAPABILITIES (matching call, video bit)
+  → peer DATA ACK flush
+  → allocate/open Viper media RX channel
+  → call-bound MEDIAREQ26 OPEN (opcode 0x0011, action 0x14 in validated profile)
+  → wrapped RTP on that channel
+```
+
+R35 historical STOP serializer action 0x94; official overlap trace additionally содержит отдельную 10-byte control action 0x98. Нельзя считать все MEDIAREQ STOP одинаковыми по длине/flags; разные media control forms имеют отдельную provenance. [R35 implementation](../safety-poc/research/media/v1/entrance_p116_r35_attached_media_native_transform.py), [R54 implementation](../safety-poc/research/media/v1/entrance_p116_r54_call_adoption_listener_transform.py), [R42](../safety-poc/research/media/v1/P116_R42_PHYSICAL_CALL_CAPTURE_AND_ATTACHED_RUNTIME.md).
+
+**R57 live canary #2, 2026-09-22:** CALL_ADOPTION, peer capabilities, peer data ACK flush, same-session media open, RTP/H264, user-visible video and screenshot — true. First RTP примерно через 0.72 s от Ring marker. STOP_SENT был, HA stop timeout через 10 s; stream demux timeout после удаления SDP. Door/Gate не тестировались. Это positive media-delivery evidence и negative teardown evidence в одной сессии, а не общий PASS. [R57 live result](../safety-poc/research/media/v1/P116_R57_CANARY2_LIVE_RESULT.md).
+
+### 6.3 Дедупликация и поколения
+
+P128 `p128_ignore_invite` проверяет structural SYN/INVITE и хранит within-registration key из connection, initial sequence, source/dest roles; одинаковый retransmit подавляется, повторное использование pair помечается ambiguous. Это scope одного PseudoTCP/CTPP invocation, не доказательство identity across reconnect. CTP connection pair allocator не должен коллидировать с reserved channels. Не смешивать содержимое frame SHA с уникальностью physical Ring. `ring_episode.py` хранит bounded evidence ledger; snapshot/diagnostics не authority для нового Ring.
+
+Issue [#355](https://github.com/alexsudakov/comelit/issues/355) документирует дефект старого unmerged [#354](https://github.com/alexsudakov/comelit/pull/354): content token/reset/eviction и независимый emitter не доказывают cross-owner dedup. Не merge старый emitter как shortcut. P128 реализовал другой подход, но #319 physical acceptance остаётся открытой. Подлинный новый call должен отличаться от retransmission доказанным scoped protocol relation; при неоднозначности не эмитить второй comelit_ring на основании времени или hash. [P128 C](../safety-poc/research/media/v1/entrance_p128_preview.c), [ring ledger](../custom_components/comelit/ring_episode.py), [offline proof matrix](../safety-poc/research/media/v1/ISSUE_319_RELEASE_CALL_INIT_OFFLINE_PROOF_MATRIX.md).
+
+## 7. Самостоятельная активация Entrance camera: исторический и текущий профили
+
+### 7.1 Ранние signaling experiments
+
+P30 one-shot observation (historical PR [#37](https://github.com/alexsudakov/comelit/pull/37), предоставленный handoff): self-activation signaling, client video event, device video event пришли; без device-event ACK продолжался приём PseudoTCP. 3 metadata events / 119 bytes / maximum 48 bytes за 3 s. Listener restore PASS, Door не затронут. Payload не сохранён. Размеры не доказывают video; причинная обязательность ACK device 0x0008 не установлена этим опытом.
+
+P46–P76 составили runtime-generated control path. В старом self-activation profile последовательность includes client/device video events, device 0x0002 gate, two RTPC OPENs, one independent device OPEN and matched RESPONSEs, client 0x000A (44-byte body, first RTPC allocation), device 0x000A and reciprocal ACKs, client 0x001A (60-byte body, second allocation, video parameters and roles), structural ACK before media active. P97 завершил post-000A ACK cycle. В прежних reports эти метки содержат legacy body-length/action names; их нельзя смешивать с R30 true opcode.
+
+[P72](../safety-poc/research/media/v1/P72_RTPC_CLIENT_MEDIA_GENERATION_CONTRACT.md), [P75](../safety-poc/research/media/v1/P75_RTPC_CONTROL_MEDIA_STATE_MACHINE.md), [P76](../safety-poc/research/media/v1/P76_RTPC_C_RUNTIME_PARITY.md), [P78 offline launcher](../safety-poc/research/media/v1/P78_ENTRANCE_MEDIA_ONE_SHOT_LIVE_CLOSURE.md), [R26 initial video request](../safety-poc/research/media/v1/P116_R26_D1_MEDIA_LEASE_REFRESH_ANALYSIS.md). P78 preparation report сам NOT_RUN, не приписывать ему успешную живую сессию; последующие R25/R65 — отдельные live proofs.
+
+### 7.2 P128 unified preview (b26+)
+
+Текущий production source при переданном listener runtime: `media_transport._async_start_preview` → local SDP/recovery shim → `runtime.request_preview` на текущем процессе → generation scoped `open` → bounded readiness. `P128_CONTROL_READY=true` связывает control process. `P128_PREVIEW=<generation> active/stopping/released/rejected/uncertain` обрабатывается только для current process/current owner. Native runtime `preview` хранит own CTP connection/sequence/ack/channel отдельно от inbound R54 call context.
+
+```text
+IDLE → INVITE → PEER_CAPS → PEER_ACK
+     → RTPC_OPEN → RTPC_REPLY → MEDIA_OPEN → ACTIVE
+     → RELEASE → STOP → RTPC_CLOSE → TERMINAL → IDLE (proof)
+                                         └→ UNCERTAIN (no admission)
+```
+
+Native C строит outbound INVITE, capabilities, validates peer video request, opens actual RTPC channel, sends call-bound MEDIAREQ26. Local active marker/first RTP/first decoded frame — разные milestones. RTP forwarding disarmed during stop, но валидный late RTP должен оставаться классифицированным как RTP и не попадать в PseudoTCP fallback. `preview_try_terminal` требует release и, если channel существует, close confirmation; peer release ACK pending также исключает terminal. Native generation and durable reservation не должны сбрасываться обычным viewer close или restart.
+
+Код: [P128 preview](../safety-poc/research/media/v1/entrance_p128_preview.c), [transform](../safety-poc/research/media/v1/entrance_p128_unified_transport_transform.py), [runtime](../custom_components/comelit/runtime.py), [media_transport](../custom_components/comelit/media_transport.py). Harness: [p128_unified_transport_harness.c](../safety-poc/tests/native/p128_unified_transport_harness.c). Текущий unified design не требует остановки listener в нормальном preview, но гарантии успешного remote release и повторного open остаются отдельными.
+
+## 8. Media receive: RTP, video, audio, HA playback
+
+### 8.1 P77 — доказанный format
+
+Frozen `self_activation.pcap`, SHA256 f15bb1922f55237bfaeb570bd288f7023e0196c05e878dfdaa76ad165bbc044a, 3546 packets по R52. P77 результат [PR #80](https://github.com/alexsudakov/comelit/pull/80), [report](../safety-poc/research/media/v1/P77_ENTRANCE_MEDIA_OFFLINE_INTEGRATION_AND_LIVE_GAP_ANALYSIS.md), [extractor](../safety-poc/research/media/v1/entrance_p77_offset8_h264_extraction_contract.py):
+
+- UDP → 8-byte wrapper → RTP v2. Проверяются wrapper length, actual channel, RTP header, extensions/padding/length, payload type и scoped state; не классифицировать по одному PT/размеру.
+- Video PT99 H.264, single-NAL и FU-A в capture; extractor поддерживает также STAP-A, fail closed malformed/ambiguous. RTP timestamp/marker и sequence позволяют собрать AUs, FU-A reconstruct, затем Annex-B.
+- 1210 video packets, 617 AUs, rejected AUs 0, 603 decoded frames, H.264 Baseline level 3.0, 320×240, yuv420p; ffmpeg decode exit0 без decode errors. Это конкретный stream sample; AU count не равен decoded frame count.
+- Audio PT8 PCMA/G.711 A-law, 8000 Hz mono; D2C 1205 packets/192800 bytes/24.1 s, PT8 observed both directions. Это не proof microphone/full-duplex conversation или обязательности C2D audio.
+- REJECTED для данного capture: raw Annex-B directly in UDP, RTP at offset 0, generic 0x1800 video-only ACK. Device 0x0008 pre-RTPC event, не ABCD CONTROL.
+
+P77 extractor offline, P76 parity offline; не переносить capture resolution, SSRC, timestamp, channel IDs или packet counts как универсальную константу. Поддержка STAP-A кодом не доказывает его occurrence в захвате.
+
+### 8.2 Demux и опасность LEN=24
+
+[P105 forensic](../safety-poc/research/media/v1/P105_LEN24_FALLBACK_FORENSIC.md): live P99/P100 media reached active/audio/video then `PSEUDOTCP_NOTIFY_PACKET=FAIL LEN=24`, fatal native receive path. Frozen traces имели LEN24 34 и 761 datagrams, классификация UNKNOWN. LEN=24 структурно может удовлетворять wrapper+RTP (inner length 16, RTP v2, PT 8/99), поэтому blanket drop по длине неправомерен. R59 подтвердил внешний failure condition — `pseudo_tcp_socket_notify_packet` returned FALSE on inbound UDP; точная внутренняя причина libnice 0.1.22 не доказана. [R59](../safety-poc/research/media/v1/P116_R59_POST_CALL_PSEUDOTCP_LIFECYCLE_FORENSIC.md). P129 исправляет late RTP demux после disarm, но не объявляет любой PseudoTCP failure устранённым.
+
+### 8.3 RTP → декодирование → HA/Mini App
+
+Native forwards local RTP/SDP; HA stream consumes H264, snapshot/recording pipeline и Mini App могут иметь разные local consumers одного upstream. Исторический HLS startup defect: H264 non-IDR I picture не обязательно распознаётся как random-access для HA HLS. R24 recovery-point shim (только qualified NAL/AU conditions) добавлял recovery point, не произвольное превращение любого I в IDR. R25 2026-09-24 historical live proof: moving live video, HLS master/media/init/part HTTP200, 4 segments / 34 parts, first keyframe, 8 injected recovery points, 0 reported malformed/unsupported, 34.9 s upstream before cutoff. Counter evidence подтверждает mismatch как практическую причину для этого HLS path, но не любую browser проблему. [R23](../safety-poc/research/media/v1/P116_R23_H264_RANDOM_ACCESS_ROOT_CAUSE.md), [R24](../safety-poc/research/media/v1/P116_R24_RECOVERY_POINT_RTP_SHIM.md), [R25 live](../safety-poc/research/media/v1/P116_R25_RECOVERY_POINT_LIVE_VALIDATION.md), [h264_recovery.py](../custom_components/comelit/h264_recovery.py).
+
+Текущая HA Card native camera viewer, Mini App primary H264 WebCodecs/WSS; ordinary allowlisted cameras resolve stream_source server-side, no raw source credentials to browser. Unsupported/failed primary may follow existing approved fallback policy; fallback not a second upstream Comelit owner. Ordinary surveillance is not Comelit intercom camera. [README](../README.md), [miniapp WebCodecs](miniapp-webcodecs-live-tab.md), [webcodecs.py](../custom_components/comelit/miniapp/webcodecs.py), [frontend](../custom_components/comelit/frontend/), [camera.py](../custom_components/comelit/camera.py).
+
+1.7.29 warm park: disconnect hidden Entrance browser WSS/PyAV/decoder on tab switch, keep existing upstream only under bounded 60 s lease. Return acquires new viewer lease before releasing park. 1.7.30 serialized PyAV owner thread: read/close race correlated with reported Core SIGSEGV, no native backtrace; tests prove serialization, not absence of all crashes. 1.7.31 shared receive-side client-close watcher for Entrance and ordinary surveillance; old ordinary session observed remaining ~45 s after ~5 s view; source inspection established missing watcher. [1.7.29](releases/1.7.29-entrance-warm-park.md), [1.7.30](releases/1.7.30-pyav-safe-teardown.md), [1.7.31](releases/1.7.31-ordinary-webcodecs-client-close.md).
+
+## 9. Media refresh, lifetime и cutoff
+
+### 9.1 Старый self-activation P116 R26/R65
+
+Observed upstream video stop ~34.9–35 s, хотя HA absolute ceiling 600 s. R26 lease hypothesis plausible; R27 first research runner did not execute candidate helper (env override ignored), no repeat sent; R30H-D reached media but repeat generation failed before send; R30H-E corrected buffer population/validation order. R65 controlled runs established one same-session repeat 0x001A → structural ACK → beyond historical cutoff; subsequent periodic refresh 25 s maintained RTP progress 115 s in unchanged session. 25 s local qualified cadence, not device universal lease constant. Internal firmware timer ROOT_CAUSE=NOT_PROVEN. R65 production build promoted 600 s owner cap with bounded refresh count and no retry on absent ACK.
+
+Sources: [R26](../safety-poc/research/media/v1/P116_R26_D1_MEDIA_LEASE_REFRESH_ANALYSIS.md), [R27](../safety-poc/research/media/v1/P116_R27_D1_REPEAT_001A_LIVE_PROOF.md), [R30H-D](../safety-poc/research/media/v1/P116_R30H_D_REPEAT_001A_LIVE_PROOF_RESULT.md), [R30H-E](../safety-poc/research/media/v1/P116_R30H_E_REPEAT_BODY_OFFLINE_CORRECTIVE_RESULT.md), [R65 live result](../safety-poc/research/media/v1/P116_R65_LONG_MEDIA_CUTOFF_CORRECTIVE_RESULT.md), [R65 build](../safety-poc/research/media/v1/P116_R65_PRODUCTION_MEDIA_REFRESH_BUILD_CONTRACT.md).
+
+### 9.2 Текущий P128 call-bound refresh
+
+R67 attached cadence constant 15 s в [transform](../safety-poc/research/media/v1/entrance_p116_r67_attached_media_refresh_transform.py), P128 preview uses same constant and refresh via call-bound media OPEN, independent expected ACK and deadline. `preview_drive` при `refresh_pending` timeout печатает ABSENT и запрашивает stop. Один outstanding refresh; ACK scoped to current call/seq/stage, no implicit retry; non-ACK must not consume expected ACK. 15 s не надо путать со старым R65 25 s profile. Длительность ~20–21 s в текущих опытах согласуется с 15 s refresh и bounded timeout, но одна временная корреляция не доказывает причинность. P130/последние reported b31 observations см. §12; точный LIVE §18: refresh ACK получен через 27 ms, RTP прекращается через 1.127 s после повторного OPEN. В этом опыте отсутствующий refresh ACK не объясняет cutoff.
+
+### 9.3 CTP transaction maintenance (official captures, 2026-12-08)
+
+CAPTURE_VALIDATED: 13 empty DATA (flags=0x40, length=0) in 7 call contexts, all 13 paired with opposite-direction empty ACK of the same scoped pair/roles, ACK equal to DATA sequence. Six successive intervals 19.34–20.31 s; five video contexts first empty DATA 19.35–19.57 s after last video OPEN. Includes non-video calls. Both client and peer originate these frames. Distinguish from STUN/ICE, PseudoTCP ACK, registration ECHO, and MEDIAREQ refresh. In the two ~59 s outgoing preview traces there is no periodic repeated video OPEN; early retransmission is not a periodic refresh. Probable keepalive, not proof of device timeout or exclusive/mandatory method. Current b31 preview sends repeated OPEN at 15 s and has no dedicated receive path for empty DATA. LIVE §18 confirms zero empty DATA and one repeat OPEN with matching ACK, plus a missed earlier peer MEDIAREQ10. Prioritize correction of scoped RX/ACK before maintenance comparison; a controlled live A/B is required for causality. Do not copy captured IDs, timestamps or sequence seeds into production.
+
+### 9.4 Время и leases
+
+Текущий source [media_session.py](../custom_components/comelit/media_session.py), [camera.py](../custom_components/comelit/camera.py), [const.py](../custom_components/comelit/const.py): absolute hard limit 600 s, camera startup provider bound 65 s, attached join 2 s local wait, 60 s Entrance warm park, snapshot target ~1 s, recording target 20 s. Старый P77 research limit 180 s — superseded; не использовать как текущее production значение. Absolute limit не продлевается новой lease, snapshot, recording, refresh или новым viewer. Отдельно backend call timeout 120 s; он не доказывает remote release. Длительность записи не является временем звонка.
+
+On-demand only. Entity-picture/thumbnail polling, preload и startup не должны создавать upstream media. Normal HA camera explicit live/record request получает lease; при реальном Ring присоединяется к attached owner. Last lease/remote/native boundary/hard-limit инициирует соответствующую bounded очистку; viewer close не равен завершению вызова. Media manager serializes start/stop and ownership. Ring recording may be completed/truncated/failed; event_id связывает артефакты, не создаёт call identity. [ring_media.py](../custom_components/comelit/ring_media.py), [attached_media.py](../custom_components/comelit/attached_media.py), [camera lifecycle](camera-owned-media-lifecycle.md).
+
+## 10. Ring while preview: подтверждённый preemption, не бесшовная непрерывность
+
+[#319](https://github.com/alexsudakov/comelit/issues/319) — основной открытый P0. В ранних HA tests video stops, Ring не всегда emitted; TEST B / #295 не различил actual CALL_INIT observation и refresh timeout. Не приписывать единую root cause всем инцидентам.
+
+Архив и три разных capture scenario 2026-11-04:
+
+| Capture | Реально доказано |
+|---|---|
+| initialization bf75508f… | two authorized P2P sessions, registration; no Ring |
+| sequential a77103a1… | preview уже остановлен примерно за 12.7 s до INVITE; не физическое overlap |
+| overlap c6cc6cf4… | moving preview, last RTP, peer preview RELEASE, new INVITE ~130 ms later, old media STOP after new INVITE on same upstream; no video RTP across wire-visible INVITE |
+
+[Archive reconstruction](research/issue-319-archive-evidence-review-2026-11-03.md), [init](research/issue-319-official-app-init-pcap-2026-11-04.md), [sequential](research/issue-319-original-app-video-then-ring-pcap-2026-11-04.md), [overlap](research/issue-319-official-app-ring-interrupt-active-preview-2026-11-04.md).
+
+В overlap capture последний RTP примерно за 181 ms до peer RELEASE и 311 ms до нового INVITE. Владелец отдельно наблюдал прерывание видео в официальном приложении. Гипотеза uninterrupted video through Ring отвергнута для этого сценария. Не доказано точное physical button timestamp или внутренняя причина panel. Peer preview RELEASE не является release нового incoming call; старый media STOP может законно идти после нового INVITE. Поэтому **не ждать полного старого STOP, чтобы принять и распознать новый Ring**, но не выдавать второму media owner право OPEN до доказанного old release/close. Это разные lifecycle domains.
+
+P128 сохраняет отдельно старый preview state и R54 incoming-call transaction; scoped attribution, one writer, reservation. CTP pair reuse/ambiguity fails closed; old media cleanup не завершает новый вызов. Квалификация P128 offline (P128 #366) не заменила physical Test B/C. Из [#359](https://github.com/alexsudakov/comelit/issues/359) известно прежнее false-success teardown → early next open → unavailable; [#360](https://github.com/alexsudakov/comelit/issues/360) — потеря WebCodecs summary/cancellation during handoff, не самостоятельное доказательство protocol failure. Исправление диагностического пробела и протокольного owner gate — разные результаты.
+
+## 11. Teardown, reservation и восстановление
+
+### 11.1 Необходимое доказательство
+
+P77 official captures FIN-first signature PROVEN_OFFLINE для соответствующего старого path; FIN/local close не доказывает panel media resource release. R29A static: stop_videorx emits call-bound MEDIAREQ26 STOP плюс local disposal; channel close может быть conditional в native official implementation. Не считать media-only stop равным CTP call RELEASE или закрытию persistent CTPP.
+
+Для текущего P128 ordinary preview: stop disarms forwarding and revokes readiness; local RELEASE with exact transaction; matching scoped RELEASE ACK or properly attributed peer RELEASE (ack pending must be flushed); then media STOP if sent; matching RTPC CLOSE response if allocated; terminal only after reservation release. P129 b28 selected a conservative RELEASE-ACK-before-next-CTP-write gate to avoid cumulative ACK ambiguity; this is current implementation, not a normative ordering of all channel operations. Re-read 2026-12-08: in 9/9 client-terminated video contexts video RTPC CLOSE request precedes RELEASE (8 share a PseudoTCP packet, byte order CLOSE first); 1/1 peer-terminated context follows peer RELEASE. Channel CLOSE is outside the CTP sequence space. In 10/10 investigated video contexts, the first RELEASE has a structurally matching empty ACK before the first client short STOP (len10/action 0x98), then final long STOP (len26/action 0x94, flags 0x60); final STOP flag 0x60 in 10/10 video contexts. Current r35_build_call_bound_packet uses DATA 0x40 for STOP; preview_drive orders CLOSE later. This does not authorize changing terminal proof: exact scoped remote call/RTPC evidence remains required, independent of send order. Do not pipeline unrelated CTP writes across an outstanding exact acknowledgement unless a proven scoped cumulative-ACK model safely accounts for it. Для attached owner свои generation/channel/release/close guards; local R58 disposal marker не снимает durable reservation. [P129 teardown](codex-completion/P129_TEARDOWN.md), [native preview](../safety-poc/research/media/v1/entrance_p128_preview.c), [native transform](../safety-poc/research/media/v1/entrance_p128_unified_transport_transform.py).
+
+### 11.2 Reservation — собственность, не UI-флаг
+
+P128 reservation file создаётся O_CREAT|O_EXCL, mode 0600, fsync file и directory. Текущий listener, создавший reservation, снимает её на terminal proof; I/O failures fail closed. `NativeMediaReservation(process,generation)` связывает Python readiness/opened/finished/released. `async_stop_preview` ждёт 16 s scoped terminal, `released=False` приводит к `media_teardown_not_confirmed`; UI/manager error и новый upstream admission blocked. Локальный STOP, закрытый viewer, EOF, отсутствие PID, exit0, reconnect READY и таймер не доказывают remote release. Не удалять marker автоматически по отсутствию процесса или UI недоступности; неизвестный remote ownership — допустимый явный операторский blocker. [runtime.py](../custom_components/comelit/runtime.py), [media_transport.py](../custom_components/comelit/media_transport.py).
+
+LIVE §18: operator removed the empty reservation once, camera remained unavailable; ordinary reload then logged media_teardown_not_confirmed. Source __init__.py attempts other shutdowns including supervisor stop despite media error, then returns False; possible partial unload, not a confirmed post-failure process readback. Core restart gave new helper and absent reservation before the subsequent observed preview. No proof of prior remote release and no authorization to automate this recovery. Restore normal local lifecycle without weakening upstream admission; independent listener continuity and safe resource ownership must remain distinguishable.
+
+Supervisor reconnect — отдельная lifecycle policy, initial backoff 5 s/max 300 s, bounded post-release listener recovery в старом пути только на allowlisted transient cause после подтверждённого owner release. Код `async_confirm_media_owner_released` проверяет phase/transport/leases/teardown/pause/runtime state. Не превращать reconnect policy в новый media retry, не восстанавливать second owner при неопределённости. [supervisor.py](../custom_components/comelit/supervisor.py), [R59](../safety-poc/research/media/v1/P116_R59_POST_CALL_PSEUDOTCP_LIFECYCLE_FORENSIC.md), [R60](../safety-poc/research/media/v1/P116_R60_POST_CALL_FAST_RECOVERY.md).
+
+## 12. Последние экспериментальные результаты P128–P130
+
+| Version / evidence | Фактический результат | Не доказано |
+|---|---|---|
+| b26 / P128 Test A, 2026-12-06 | first RTP, 518 packets/265 units/5 keyframes/0 errors, moving video, client close; native exit6 PSEUDOTCP_NOTIFY_PACKET, owner unreleased, reservation retained, reconnect later READY | точный отвергнутый UDP packet, libnice branch, causal effect RELEASE; B/C NOT_RUN |
+| b27 / P129 | corrected RELEASE DATA 0x000e len3 reason0; late RTP demux; moving video up to 700 packets; same listener survived READY, terminal release_sent=true/released=false/close_confirmed=true | почему RELEASE ACK отсутствует/отвергнут |
+| b28 / P129 | capture-derived ACK-before-next-write ordering; moving video up to 750 packets; RELEASE sent, no accepted response, UNCERTAIN; STOP/CLOSE held behind gate, second open skipped | причина missing ACK |
+| b29 / P129 diagnostic | flags for malformed envelope / other transaction / unexpected ACK / other response; subsequent bounded control-only capture saw 0x000c; old code consumed without CTP ACK | causal sufficiency of 0x000c correction |
+| b30 / P129 ACK follow-up (#373) | three official captures + b29 capture establish 0x000c scoped empty ACK; code supports retransmission and rejects foreign/stale; moving b30 preview, RELEASE timeout ~6.1 s, four flags false, reservation retained | actual b30 failing wire capture not located; correction insufficient as full teardown fix |
+| b31 / P130 (#374) | Adds seen/rejected/queued/flushed ACK counters scoped to process/generation; no weakening of release proof. Reported later physical b31 view worked but close unconfirmed (~6.05 s), 1 ACK accepted by local transport, 1 of 2 control frames rejected; no peer receipt proof | physical end-to-end pass, exact missing response and sequence divergence, reliable repeated opens |
+| 2026-12-08, later reports in project dialogue | A short ~9.9 s preview reportedly ended normally (~0.16 s to inactive); another ~21.3 s view reportedly ended RELEASE unconfirmed (~6.04 s). After operator recovery/restart, user reported video interruption around 20 s; assistant report described ~16 s cutoff near 15 s refresh and retained reservation. b32 described as locally built, not installed at that checkpoint. | no independently re-read raw logs/PCAP in this consolidation; timings are separate observations, not one exact experiment; no b32 qualification/deployment claim |
+
+Primary repository evidence: [P128 current-state & RCA](codex-completion/CURRENT_STATE.md), [P129 teardown](codex-completion/P129_TEARDOWN.md), [P129 ACK follow-up](codex-completion/P129_ACK_FOLLOWUP.md), [P130 release diagnostics](codex-completion/P130_RELEASE_DIAGNOSTICS.md), [PR #374](https://github.com/alexsudakov/comelit/pull/374), [P130 BUILD_INFO](../safety-poc/research/media/v1/P130_BUILD_INFO.txt). The latest rows from dialogue are OBSERVED_REPORTED / PARTIAL and not a substitute for raw evidence or readback. The repository document P130 says HA then ran b30; that is its historical report date, not contradiction of later b31 reports. Main manifest b31 does not prove installation. The later exact field readback in §18 does establish b31 and the matching helper for the specific 14:42 UTC experiment; it supersedes uncertainty about that installation, not the historical b30 observation.
+
+P130 code increments `control_ack_seen/rejected/queued/flushed`. `preview_receive` b31 handles exact 0x000c in ACTIVE or RELEASE, matching roles/pair/sequence/ack; duplicate pending same ACK not queued twice. This is separate from preview refresh ACK and RELEASE ACK, and local transport acceptance not peer receipt. Earlier control frames before ACTIVE and short media-channel control are relevant to the defect. §18 directly establishes an unacknowledged inbound MEDIAREQ10 and confirms the absent b31 RX handler; any actual b32 changes lie outside the pinned GitHub base. Do not mark the exact current failure cause PROVEN without a qualified candidate and attributable field evidence.
+
+Important: historical R25/R65 ~35–36 s cessation does not establish an upper bound on remote ownership. P130 report proposes 36 s minimum waiting interval for manual investigation only; no automatic recovery justified. The previously suspected 15 s refresh + missing ACK timeout explanation does not match the §18 run: refresh received a structural ACK, then video stopped. The missing MEDIAREQ10 ACK is the first concrete persistent transaction discrepancy in that run. Prioritize that defect, not another uncontrolled retry or deletion of reservation.
+
+## 13. HA / Telegram application contract
+
+- HA owns P2P, call state, Ring, Door/Gate, on-demand media, auth and allowlist. Shared frontend card in HA and Mini App, no duplicate intercom UI or separate application server.
+- Mini App validates Telegram initData via Ed25519 public key, configured bot ID/user allowlist, server-side authorization, no HA long-lived token to browser. [auth.py](../custom_components/comelit/miniapp/auth.py), [controller](../custom_components/comelit/miniapp/controller.py), [architecture](miniapp-architecture.md).
+- Ordinary HA cameras only explicit allowlist/label, no raw source URLs or creds. Entrance preview explicitly requested, thumbnail never activates. New authoritative Ring may focus intercom once; subsequent unrelated state updates must not forcibly pull user back.
+- `comelit_ring`, `comelit_snapshot_updated`, `comelit_recording_complete`, `comelit_door_operation`, `comelit_ring_interaction` are distinct events. Snapshot/recording use same event_id, outcome and timestamps; interaction open_requested/ignored/timeout is not physical result. Home Assistant automation owns Telegram notification/interaction; no duplication of physical actions.
+- 20 s recording target, 1 s snapshot refresh target; viewer lifetime and recording lifetime do not terminate call. Remote release is scoped; error/timeout reported without pretending successful remote close.
+- Historical synthetic MVP1 canary 2026-09-18 proved one synthetic trigger → one HA event/media session → snapshot/20 s recording/teardown; this was a live media path with synthetic trigger, not physical Ring evidence. Earlier physical canary report BLOCKED_HA_RESTART_REQUIRED before live. [synthetic result](mvp1-synthetic-ring-canary-result.md), [blocked canary](mvp1-entrance-canary-result.md), [Telegram contract](mvp-ring-telegram-v1-contract.md), [offline build](mvp-ring-telegram-v1-offline-build-result.md), [current automation](ring-telegram-ha-automation-current.md).
+
+## 14. Evidence index and code review map
+
+The following is a navigation map for further exact audits; `source read` is not a new test verdict. Historical results remain pinned in their own reports. All relative links refer to the document's repository revision; base SHA at top allows immutable lookup.
+
+| Domain | Source / executable | Tests or evidence |
+|---|---|---|
+| Bootstrap/OAuth/SDP | [cloud](../custom_components/comelit/cloud.py), [oauth](../custom_components/comelit/oauth.py), [sdp](../custom_components/comelit/sdp.py), [native base](../safety-poc/research/door/v1_5_7/comelit-v4-persistent-ctpp-door.c) | P12, official init capture; safety-poc tests |
+| ViP framing/CONTROL | [P76 transform](../safety-poc/research/media/v1/entrance_rtpc_control_media_runtime_transform.py), base C, P68–76 reports | Python/C differential parity; synthetic frame controls/allocator collision tests |
+| Media codec | [P77 extractor](../safety-poc/research/media/v1/entrance_p77_offset8_h264_extraction_contract.py), [h264 shim](../custom_components/comelit/h264_recovery.py) | P77 capture decode; R25 live; [P77 tests](../safety-poc/tests/test_p77_entrance_offset8_h264_extraction_contract.py) |
+| Inbound CTP/Call | [R35](../safety-poc/research/media/v1/entrance_p116_r35_attached_media_native_transform.py), [R54](../safety-poc/research/media/v1/entrance_p116_r54_call_adoption_listener_transform.py), [Ring](../custom_components/comelit/ring_event.py), [call state](../custom_components/comelit/call_state.py) | R29 negative, R42 capture, R44–46 harness, R57 live; #319 |
+| Refresh | [R27](../safety-poc/research/media/v1/entrance_p116_r27_repeat_001a_transform.py), [R65](../safety-poc/research/media/v1/entrance_p116_r65_production_media_refresh_transform.py), [R67](../safety-poc/research/media/v1/entrance_p116_r67_attached_media_refresh_transform.py) | R27 negative/insufficient, R65 115 s positive, P128 current harness |
+| Door/Gate | [button](../custom_components/comelit/button.py), [door outcome](../custom_components/comelit/door_outcome.py), [R63 transform](../safety-poc/research/media/v1/entrance_p116_r63_gate_peer_tap_actuation_transform.py), [R66 transform](../safety-poc/research/media/v1/entrance_p116_r66_call_time_door_transform.py) | P13/G1B, R63, Gate observation, P122/P123, active-call guards |
+| Unified owner | [P128 preview](../safety-poc/research/media/v1/entrance_p128_preview.c), [transform](../safety-poc/research/media/v1/entrance_p128_unified_transport_transform.py), [runtime](../custom_components/comelit/runtime.py), [transport](../custom_components/comelit/media_transport.py) | [compiled native harness](../safety-poc/tests/native/p128_unified_transport_harness.c), P128–130 reports |
+| HA lifecycle | [manager](../custom_components/comelit/media_session.py), [supervisor](../custom_components/comelit/supervisor.py), [camera](../custom_components/comelit/camera.py), [ring media](../custom_components/comelit/ring_media.py), [attached](../custom_components/comelit/attached_media.py) | [tests/miniapp](../tests/miniapp/), #359/#360, release notes, MVP results |
+| UI/consumer | [webcodecs](../custom_components/comelit/miniapp/webcodecs.py), [frontend](../custom_components/comelit/frontend/), [auth](../custom_components/comelit/miniapp/auth.py) | #277/#279, WebCodecs/browser/lease/cancellation tests |
+| Ring evidence | [ring ledger](../custom_components/comelit/ring_episode.py), [ring shadow](../custom_components/comelit/ring_shadow.py), [P128 native](../safety-poc/research/media/v1/entrance_p128_preview.c) | #319, #355, [offline matrix](../safety-poc/research/media/v1/ISSUE_319_RELEASE_CALL_INIT_OFFLINE_PROOF_MATRIX.md) |
+
+Complete historic report directories: [safety-poc/docs](../safety-poc/docs/), [research/media/v1](../safety-poc/research/media/v1/), [research/ring](../safety-poc/research/ring/), [research/door](../safety-poc/research/door/), [release notes](releases/), [codex completion evidence index](codex-completion/EVIDENCE_INDEX.md). These directories include research preparations, rejected hypotheses and unexecuted live plans; directory membership is not proof.
+
+### 14.1 Frozen evidence register
+
+| Evidence | SHA256 / identity | Status |
+|---|---|---|
+| self_activation.pcap | f15bb1922f55237bfaeb570bd288f7023e0196c05e878dfdaa76ad165bbc044a | P70/P77/R52 capture and decode |
+| p2p_rtsp.pcap | 62888c21a795d3a2716423a196d9b68e80f73843f5202fcd23837312298f8ec3 | P70/R52 contrast; not equivalent to Entrance media |
+| p78-media.pcap | 345554982807e04bddaae11c12ee142684539cebae11b081cdc1c24826e63586 | R52 helper trace, 33 packets |
+| official R14 | 3e2241709ea518b277814a66c8166f52d24aae712646e9ce316e75b46363d62f | outgoing-call profile |
+| R38/R39 | 8ed7e9bc… / 5d3733e2… | readiness contrast, R39 physical Ring outside capture |
+| R42 raw re-read (19 Sep 23:34) | 107e39f517aefe3023b9c2af1047657879715ac77d7d744a1619d1155b1213cd | CAPTURE_VALIDATED signaling/RTP (2026-12-08); prior decode not repeated |
+| R63 Gate | 5645b4b0607f746b057ce6b6603f8d6165f20167894927aca5a7c8b4b744e636 | peer/config proven; actuation bytes absent |
+| official init | bf75508f7e0ef4cb0eadf5c888a624d4cb206219735f290d52a8c80117b3f8c7 | initialization, no Ring |
+| official sequential | a77103a1c55330b7245e33a0003b877897308efa278e48574265411327775bc5 | preview then Ring, not overlap |
+| official overlap | c6cc6cf4ca35efe25e0564bd9c025d43bb7d5253f1ce265ce078e539fc1f6ec5 | peer RELEASE/new INVITE same transport |
+| P128 Test A | owner-forwarded RCA, private evidence bundle | moving video then failure; no exact failing wire packet |
+| P129 b29/b30 | redacted reports and b29 control-only capture | matching 0x000c; exact b30 capture missing |
+| P130 b31 | [BUILD_INFO](../safety-poc/research/media/v1/P130_BUILD_INFO.txt) + #374 | build identity, diagnostic qualification; later physical failure reports |
+
+Historical hashes outside the eight-file re-read remain sourced from reports. The eight PCAP identities in §17 were recalculated from raw files on 2026-12-08. No PCAP bytes, captured media, actual logical addresses, credential-bearing strings, or private host locators are copied here. For proprietary static provenance see P70/P73/R29A reports; do not publish APK/DEX/binaries from official application.
+
+### 14.2 Qualification versus deployed identity
+
+P128 #366: operator-reported reproducible A/B, native harness, VERIFY-2 8/8 and Critic-2 PASS on exact candidate; physical Test A FAIL. #367 release-only manifest b26, owner-specific exception, no native PASS claim for release tree. P129 b30 report: 614 miniapp, 2564 offline-safety, native harness, A/B reproducible, browser/syntax; not native VERIFY receipt. PR #374 b31 independent operator review PASS (exact head c6a18f87…), 615 miniapp, 2564 safety (2 skipped), package 74 files and A/B hash 87f650fa0f01865ba8d728b2a01dedfe224879eefc20f8d2bc3d67b3bb6dbf91; no native Hermes VERIFY/Critic for this PR. No physical PASS implied. See corresponding reports and [P128 build](../safety-poc/research/media/v1/P128_BUILD_INFO.txt), [P129 build](../safety-poc/research/media/v1/P129_BUILD_INFO.txt), [P130 build](../safety-poc/research/media/v1/P130_BUILD_INFO.txt).
+
+Code provenance must bind base source, composed transform chain, generated source, compiler/dependency pins, harness, binary and installed identity. No rebuilding unchanged native inputs without cause. Historical tests not re-executed for this documentation change. Trusted base [.dev/hermes-dev.yaml](../.dev/hermes-dev.yaml) defines miniapp pytest, compileall, four JS syntax checks and offline-safety; independent Critic required for safety-sensitive paths. A docs-only file neither qualifies runtime changes nor authorizes deployment.
+
+## 15. Open questions and priority
+
+| Priority | Unknown / incomplete | Evidence needed, not authorization to run |
+|---|---|---|
+| P0 | Current ordinary preview: refresh/control/RELEASE failure, loss of video after ~16–21 s and unavailable next view | §18 provides current baseline: missed short MEDIAREQ10, stale outgoing ack, successful refresh ACK then RTP cessation, no RELEASE ACK. Reproduce in compiled actual source and correct RX/ACK; prove missing/late/foreign negative paths. Physical normal-close and repeat-open only on separately authorized qualified version. |
+| P0 | Remote release proof and durable reservation after uncertainty | Exact valid scoped RELEASE/ACK + channel closure (or other independently proven protocol terminal), native+Python owner readback. No timer-only deletion or broad recovery bypass. |
+| P0 | #319 Ring during active preview | Demonstrate one physical Ring, one event, correct old/new call attribution, no overlapping upstream, attached media/recording, safe terminal and next open on exact deployed version. P128 B/C not accepted. |
+| P0 | Identity/dedup beyond current registration | Real observations or proven wire contract across reconnect/owner boundaries, not event SHA or generation. #355 open; don't merge old emitter. |
+| P1 | Gate incoming Ring and Gate media/video | Separate controlled physical observation if capability is actually required; do not infer from actuation or peer mapping. |
+| P1 | Door/Gate all active state combinations in P128+ | Existing safety/availability gates preserved; validate distinct authorized user action on exact version only if required. No retry; separate physical effect. |
+| P1 | Firmware internal refresh/lease semantics and 0x000c causal necessity | Old R65 effect proven for old profile; exact P128 control path and remote response not proven. |
+| P1 | Exact libnice notify reject condition | Source/packet evidence, not correlation or LEN-only classification; check if needed for current failure rather than re-investigate old solved paths. |
+| P1 | Full-duplex audio/Answer/Hangup | Separate protocol and physical acceptance contract; RTP audio both directions insufficient. |
+| P2 | Device variants, arbitrary topology, full universal wire spec | Research outside demonstrated installation; no extrapolation of capture-specific fields. |
+| P2 | VIP token onboarding enhancement (#341), mandatory browser coverage gap (#348) | Separate tasks, not necessary to re-prove currently validated protocol primitives. |
+
+## 16. Normative working rules
+
+1. Use latest source and exact installed identity; do not mix GitHub main, CT122 checkout, immutable candidate, historical result and loaded HA modules.
+2. Offline first: use existing code/tests, frozen verified captures and derived static evidence. No live experiment to repeat proven facts. Reject malformed/foreign/ambiguous frames structurally. No capture literal replay, capture-specific runtime constants or invented call identity.
+3. Preserve persistent listener, call state and media lifecycle as distinct domains. At most one upstream media owner and one native writer. Process/generation/connection/channel/sequence/address roles guard every transition. Queue, flush, readiness and terminal proof are distinct.
+4. New Ring can be observed while old media teardown continues; no duplicate event for same proven physical call; no unsafe parallel media OPEN. Closing viewer/recording is not call release.
+5. On-demand camera, no preload/thumbnail activation, absolute 600 s ceiling and bounded warm lease. No concealed second browser decoder; ordinary camera separate from Comelit media.
+6. Match structural ACK to expected stage and current transaction; no local timeout/EOF/exit0/READY as remote release. Unknown release fails closed, preserve evidence and reservation; do not remove automatically or bypass hold.
+7. Door/Gate explicit one-shot, no retry/resend or physical-success claim without independent feedback. Do not extend Gate/duplex capability based on other path.
+8. Credentials live in secure HA/local stores; do not publish raw capture, private logical/device identifiers, token, SDP, camera URLs, raw application binaries or sensitive host details. Only sanitized facts and source references.
+9. No physical action, live protocol operations, restart/reload/deploy, credentials change or marker disposition without its own owner authorization. Repository publication is not runtime activation.
+10. Maintain traceability for every new claim: scenario, source/capture SHA, code/tests, exact installed identity, direction/channel/owner scope, expected and actual outcome, evidence class, residual unknowns. Keep superseded facts in history rather than rewrite them. Review latest [common Hermes instructions](https://github.com/alexsudakov/hermes-dev-v2/blob/main/docs/project-instructions-general.md) for workflow, and actual Comelit effective policy.
+
+**Final assessment:** we have a functioning, experimentally substantiated subset of Comelit ViP (connection, signaling, Door/Gate under bounded profiles, incoming Ring and media transport/decoding). We do not have a complete vendor protocol specification or a physically accepted current P128–P130 lifecycle. The highest-value unfinished work is the exact current preview control/refresh/RELEASE semantics and #319 end-to-end handoff. No new operational authorization is implied by this document.
+
+
+## 17. Повторный анализ первичных PCAP и проверяемые гипотезы (2026-12-08)
+
+Base code: `0b1eea1d063d879bc2685cedbdbe9449b1b5fce0` (b31 source, not installed identity). Independent offline reconstruction by PseudoTCP byte sequence: 8 captures, 34949 packets, 12 selected lanes, 429 structurally valid CTP envelopes, 490 retransmitted stream bytes, no conflicting bytes, 15 INVITE contexts (12 outgoing / 3 incoming), 9 outgoing + 1 incoming video contexts, 15820 video RTP packets. This is sample-specific evidence; no new physical experiments, no APK re-analysis or full video decode. Capture grouping by lane/outer channel/CTP pair applies to these traces only, not a global call ID.
+
+| Capture (local recording label) | SHA256 | packets |
+|---|---|---:|
+| 12 Sep 14:19 | 3e2241709ea518b277814a66c8166f52d24aae712646e9ce316e75b46363d62f | 6296 |
+| 19 Sep 16:56 | 5d3733e2a41e3b175ffb4dd93373a758deae25c9a8247a43e47cff3d5fa0c8f9 | 901 |
+| 19 Sep 23:34 | 107e39f517aefe3023b9c2af1047657879715ac77d7d744a1619d1155b1213cd | 7557 |
+| 23 Sep 20:57 | 5645b4b0607f746b057ce6b6603f8d6165f20167894927aca5a7c8b4b744e636 | 1510 |
+| 7 Oct 17:23 | 77e17b8c02aeca6feaf618d2ee2bdd1f810cc9bf28ddc61d55a9f56d3f3a6401 | 9508 |
+| 4 Nov 00:21 | bf75508f7e0ef4cb0eadf5c888a624d4cb206219735f290d52a8c80117b3f8c7 | 555 |
+| 4 Nov 12:06 | a77103a1c55330b7245e33a0003b877897308efa278e48574265411327775bc5 | 6759 |
+| 4 Nov 12:41 | c6cc6cf4ca35efe25e0564bd9c025d43bb7d5253f1ce265ce078e539fc1f6ec5 | 1863 |
+
+### 17.1 Additional observations
+
+- 9/9 previews: peer 0x000c before first MEDIAREQ26 OPEN, exact matching ACK observed (20–221 ms), including sequence wrap. Bidirectional len10 OPEN before first video OPEN in all 9 contexts (independent messages may interleave/retransmit; do not impose one total ordering). In all 9 preview contexts a short MEDIAREQ channel maps to incoming PT8 RTP; this supports audio-related short form; whether signaling is necessary for receive-only is NOT_PROVEN. Handling control does not authorize audio transmission/full duplex.
+- 7 Oct: 4 previews on one registration, RTP spans 19.651, 16.820, 33.659, 9.760 s, 947/801/1566/476 video packets. Separate call contexts and channels, normal re-open without bootstrap. Supports architecture P128; not a HA acceptance result.
+- 4 Nov overlap: last old video → peer release +181 ms → new INVITE +311 ms, old STOP afterwards. Separate signaling contexts can coexist during teardown, not permission for two media owners. Incoming INVITE panel selector in inner body offset 2 is distinct from trailing logical address fields; no cross-registration identity derived.
+- 23 Sep: three outgoing Gate attempts, no successful video OPEN; Entrance successful. No new proof of Door/Gate actuation, Gate Ring or Gate video. 19 Sep 16:56 has no selected ViP lane, not proof of protocol absence. 4 Nov init does not prove Ring.
+
+### 17.2 Falsifiable hypotheses and acceptance
+
+| ID | Offline observation to verify | Causal/implementation question (not proven by capture tests) |
+|---|---|---|
+| H1 | Empty DATA distinct from ACK; exact scoped matching ACK, no sequence increment, ~20 s intervals; long previews without periodic video OPEN | Does maintenance with empty DATA instead of periodic OPEN eliminate the ~20 s cutoff? Does the peer initiate it, and is reply sufficient? |
+| H2 | 0x000c before video OPEN, scoped ACK seq+1 including wrap | Does servicing it before ACTIVE fix transaction drift? Must handle duplicate, foreign, stale, malformed and writer-busy cases without duplicate side effects. |
+| H3 | Short MEDIAREQ10 exchange before video; match roles/channel/ACK; duplicates may vary piggyback ACK | Which receive-only control exchanges are mandatory, without enabling microphone/audio TX or additional media ownership? |
+| H4 | Compare same-transaction ACK progression and exact RELEASE ACK; no inference from transport flush | Does missed control explain missing RELEASE ACK? Capture the actual failing candidate, not an official-trace replay. |
+| H5 | Scoped CLOSE/RELEASE/STOP order, distinguish 01EF, final STOP DATA+FIN | Which teardown profile yields exact terminal proof and safe second preview? No release from timer/EOF/local close. |
+| H6 | 4 sequential previews on one registration; old release/new INVITE before old STOP in overlap | Verify 2+ subsequent previews and Ring during preview on qualified implementation; no duplicate Ring, no second upstream owner, no forced reconnect or reservation removal. |
+
+Reproduce sample-specific claims with [offline protocol checks](https://github.com/alexsudakov/comelit/blob/006e760a9556bafbe2f46b2c2bc64ecc2b413e87/safety-poc/research/media/v1/protocol_lifecycle_check.py). Raw captures are private, never committed. The executable checks must distinguish observed evidence from inference, report missing/unsupported data as BLOCKED, reject bad hashes, and report PASS/FAIL per hypothesis with no network/live I/O. Synthetic/normalized evidence is not a new physical experiment. Native harness extensions for a future implementation must test the actual C state machine (not a parallel implementation): single writer, scoped pairing/roles, modulo wrap, duplicates and late/foreign ACK, stop while startup/refresh pending, preemption and cleanup, terminal proof; official VERIFY and independent Critic required. Do not replace base-owned test suite or relax safety gates.
+
+### 17.3 Controlled live matrix — A executed (§18); B–E NOT_RUN, separate authorization
+
+A (installed b31 baseline executed on 2026-12-08, §18) = readback exact installed manifest/helper hash and readiness, then one preview for at least 75 s or first failure; collect sanitized transaction events, RTP counters/timing, expected vs actual CTP ACK and close proof, not raw credentials/media. after explicit owner-approved candidate installation, B = isolate H2/H3 signaling correction vs A (same profile otherwise), C = isolate empty-DATA maintenance vs repeat-OPEN with corrected signaling, D = corrected teardown profile with repeated open/close at short and >60 s durations; E = one physical Ring during active preview, one Ring event and no overlap of owners. Use one controlled operation at a time; stop on ambiguity/uncertain terminal, no automatic retry/restart/marker deletion, no Door/Gate actuation. Change one factor per causal comparison when feasible; if combined fix only, attribute outcome to combined change. These are research acceptance criteria, not permission to perform or deploy a live experiment. H1–H5 causality stays NOT_PROVEN until attributable live evidence; H6 official app feasibility already CAPTURE_VALIDATED, HA acceptance remains separate.
+
+
+### 17.4 Reproducible operator checks and limits
+
+- [Parser / hypothesis tests](https://github.com/alexsudakov/comelit/blob/006e760a9556bafbe2f46b2c2bc64ecc2b413e87/safety-poc/research/media/v1/protocol_lifecycle_check.py): Python 3 standard library, strict classic little-endian RAW IPv4 PCAP, fixed sample SHA256/packet counts, reassembly with exact byte conflict/gap rejection; no sockets, shell execution, Home Assistant or device commands. Raw mode accepts the directory containing all eight frozen PCAPs, identifies by SHA256, and returns BLOCKED if any is missing. This is intentionally a bounded corpus analyzer, not a general production parser. The 1.5 s ACK association window and other test bounds are sample-specific observations, not production timeout recommendations.
+- [Sanitized fixture](https://github.com/alexsudakov/comelit/blob/006e760a9556bafbe2f46b2c2bc64ecc2b413e87/safety-poc/research/media/v1/protocol_lifecycle_fixture.json.gz.b64): gzip+base64 of JSON generated by the successful raw run, **not PCAP data**. Decoded JSON SHA256 `749d226ed23e74dbbfe11b6269fbebc295407c9e55b52796f1a0c3b36137a2cd`. Contains capture labels/counts, selected lane and call groups, relative time in ms, packet numbers, order, direction (0=client/1=peer), CTP flags/seq/ack/len/op/action, channel and logical role aliases scoped to the call, directional high bit, CLOSE opcode/status, RTP counts/time range/distinct timestamp counts. No endpoint addresses/ports, payloads, native private channel/connection identifiers, SSRC, absolute packet timestamps, credential-bearing strings or media. Decode for inspection with `base64 -d protocol_lifecycle_fixture.json.gz.b64 | gzip -dc`. Its counts include full selected-lane CTP totals; the event arrays contain INVITE contexts only. Fixture replay verifies these normalized relationships and test logic, not independent raw reconstruction. Fixture generation: `python3 protocol_lifecycle_check.py --pcap-dir /path/to/captures --write-fixture /new/path/fixture.json.gz.b64` (new file only).
+- [Proxmox host runner](https://github.com/alexsudakov/comelit/blob/006e760a9556bafbe2f46b2c2bc64ecc2b413e87/safety-poc/scripts/run_protocol_lifecycle_checks.sh): `bash run_protocol_lifecycle_checks.sh` (fixture, no raw files necessary); `bash run_protocol_lifecycle_checks.sh /path/to/captures` (raw mode, files already available on host). Downloads exact evidence commit `87246659c7895d7e2d9e8625bd094da29638f4ae` and verifies both SHA256 digests before running. Optional `COMELIT_EVIDENCE_LOCAL_DIR` uses identical local bytes instead of download. Uses a new private report directory, stdout/stderr via tee, real exit code, report path and SHA256. No installed HA or Hermes files are touched. The parser's NETWORK_IO_PERFORMED=false refers to parser execution, not the runner's public GitHub download.
+- Research result reproduced locally against all eight raw inputs and separately with the normalized fixture: H1–H6 PASS, parser negative selftest PASS, coverage PASS, RESULT=PASS_OFFLINE_ONLY. Local runner test using exact local inputs passed both modes; missing raw directory and missing input gave BLOCKED/exit 2. Deliberately perturbed each H1–H6 event relationship separately: corresponding check FAIL and exit 1 each time. These perturbations were local diagnostic checks, not a separately published official regression suite. At initial publication, remote download from Proxmox and physical live scenarios were NOT_RUN. Subsequent host fixture execution on 2026-12-08 13:55:42 UTC: input digests matched, H1–H6 PASS, coverage PASS, RESULT=PASS_OFFLINE_ONLY, exit 0, owner-reported report SHA256 b905371670bb111fa93ee50ed26b898205d151dc8bd668111506c252d4e655ce. Raw reparse on host NOT_RUN. Subsequent physical baseline in §18. GitHub blobs compared to locally tested parser/fixture/runner. No official Hermes VERIFY or independent Critic yet, no merge/deployment. The safety-poc paths trigger base-owned independent review policy; these are standalone research tests, not changes to the official validation command list. Research scripts and fixture remain in draft PR #376, not in this documentation-only main publication; links above pin their immutable source revision. The live observer remains separately in PR #377.
+
+Exit 0 = PASS_OFFLINE_ONLY, 1 = observation mismatch, 2 = BLOCKED/input or launcher failure. A passing fixture is not a new experiment or a reason to clear reservations. H1–H6 LIVE_CAUSALITY=NOT_PROVEN after baseline §18; comparative candidate runs remain NOT_RUN. Candidate live matrix requires separately owner-authorized OPS; no automatic actuation or capture of private data is supplied by the offline research runner.
+
+
+## 18. LIVE baseline b31 — 2026-12-08: verified RX defect and incomplete teardown
+
+### 18.1 Provenance and scope
+
+Owner-operated Entrance preview in HA Mini App; observer started 2026-12-08 14:42:49 UTC, 145 s window. Exact observer [script at 5abbc73574e08f64992f1f484c2edaf72b9e9dc1](https://github.com/alexsudakov/comelit/blob/5abbc73574e08f64992f1f484c2edaf72b9e9dc1/safety-poc/scripts/comelit_live_check.py), research [PR #377](https://github.com/alexsudakov/comelit/pull/377), [operator documentation](https://github.com/alexsudakov/comelit/blob/658fc37856096dc78b64a9f04839ae3210ad70bd/docs/research/protocol-lifecycle-live-observation.md). Owner supplied stdout and report SHA256 `61f6a177f49bf18874d8b2a0105121fd641907a97eb7b719753be58d6af81706`; digest is reported, not independently recomputed from the host file. No raw capture file was retained; the sanitized wire trace below is the primary available observation. No private endpoint, payload, identifier, or credential is published.
+
+- Installed manifest `1.7.32b31`, installed native SHA256 `87f650fa0f01865ba8d728b2a01dedfe224879eefc20f8d2bc3d67b3bb6dbf91`, one running matching helper with unchanged process/start identity before/after. Source baseline in header; not a new binary qualification.
+- Reservation absent before, present after. One uniquely selected outgoing preview, 19 scoped CTP envelopes, 0 reassembled duplicate bytes; 8099 observed frames, 1035 IPv4 UDP, 0 kernel capture drops. Observer selected-lane continuity checks passed; this does not prove zero packet loss anywhere on the network.
+- 821 selected video RTP packets, first 155 ms after first video OPEN, last 16.135 s after that OPEN, span 15.980 s, max interpacket gap 51 ms. Owner saw moving video then interruption subjectively after 20–30 s; RTP timing is not UI playback timing.
+- HA_DIAGNOSTICS=BLOCKED (no reliable P130 counters from this run); recorder Ring count 0, no observed incoming INVITE; recorder not a live bus assertion. No Ring, repeat, Door/Gate, duplex or candidate A/B experiment in this run.
+- RESULT=HOLD_UNCONFIRMED_TERMINAL, exit 1. This is a valid negative physical baseline, not a test execution failure.
+
+### 18.2 Complete sanitized CTP timeline
+
+Time relative to first INVITE; TX/RX relative to HA. Sequence and ACK are capture-local, not runtime constants. Rows preserve the supplied observer order, including same-time events.
+
+| t ms | dir | flags | inner len | opcode/action | seq | ack |
+|---:|---|---|---:|---|---:|---:|
+| 0 | TX | c0 | 40 | 0001 | 0 | 0 |
+| 37 | RX | 00 | 0 | empty ACK | 0 | 1 |
+| 37 | TX | 40 | 8 | 0003 | 1 | 0 |
+| 138 | RX | 00 | 0 | empty ACK | 0 | 2 |
+| 737 | RX | 40 | 8 | 0003 | 0 | 2 |
+| 793 | TX | 00 | 0 | empty ACK | 2 | 1 |
+| 993 | TX | 40 | 26 | 0011/14 | 2 | 1 |
+| 1001 | RX | 40 | 2 | 000c | 1 | 2 |
+| 1110 | RX | 00 | 0 | empty ACK | 1 | 3 |
+| 1440 | RX | 40 | 2 | 000c | 1 | 3 |
+| 1440 | TX | 00 | 0 | empty ACK | 3 | 2 |
+| 1629 | RX | 40 | 10 | 0011/18 | 2 | 3 |
+| 2138 | RX | 40 | 10 | 0011/18 | 2 | 3 |
+| 3129 | RX | 40 | 10 | 0011/18 | 2 | 3 |
+| 5119 | RX | 40 | 10 | 0011/18 | 2 | 3 |
+| 9120 | RX | 40 | 10 | 0011/18 | 2 | 3 |
+| 16001 | TX | 40 | 26 | 0011/14 | 3 | 2 |
+| 16028 | RX | 00 | 0 | empty ACK | 2 | 4 |
+| 27207 | TX | 40 | 3 | 000e | 4 | 2 |
+
+Last RTP relative INVITE 17.128 s (derived from first OPEN and last-after-OPEN); first 1.148 s. Repeat OPEN 15.008 s after first OPEN, matching ACK 27 ms later; last RTP 1.127 s after repeat. RELEASE sent at 27.207 s, no scoped RELEASE ACK in the observed window, no STOP or matching video CLOSE observed. Allocation confirmation present. No selected-lane reset/control indication in the observer result. The latter is not proof of indefinite remote ownership or successful remote release.
+
+### 18.3 Evidence interpretation and source correspondence
+
+| ID | Updated finding | Evidence class / remaining question |
+|---|---|---|
+| H1 | No empty DATA on selected preview; repeat OPEN acknowledged, video nevertheless stops. | CAPTURE_VALIDATED within live observer scope; missing refresh ACK hypothesis does not explain this run. Whether replacing repeat OPEN, adding transaction maintenance, or fixing earlier RX alone eliminates cutoff is NOT_PROVEN. |
+| H2 | No 000c before video OPEN; first post-OPEN 000c has peer seq=1/ack=2, retry same seq with ack=3 is ACKed at 1.440 s. | CAPTURE_VALIDATED; PROVEN_STATIC: preview_receive checks stage ACTIVE/RELEASE and requires view.acknowledgement==preview.sequence. First rejection reason cannot be uniquely attributed without native diagnostics; do not conclude mandatory total ordering. Handle valid early/interleaved control and piggyback ACK independently of valid peer sequence. |
+| H3 | Five inbound MEDIAREQ10 OPEN copies with identical seq=2/ack=3; intervals 509/991/1990/4001 ms; no outgoing ACK advancing past seq2, later outgoing ACK remains 2. | CAPTURE_VALIDATED + PROVEN_STATIC: scoped preview_receive has no MEDIAREQ10 handler, falls through without advancing/ACKing. This is a concrete implementation defect. Expected advance to 3 follows observed nonempty DATA convention; validate exact transaction and ACK semantics, not literal values. Necessity of additional local short channel signaling, exact audio STOP and causal effect on video/RELEASE need tests. No microphone TX authorization. |
+| H4 | RELEASE seq4/ack2 not acknowledged; retained reservation. | LIVE_NEGATIVE for terminal success; missed inbound control is plausible contributor, not established sole cause. Local flush or elapsed time does not establish peer state. |
+| H5 | No STOP/CLOSE after RELEASE; current release gate prevents them without ACK. | CAPTURE_VALIDATED + PROVEN_STATIC. Official channel CLOSE precedes local RELEASE in nine video contexts; final STOP is DATA+FIN. This observed ordering mismatch is not proof it caused missing ACK. Preserve scoped terminal proof and distinguish channel close from call release. |
+| H6 | No new INVITE; repeat/handoff NOT_RUN. | Existing official feasibility remains; HA acceptance outstanding. |
+
+Source at exact base: [preview_receive and preview_drive](https://github.com/alexsudakov/comelit/blob/0b1eea1d063d879bc2685cedbdbe9449b1b5fce0/safety-poc/research/media/v1/entrance_p128_preview.c#L380-L585). The code first scopes outer CTPP channel, reversed connection and role pair, then special-cases 000c, peer RELEASE, empty ACK and peer capabilities; otherwise it returns TRUE for that scoped transaction. There is no general valid short MEDIAREQ receive progression. The separate R54 inbound context and single P12 writer must remain distinct. Do not advance peer sequence on unknown/malformed/foreign packets merely because they share an opcode or pair. A valid scoped retransmission must not repeat state-changing work. Empty DATA no-increment convention differs from nonempty DATA. Existing ACK/flush/terminal guards need extension, not deletion.
+
+### 18.4 Related operator recovery evidence
+
+Earlier on 8 Dec, preflight found b31 with reservation and blocked (reported report SHA256 db4a65276c34844676b51317d38f63c11e29b8dcd82085d88399d85d18290316). Owner explicitly requested one manual deletion; it returned success locally with REMOTE_RELEASE=UNCONFIRMED. Camera stayed unavailable. Owner tried reload; HA logged Failed to shut down on-demand media during Comelit unload, `media_teardown_not_confirmed` from media_transport._async_stop_preview through media_session.async_shutdown and __init__.py attempt. Source [camera.py L325](https://github.com/alexsudakov/comelit/blob/0b1eea1d063d879bc2685cedbdbe9449b1b5fce0/custom_components/comelit/camera.py#L325), [unload L400–445](https://github.com/alexsudakov/comelit/blob/0b1eea1d063d879bc2685cedbdbe9449b1b5fce0/custom_components/comelit/__init__.py#L400-L445) confirms phase-error availability gate and that failed unload still attempts supervisor stop before returning False. Actual partial process shutdown not independently read back. Later baseline began with a different helper and absent reservation after recommended Core recovery. Do not use manual marker deletion, reload, restart or process exit as proof of remote resource release. Latest observed reservation is present again.
+
+### 18.5 Observer corrections and next experiment
+
+Original observer H2 deliberately counts only pre-video 000c; H3 deliberately filters short requests before first video OPEN, hence its automatic rx=0/matching_ack=0/PT8=false does not describe the entire preview. The full scalar timeline above is authoritative for the five post-OPEN requests. No conclusion that PT8 was globally absent can be drawn from that restricted metric. Extend observer H2/H3 to cover all stages; distinguish unique message from retransmission, scoped ACK before/after OPEN, piggyback progress and short-channel RTP; add explicit first unacknowledged peer DATA, capture completeness and fail-closed ambiguity. Repair HA diagnostics readback with sanitized fixed patterns, explicit transport status and bounded output; optional recorder cannot prove exactly-once live event. Add offline regression using this sanitized trace (not production literal replay). No raw PCAP exists for this run.
+
+Priority: correct actual native RX/ACK handling for 000c and short MEDIAREQ10 (including interleaving, writer busy, wrap, retransmits) first. Then compare transaction maintenance and teardown ordering, preserving one native registration, one upstream owner, exact RELEASE and RTPC terminal proof. Resolve partial unload/lifecycle recovery consistently with ownership; don't change Door/Gate or Ring identity semantics, introduce an alternate media server, or simply enable the disabled button. Keep existing qualification/build contracts and tests. Prefer one bounded implementation task and local experimental checkpoints over repeated unmodified b31 tests. If a combined fix is tested, only attribute live results to the combined change; individual H1–H5 causal effects remain NOT_PROVEN unless isolated. §17.3 B–E still NOT_RUN. No deployment, physical operations, publication/merge or further marker disposition authorized by this document.
