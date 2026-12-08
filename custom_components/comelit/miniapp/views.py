@@ -1321,6 +1321,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             ]
             release_task: asyncio.Task[object] | None = None
             try:
+                # Request producer cancellation while the old upstream can
+                # still deliver packets. Its PyAV owner remains the only
+                # thread that may close the container. Do not wait for the
+                # source before scheduling the independent lease release.
+                if source_task is not None and not source_task.done():
+                    source_task.cancel()
+                    log_event("source_cancel_requested")
                 if entrance_lease is not None:
                     # Release first and never await it directly: `asyncio.wait`
                     # bounds the handler's wait without cancelling the release.
@@ -1335,6 +1342,9 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     if release_task in done:
                         try:
                             release_task.result()
+                            # Local coroutine return is not remote terminal
+                            # proof; the manager retains ownership authority.
+                            log_event("media_release_returned")
                         except asyncio.CancelledError:
                             pass
                         except Exception:
@@ -1366,12 +1376,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         )
                         client_watch_task.add_done_callback(_consume_task_result)
                 if source_task is not None:
-                    source_task.cancel()
+                    # Cancellation was already requested before release.
+                    # A second cancel can interrupt the producer's aclose().
                     done, _pending = await asyncio.wait(
                         {source_task},
                         timeout=webcodecs_mod.WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT,
                     )
                     if source_task in done:
+                        log_event("source_task_joined")
                         try:
                             source_task.result()
                         except asyncio.CancelledError:
@@ -1403,7 +1415,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     release_task.add_done_callback(_consume_task_result)
                 for task in teardown_children:
                     task.add_done_callback(_consume_task_result)
-                    task.cancel()
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
                 if teardown_children:
                     with contextlib.suppress(asyncio.CancelledError):
                         await asyncio.wait(
