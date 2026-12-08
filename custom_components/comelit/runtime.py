@@ -733,6 +733,7 @@ class NativeMediaReservation:
         self.process = process
         self.generation = generation
         self.progress = progress
+        self.terminal_notify: Callable[[], None] | None = None
         self.opened = asyncio.Event()
         self.finished = asyncio.Event()
         self.inactive = asyncio.Event()
@@ -751,6 +752,9 @@ class NativeMediaReservation:
         self.released = released
         self.progress = None
         self.finished.set()
+        notify, self.terminal_notify = self.terminal_notify, None
+        if notify is not None:
+            notify()
 
 
 class ComelitRingRuntime:
@@ -2025,6 +2029,44 @@ class ComelitRingRuntime:
                     "Comelit preview control ACK (seen=%s, rejected=%s, "
                     "queued=%s, flushed=%s)",
                     *fields[1:],
+                )
+        elif key == "P131_PREVIEW_REFRESH":
+            fields = value.split()
+            owner = self._preview_owner
+            if (
+                owner is not None
+                and owner.process is process
+                and not owner.finished.is_set()
+                and len(fields) == 4
+                and fields[0] == str(owner.generation)
+                and all(
+                    field.isascii() and field.isdecimal() and len(field) <= 10
+                    for field in fields[1:3]
+                )
+                and fields[3] in {"0", "1"}
+            ):
+                _LOGGER.warning(
+                    "Comelit preview refresh summary (sent=%s, acknowledged=%s, "
+                    "pending_at_stop=%s)",
+                    *fields[1:],
+                )
+        elif key == "P131_PREVIEW_CONTROL_REJECT":
+            fields = value.split()
+            owner = self._preview_owner
+            masks = {"0", "1", "2", "3", "4", "5", "6", "7"}
+            if (
+                owner is not None
+                and owner.process is process
+                and not owner.finished.is_set()
+                and len(fields) == 3
+                and fields[0] == str(owner.generation)
+                and fields[1] in masks
+                and fields[2] in masks
+            ):
+                _LOGGER.warning(
+                    "Comelit preview control rejection categories "
+                    "(before_release=%s, during_release=%s)",
+                    fields[1], fields[2],
                 )
         elif key == "P128_PREVIEW_RELEASE_TIMEOUT":
             generation, _, flags = value.partition(" ")

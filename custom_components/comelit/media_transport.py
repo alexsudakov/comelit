@@ -1107,6 +1107,8 @@ class ComelitEntranceMediaTransport:
         assert self._runtime is not None
         owner = self._runtime.request_preview(self._observe_preview_progress)
         self._preview_owner = owner
+        loop = asyncio.get_running_loop()
+        owner.terminal_notify = lambda: loop.call_soon(self._notify_status_bounded)
         try:
             await asyncio.wait_for(owner.opened.wait(), timeout=_MEDIA_STARTUP_WINDOW_SECONDS)
         except TimeoutError as exc:
@@ -1145,6 +1147,7 @@ class ComelitEntranceMediaTransport:
                     if write.done():
                         await self._hass.async_add_executor_job(_remove_local_sdp)
                         self._preview_sdp_write = None
+            self._notify_status_bounded()
 
     async def async_start(self, panel: str) -> None:
         if panel != "entrance":

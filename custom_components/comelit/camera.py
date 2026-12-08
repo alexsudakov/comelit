@@ -323,7 +323,10 @@ class ComelitEntranceCamera(Camera):
 
     @property
     def available(self) -> bool:
-        return super().available and self._manager.phase != MEDIA_PHASE_ERROR
+        return super().available and (
+            self._manager.phase != MEDIA_PHASE_ERROR
+            or self._manager.preview_recovery_confirmed
+        )
 
     @property
     def is_streaming(self) -> bool:
