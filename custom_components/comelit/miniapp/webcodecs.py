@@ -828,6 +828,9 @@ def webcodecs_log_line(
     allowed = {
         "session_open",
         "source_resolved",
+        "source_cancel_requested",
+        "media_release_returned",
+        "source_task_joined",
         "intercom_media_ready",
         "source_open",
         "first_source_packet",
