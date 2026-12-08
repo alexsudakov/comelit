@@ -253,6 +253,7 @@ class ComelitMediaSessionManager:
         self._last_error: str | None = None
         self._last_start_failure: _MediaStartFailure | None = None
         self._teardown_unconfirmed = False
+        self._shutdown_requested = False
         self._stop_task: asyncio.Task[Any] | None = None
         self._resume_task: asyncio.Task[None] | None = None
         self._status_listeners: set[Callable[[], None]] = set()
@@ -263,6 +264,14 @@ class ComelitMediaSessionManager:
     @property
     def phase(self) -> str:
         return self._phase
+
+    @property
+    def preview_recovery_confirmed(self) -> bool:
+        return (
+            self._teardown_unconfirmed and not self._requires_listener_pause
+            and self._stop_task is None and not self._shutdown_requested
+            and getattr(self._transport, "preview_teardown_confirmed", False)
+        )
 
     @property
     def panel(self) -> str | None:
@@ -366,14 +375,12 @@ class ComelitMediaSessionManager:
             await cancel_recovery()
 
         async with self._lock:
+            if self._shutdown_requested:
+                raise ComelitMediaSessionError("media_shutdown_in_progress")
             if getattr(self._listener, "attached_media_busy", False):
                 raise ComelitMediaSessionError("attached_inbound_media_busy")
             if self._teardown_unconfirmed:
-                if (
-                    self._requires_listener_pause
-                    or self._stop_task is not None
-                    or not getattr(self._transport, "preview_teardown_confirmed", False)
-                ):
+                if not self.preview_recovery_confirmed:
                     raise ComelitMediaSessionError("media_teardown_unconfirmed")
                 self._teardown_unconfirmed = False
             if self._resume_task is not None and not self._resume_task.done():
@@ -514,11 +521,20 @@ class ComelitMediaSessionManager:
 
     async def async_shutdown(self) -> None:
         """Tear media down for config-entry unload without restarting listener."""
+        self._shutdown_requested = True
+        try:
+            await self._async_shutdown()
+        except BaseException:
+            self._shutdown_requested = False
+            raise
+
+    async def _async_shutdown(self) -> None:
         self._shadow_hook.note_stop_reason("shutdown")
         prepare_listener_shutdown = getattr(
             self._listener, "async_prepare_for_shutdown", None
         )
-        if callable(prepare_listener_shutdown):
+        # Unified preview needs its existing helper to receive RELEASE/CLOSE.
+        if self._requires_listener_pause and callable(prepare_listener_shutdown):
             # This must happen before taking the media lock.  A concurrent
             # release may own that lock while awaiting bounded listener
             # recovery; publishing shutdown first makes it stop admitting new

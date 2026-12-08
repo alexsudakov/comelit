@@ -69,14 +69,27 @@ late_rtp(void)
     assert(!p128_drop_stopped_rtp(packet, sizeof(packet)));
 }
 
+static guint partial_next_write;
+static guint partial_written;
+
 gint
 harness_tcp_send(PseudoTcpSocket *socket, const gchar *bytes, guint32 len)
 {
     assert(socket == stream && len <= sizeof(sent_frame));
     if (block_write)
         return -1;
-    memcpy(sent_frame, bytes, len);
-    sent_length = len;
+    if (partial_next_write) {
+        assert(!partial_written && partial_next_write < len);
+        partial_written = partial_next_write;
+        partial_next_write = 0;
+        memcpy(sent_frame, bytes, partial_written);
+        block_write = TRUE;
+        return (gint)partial_written;
+    }
+    assert(partial_written + len <= sizeof(sent_frame));
+    memcpy(sent_frame + partial_written, bytes, len);
+    sent_length = partial_written + len;
+    partial_written = 0;
     ++sends;
     if (len == 23 && read_le32(sent_frame + 4) == 0 &&
         memcmp(sent_frame + 16, "RTPC", 4) == 0)
@@ -225,7 +238,10 @@ open_preview(const char *start)
     tick();
     assert(sent_length == 48 && r35_read_be16(sent_frame + 16) == 3);
     const guint8 capabilities[8] = {0, 3, 0x49, 0, 0x1b};
-    peer_ctp(0x40, 0, 2, capabilities, sizeof(capabilities));
+    peer_ctp(0x40, 0, 1, capabilities, sizeof(capabilities));
+    assert(preview.stage == PREVIEW_PEER_CAPS && preview.peer_caps_seen && preview.ack == 1);
+    peer_ctp(0, 1, 2, NULL, 0);
+    assert(preview.local_caps_acked);
     tick();
     assert(sent_length == 40 && sent_frame[8] == 0);
     tick();
@@ -233,6 +249,11 @@ open_preview(const char *start)
     assert(memcmp(sent_frame + 16, "RTPC", 4) == 0);
     guint16 channel = read_le16(sent_frame + 20);
     assert(channel && !p80_media_forwarding_enabled);
+    const guint8 connect[2] = {0, 0x0c};
+    guint8 early = preview.ack;
+    peer_ctp(R35_CTP_FLAG_DATA, early, preview.sequence, connect, sizeof(connect));
+    assert(preview.stage == PREVIEW_RTPC_REPLY && sent_length == 40);
+    assert(sent_frame[13] == (guint8)(early + 1u));
     rtpc_response(2, channel);
     tick();
     expect_mediareq(0x14, channel);
@@ -250,7 +271,8 @@ check_preview_control_ack(void)
     unsigned before = sends;
     PreviewStage stage = preview.stage;
 
-    peer_ctp(R35_CTP_FLAG_DATA, sequence, tx_sequence, connect, sizeof(connect));
+    peer_ctp(R35_CTP_FLAG_DATA, sequence, (guint8)(tx_sequence - 1u),
+        connect, sizeof(connect));
     assert(sends == before + 1 && preview.ack == acknowledged);
     assert(preview.stage == stage && preview.sequence == tx_sequence);
     assert(!preview.released && !preview.peer_release_pending && p128_reserved);
@@ -313,6 +335,71 @@ check_preview_control_ack(void)
 }
 
 static void
+check_b31_control_replay(void)
+{
+    const guint8 connect[2] = {0, 0x0c};
+    guint8 short_open[10] = {0, 0x11, 0x18};
+    write_le16(short_open + 8, 201);
+    guint8 sequence = preview.ack;
+    guint8 local = preview.sequence;
+    unsigned before = sends;
+    block_write = TRUE;
+    peer_ctp(R35_CTP_FLAG_DATA, sequence, (guint8)(local - 1u), connect, sizeof(connect));
+    assert(p12_tx_pending && preview.ack == (guint8)(sequence + 1u));
+    peer_ctp(R35_CTP_FLAG_DATA, sequence, local, connect, sizeof(connect));
+    for (unsigned copy = 0; copy != 5; ++copy)
+        peer_ctp(R35_CTP_FLAG_DATA, (guint8)(sequence + 1u), local,
+            short_open, sizeof(short_open));
+    assert(preview.ack == (guint8)(sequence + 2u));
+    assert(preview.peer_short_channel == 201 && sends == before);
+    block_write = FALSE;
+    assert(p12_flush_tx());
+    tick();
+    assert(sends == before + 2 && sent_frame[13] == preview.ack);
+    assert(preview.sequence == local && preview.peer_short_channel == 201);
+
+    before = sends;
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, local, NULL, 0);
+    assert(sends == before + 1 && sent_frame[13] == preview.ack);
+    assert(preview.ack == (guint8)(sequence + 2u) && preview.sequence == local);
+    short_open[2] = 0x98;
+    write_le16(short_open + 8, 202);
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, local, short_open, sizeof(short_open));
+    assert(preview.ack == (guint8)(sequence + 2u) && preview.peer_short_channel == 201);
+    write_le16(short_open + 8, 201);
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, local, short_open, sizeof(short_open));
+    assert(preview.ack == (guint8)(sequence + 3u) && !preview.peer_short_channel);
+}
+
+static void
+check_preview_ack_wrap_partial(void)
+{
+    const guint8 connect[2] = {0, 0x0c};
+    preview.ack = 255;
+    guint8 local = preview.sequence;
+    guint before = sends;
+    partial_next_write = 7;
+    peer_ctp(R35_CTP_FLAG_DATA, 255, local, connect, sizeof(connect));
+    assert(preview.ack == 0 && p12_tx_pending && p12_tx_offset == 7);
+    peer_ctp(R35_CTP_FLAG_DATA, 0, local, connect, sizeof(connect));
+    assert(preview.ack == 1 && preview.control_ack_pending && sends == before);
+    block_write = FALSE;
+    assert(p12_flush_tx());
+    assert(sends == before + 1 && sent_length == 40 && sent_frame[13] == 0);
+    tick();
+    assert(sends == before + 2 && sent_length == 40 && sent_frame[13] == 1);
+    assert(preview.sequence == local && !p12_tx_pending);
+}
+
+static void
+check_preview_close(guint16 channel)
+{
+    assert(preview.close_sent && sent_length == 18 && read_le32(sent_frame + 4) == 0);
+    assert(read_le16(sent_frame + 8) == 0x01ef && read_le16(sent_frame + 10) == 3);
+    assert(read_le16(sent_frame + 16) == channel);
+}
+
+static void
 check_rtp(gboolean active)
 {
     guint8 wrapped[21] = {0};
@@ -351,24 +438,30 @@ main(int argc, char **argv)
         for (unsigned attempt = 1; attempt <= 2; ++attempt) {
             guint16 channel = open_preview(attempt == 1 ? "open 1\n" : "open 2\n");
             check_preview_control_ack();
+            if (attempt == 1) {
+                check_b31_control_replay();
+                check_preview_ack_wrap_partial();
+            }
             /* First close precedes all media; second close follows both tracks. */
             if (attempt == 2)
                 check_rtp(TRUE);
             command(attempt == 1 ? "stop 1\n" : "stop 2\n");
-            assert(preview.stop_requested && preview.release_sent);
+            assert(preview.stop_requested && !preview.release_sent);
+            check_preview_close(channel);
+            tick();
+            assert(preview.release_sent);
             assert(sent_length == 44 && sent_frame[8] == R35_CTP_FLAG_DATA);
             assert(r35_read_be16(sent_frame + 14) == 3);
             assert(r35_read_be16(sent_frame + 16) == R37_OP_RELEASE);
             assert(sent_frame[18] == 0);
             check_rtp(FALSE);
             late_rtp();
-            /* A peer may delay/coalesce ACKs. Do not send STOP/CLOSE before
-             * the RELEASE ACK, as observed in the official app captures. */
+            /* Withhold final STOP until scoped RELEASE ACK, even after CLOSE. */
             unsigned before_ack = sends;
             for (unsigned wait = 0; wait < 3; ++wait)
                 tick();
             assert(sends == before_ack && preview.stage == PREVIEW_RELEASE);
-            rtpc_response(4, channel); /* Premature CLOSE cannot prove release. */
+            rtpc_response(4, channel + 1); /* Foreign CLOSE cannot prove release. */
             peer_ctp(0, 0, preview.release_ack - 1, NULL, 0);
             peer_ctp(0, 0, preview.release_ack + 1, NULL, 0);
             peer_message((preview.connection ^ 0x8000u) + 1u,
@@ -378,13 +471,12 @@ main(int argc, char **argv)
             assert(preview.release_unexpected_ack && preview.release_other_transaction);
             assert(!preview.release_bad_envelope && !preview.release_other_response);
             assert(p128_reserved && access(p128_marker, F_OK) == 0);
-            peer_ctp(0, 0, preview.release_ack, NULL, 0);
+            peer_ctp(0, preview.ack, preview.release_ack, NULL, 0);
             assert(preview.released && p128_reserved);
             tick();
             assert(preview.stage == PREVIEW_TERMINAL);
-            assert(sent_length == 18 && read_le32(sent_frame + 4) == 0);
-            assert(read_le16(sent_frame + 10) == 3);
-            assert(read_le16(sent_frame + 16) == channel);
+            expect_mediareq(0x94, channel);
+            assert(sent_frame[8] == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN));
             rtpc_response(4, channel + 1);
             assert(p128_reserved && !preview.close_confirmed);
             rtpc_response(4, channel);
@@ -395,8 +487,10 @@ main(int argc, char **argv)
         }
         /* An absent ACK remains a bounded failure; never infer release or
          * continue the teardown writes when it has not been proved. */
-        (void)open_preview("open 3\n");
+        guint16 last_channel = open_preview("open 3\n");
         command("stop 3\n");
+        check_preview_close(last_channel);
+        tick();
         unsigned before_timeout = sends;
         guint8 old_ack = preview.release_ack;
         assert(!preview.release_unexpected_ack && !preview.release_other_transaction);
@@ -408,12 +502,33 @@ main(int argc, char **argv)
         assert(!preview.released && sends == before_timeout);
         time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC + 1;
         tick();
-        assert(preview.stage == PREVIEW_UNCERTAIN && p128_reserved);
+        assert(preview.stage == PREVIEW_RELEASE && preview.release_wait_elapsed && p128_reserved);
         assert(sends == before_timeout && access(p128_marker, F_OK) == 0);
-        peer_ctp(0, 0, old_ack, NULL, 0);
+        peer_ctp(0, preview.ack, (guint8)(old_ack + 1u), NULL, 0);
         command("open 4\n");
-        assert(preview.stage == PREVIEW_UNCERTAIN && p128_reserved);
+        assert(preview.stage == PREVIEW_RELEASE && preview.release_wait_elapsed && p128_reserved);
         assert(sends == before_timeout && !p80_media_forwarding_enabled);
+        peer_ctp(0, preview.ack, old_ack, NULL, 0);
+        tick();
+        assert(preview.stage == PREVIEW_TERMINAL && p128_reserved);
+        rtpc_response(4, last_channel);
+        assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+        command("open 5\n");
+        peer_ctp(0, 0, 1, NULL, 0);
+        const guint8 caps[8] = {0, 3, 0x49, 0, 0x1b};
+        peer_ctp(R35_CTP_FLAG_DATA, 0, 2, caps, sizeof(caps));
+        tick();
+        tick();
+        assert(preview.stage == PREVIEW_RTPC_REPLY && p128_reserved);
+        guint8 refusal[12] = {0xcd, 0xab, 2, 0, 4};
+        write_le16(refusal + 8, preview.channel);
+        write_le16(refusal + 10, 1);
+        receive(0, refusal, sizeof(refusal));
+        tick();
+        assert(preview.release_sent && !preview.channel && !preview.media_sent && p128_reserved);
+        peer_ctp(0, preview.ack, preview.release_ack, NULL, 0);
+        tick();
+        assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
         return 0;
     }
 
@@ -470,17 +585,22 @@ main(int argc, char **argv)
     guint16 first = open_preview("open 1\n");
     check_rtp(TRUE);
     assert(forwarded == 2);
-    time_us += 15 * G_USEC_PER_SEC;
+    guint8 before_keepalive = preview.sequence;
+    time_us += 20 * G_USEC_PER_SEC;
     tick();
-    expect_mediareq(0x14, first);
-    assert(preview.stage == PREVIEW_ACTIVE && preview.refresh_pending);
-    peer_ctp(0, 0, preview.refresh_ack - 1, NULL, 0);
+    assert(sent_length == 40 && sent_frame[8] == R35_CTP_FLAG_DATA);
+    assert(r35_read_be16(sent_frame + 14) == 0 && sent_frame[12] == before_keepalive);
+    assert(preview.sequence == before_keepalive && preview.refresh_pending);
+    peer_ctp(0, preview.ack, before_keepalive - 1u, NULL, 0);
     assert(preview.refresh_pending);
-    peer_ctp(0, 0, preview.refresh_ack, NULL, 0);
-    assert(!preview.refresh_pending);
+    peer_ctp(0, preview.ack, before_keepalive, NULL, 0);
+    assert(!preview.refresh_pending && preview.refresh_sent_count == 1 &&
+        preview.refresh_ack_count == 1 && forwarded == 2);
 
     assert(preview.hard_deadline == (1 + 600) * (gint64)G_USEC_PER_SEC);
     time_us = preview.hard_deadline;
+    tick();
+    check_preview_close(first);
     tick();
     /* Capture-derived RELEASE contract, independent of the serializer. */
     assert(sent_length == 44 && preview.release_sent);
@@ -491,12 +611,12 @@ main(int argc, char **argv)
     check_rtp(FALSE);
     tick();
     assert(preview.stage == PREVIEW_RELEASE && stops == 0);
-    peer_ctp(0, 1, preview.release_ack, NULL, 0);
+    peer_ctp(0, preview.ack, preview.release_ack, NULL, 0);
     assert(preview.released && p128_reserved);
     tick();
-    /* After RELEASE proof, STOP can hand the same TX slot to CLOSE. */
-    assert(preview.stage == PREVIEW_TERMINAL && sent_length == 18 && stops == 1);
-    assert(read_le16(sent_frame + 8) == 0x01ef && read_le16(sent_frame + 16) == first);
+    assert(preview.stage == PREVIEW_TERMINAL && stops == 1);
+    expect_mediareq(0x94, first);
+    assert(sent_frame[8] == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN));
     rtpc_response(4, first + 1);
     time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC;
     tick(); /* Matching CLOSE remains admissible while awaiting terminal. */
@@ -510,7 +630,7 @@ main(int argc, char **argv)
     command("stop 1\n");
     assert(preview.stage == PREVIEW_ACTIVE && sends == before);
     const guint8 release[2] = {0, 0x0e};
-    peer_ctp(R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+    peer_ctp(R37_CTP_FLAG_FIN, preview.ack, preview.sequence, release, sizeof(release));
     incoming_ring(0x4300, 0);
     assert(g_r35_session.call_generation == 1 && g_r54_call_adoption.diag.invite_ack_sent);
     assert(preview.stop_requested && !preview.close_confirmed && access(p128_marker, F_OK) == 0);
@@ -534,7 +654,16 @@ main(int argc, char **argv)
     assert(g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY);
 
     tick(); /* Peer RELEASE ACK. */
-    tick(); /* MEDIAREQ STOP and RTPC CLOSE. */
+    guint8 released_sequence = preview.peer_release_sequence;
+    guint8 peer_cursor = preview.ack;
+    before = sends;
+    peer_ctp(R37_CTP_FLAG_FIN, released_sequence, preview.sequence, release, sizeof(release));
+    tick(); /* Repeat the lost CTP acknowledgement without a second release. */
+    assert(sends == before + 1 && sent_length == 40 && sent_frame[8] == 0);
+    assert(sent_frame[13] == peer_cursor && preview.ack == peer_cursor && p128_reserved);
+    tick(); /* RTPC CLOSE. */
+    check_preview_close(second);
+    tick(); /* Final MEDIAREQ STOP. */
     assert(preview.stage == PREVIEW_TERMINAL && stops == 2);
     time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC;
     tick();

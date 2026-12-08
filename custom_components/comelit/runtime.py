@@ -733,6 +733,7 @@ class NativeMediaReservation:
         self.process = process
         self.generation = generation
         self.progress = progress
+        self.terminal_notify: Callable[[], None] | None = None
         self.opened = asyncio.Event()
         self.finished = asyncio.Event()
         self.inactive = asyncio.Event()
@@ -751,6 +752,9 @@ class NativeMediaReservation:
         self.released = released
         self.progress = None
         self.finished.set()
+        notify, self.terminal_notify = self.terminal_notify, None
+        if notify is not None:
+            notify()
 
 
 class ComelitRingRuntime:

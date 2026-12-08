@@ -339,6 +339,32 @@ def test_shadow_unload_exception_unload_unaffected(monkeypatch):
     assert mod.DATA_RUNTIMES not in hass.data.get(mod.DOMAIN, {})
 
 
+def test_failed_preview_unload_preserves_listener_and_ring(monkeypatch):
+    mod = _load_integration_module()
+    _patch_integration_runtime(monkeypatch, mod)
+    hass, entry = _fake_hass_and_entry(mod)
+    assert asyncio.run(mod.async_setup_entry(hass, entry)) is True
+    data = hass.data[mod.DOMAIN]
+    manager = data[mod.DATA_MEDIA_SESSIONS][entry.entry_id]
+    supervisor = data[mod.DATA_SUPERVISORS][entry.entry_id]
+    runtime = data[mod.DATA_RUNTIMES][entry.entry_id]
+    calls = []
+
+    async def unresolved():
+        calls.append("preview")
+        raise RuntimeError("media_teardown_not_confirmed")
+
+    async def stop_listener():
+        calls.append("listener")
+
+    monkeypatch.setattr(manager, "async_shutdown", unresolved)
+    monkeypatch.setattr(supervisor, "async_stop", stop_listener)
+    assert asyncio.run(mod.async_unload_entry(hass, entry)) is False
+    assert calls == ["preview"]
+    assert data[mod.DATA_RUNTIMES][entry.entry_id] is runtime
+    assert data[mod.DATA_SUPERVISORS][entry.entry_id] is supervisor
+
+
 def test_shadow_snapshot_accessor_returns_sanitized_view_or_none(monkeypatch):
     mod = _load_integration_module()
     _patch_integration_runtime(monkeypatch, mod)
