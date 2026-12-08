@@ -2026,6 +2026,26 @@ class ComelitRingRuntime:
                     "queued=%s, flushed=%s)",
                     *fields[1:],
                 )
+        elif key == "P131_PREVIEW_REFRESH":
+            fields = value.split()
+            owner = self._preview_owner
+            if (
+                owner is not None
+                and owner.process is process
+                and not owner.finished.is_set()
+                and len(fields) == 4
+                and fields[0] == str(owner.generation)
+                and all(
+                    field.isascii() and field.isdecimal() and len(field) <= 10
+                    for field in fields[1:3]
+                )
+                and fields[3] in {"0", "1"}
+            ):
+                _LOGGER.warning(
+                    "Comelit preview refresh summary (sent=%s, acknowledged=%s, "
+                    "pending_at_stop=%s)",
+                    *fields[1:],
+                )
         elif key == "P131_PREVIEW_CONTROL_REJECT":
             fields = value.split()
             owner = self._preview_owner

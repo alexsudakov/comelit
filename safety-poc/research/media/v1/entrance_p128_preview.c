@@ -142,6 +142,9 @@ static struct {
     gboolean close_confirmed;
     gboolean refreshing;
     gboolean refresh_pending;
+    gboolean refresh_pending_at_stop;
+    guint refresh_sent_count;
+    guint refresh_ack_count;
     guint8 refresh_ack;
     gint64 refresh_deadline;
     gint64 deadline;
@@ -169,6 +172,14 @@ preview_set_stage(PreviewStage stage)
 }
 
 static void
+preview_report_refresh(void)
+{
+    printf("P131_PREVIEW_REFRESH=%llu %u %u %u\n",
+        (unsigned long long)preview.generation, preview.refresh_sent_count,
+        preview.refresh_ack_count, (unsigned)preview.refresh_pending_at_stop);
+}
+
+static void
 preview_uncertain(void)
 {
     if (preview.stage == PREVIEW_UNCERTAIN)
@@ -188,6 +199,7 @@ preview_uncertain(void)
             !!preview.release_bad_envelope, !!preview.release_other_transaction,
             !!preview.release_unexpected_ack, !!preview.release_other_response);
     }
+    preview_report_refresh();
     preview.stage = PREVIEW_UNCERTAIN;
     preview_report("uncertain", preview.generation);
 }
@@ -290,6 +302,7 @@ preview_stop(void)
         preview.stop_requested)
         return;
     preview.stop_requested = TRUE;
+    preview.refresh_pending_at_stop = preview.refresh_pending;
     preview.refresh_pending = FALSE;
     preview.deadline = g_get_monotonic_time() +
         (gint64)P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC;
@@ -314,6 +327,8 @@ preview_tx_completed(void)
     case PREVIEW_MEDIA_OPEN:
         preview.media_sent = TRUE;
         preview.stage = PREVIEW_ACTIVE;
+        if (preview.refreshing)
+            preview.refresh_sent_count++;
         if (preview.refreshing && !preview.stop_requested) {
             preview.refresh_ack = preview.sequence + 1u;
             preview.refresh_pending = TRUE;
@@ -358,6 +373,7 @@ preview_try_terminal(void)
         return;
     }
     preview.stage = PREVIEW_IDLE;
+    preview_report_refresh();
     preview_report("released", preview.generation);
 }
 
@@ -490,6 +506,7 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
                    g_get_monotonic_time() < preview.refresh_deadline &&
                    view.acknowledgement == preview.refresh_ack) {
             preview.refresh_pending = FALSE;
+            preview.refresh_ack_count++;
             printf("P128_PREVIEW_REFRESH_ACK=STRUCTURAL\n");
         }
         return TRUE;
