@@ -444,3 +444,75 @@ def test_unrecognized_server_error_normalizes_summary_reason(
     assert "reason=client_close" not in summaries[0]
     assert manager.release_calls == []
     assert not transport.active
+
+def test_peer_close_requests_source_stop_while_native_release_is_pending(
+    monkeypatch, caplog
+):
+    """Regression for #380: PyAV cleanup starts before release has returned."""
+    class _ObservedSource(_PausedSource):
+        def __init__(self):
+            super().__init__()
+            self.close_started = asyncio.Event()
+            self.close_allowed = asyncio.Event()
+
+        async def aclose(self):
+            self.close_started.set()
+            await self.close_allowed.wait()
+            self.closed = True
+
+    source = _ObservedSource()
+
+    class _PeerSocket(_RaceSocket):
+        instances = []
+
+        async def __anext__(self):
+            self.watch_started.set()
+            await source.read_started.wait()
+            return base._FakeWSMessage(base.views_mod.WSMsgType.CLOSE)
+
+    view, token, manager, transport = _setup(
+        monkeypatch, _PeerSocket, source
+    )
+    release_started = asyncio.Event()
+    release_allowed = asyncio.Event()
+    original_release = manager.async_release
+
+    async def delayed_release(*, reason):
+        release_started.set()
+        await release_allowed.wait()
+        return await original_release(reason=reason)
+
+    monkeypatch.setattr(manager, "async_release", delayed_release)
+
+    async def run():
+        task = asyncio.create_task(
+            view.get(base._mse_request(view.controller, token),
+                     "camera.comelit_entrance")
+        )
+        try:
+            await asyncio.wait_for(release_started.wait(), 2)
+            # Old b33 waits for release before cancelling the source, so this
+            # assertion times out. Both cleanup branches must be in flight.
+            await asyncio.wait_for(source.close_started.wait(), 1)
+            assert not release_allowed.is_set()
+            assert not source.closed
+            release_allowed.set()
+            source.close_allowed.set()
+            await asyncio.wait_for(task, 2)
+        finally:
+            release_allowed.set()
+            source.close_allowed.set()
+            if not task.done():
+                await asyncio.wait_for(task, 2)
+
+    with caplog.at_level(logging.INFO, logger="custom_components.comelit.miniapp.views"):
+        asyncio.run(run())
+
+    assert source.closed
+    assert manager.release_calls == ["miniapp_webcodecs"]
+    assert manager.phase == "inactive"
+    assert not transport.active
+    logs = [record.getMessage() for record in caplog.records]
+    for event in ("source_cancel_requested", "media_release_returned",
+                  "source_task_joined", "session_close"):
+        assert sum("event=" + event + " " in line for line in logs) == 1

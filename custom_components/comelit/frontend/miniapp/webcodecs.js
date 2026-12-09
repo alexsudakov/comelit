@@ -643,9 +643,18 @@
         this._setStatus("получение H.264");
         return;
       }
-      if (message.type === "error") {
+      if (message.type === "session_closing") {
+      this._setStatus("Сессия завершается");
+      return;
+    }
+    if (message.type === "error") {
         this._stats.error = String(message.code || "ws_error");
-        this._stop(this._attachedTerminalReason(this._stats.error), true);
+        if (this._stats.error === "session_cleanup_timeout") {
+        this._stop("session_cleanup_timeout", false);
+        this._setStatus("Не удалось дождаться завершения сессии");
+        return;
+      }
+      this._stop(this._attachedTerminalReason(this._stats.error), true);
         return;
       }
       if (message.type === "eos") {
