@@ -390,9 +390,12 @@ def test_cancellation_during_active_packet_read_is_safe(monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await source.aclose()
+        close_task = asyncio.create_task(source.aclose())
+        await asyncio.sleep(0)
+        assert not close_task.done()
         assert container.close_count == 0
         container.release_read.set()
+        await asyncio.wait_for(close_task, timeout=1)
         assert await _wait_event(container.close_called)
         assert container.close_count == 1
         assert container.close_thread_id == container.read_thread_id
@@ -807,12 +810,15 @@ def test_bounded_teardown_returns_without_concurrent_close(monkeypatch):
         task = asyncio.create_task(source.__anext__())
         assert await _wait_event(container.read_started)
         started = time.monotonic()
-        await source.aclose()
+        close_task = asyncio.create_task(source.aclose())
+        await asyncio.sleep(0)
         elapsed = time.monotonic() - started
         assert elapsed < 0.5
+        assert not close_task.done()
         assert container.close_count == 0
         assert container.read_in_progress
         container.release_read.set()
+        await asyncio.wait_for(close_task, timeout=1)
         result = await asyncio.wait_for(task, timeout=1)
         assert result.payload
         assert await _wait_event(container.close_called)

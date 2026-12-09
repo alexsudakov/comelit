@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import queue
 import struct
@@ -25,6 +25,7 @@ WEBCODECS_MAX_QUEUE_BYTES = 3 * 1024 * 1024
 WEBCODECS_MAX_SESSION_SECONDS = 600
 WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS = 600
 WEBCODECS_MAX_SESSIONS = 4
+WEBCODECS_REOPEN_WAIT_SECONDS = 8.0
 WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT = 6.0
 # A live viewer drains a bounded backlog; a send that makes no progress for
 # this long means the embedded browser stopped reading while the socket still
@@ -91,7 +92,11 @@ class _H264PacketSnapshot:
 class _SessionLease:
     registry: "WebCodecsSessionRegistry"
     entity_id: str
+    generation: int
     released: bool = False
+    closing: bool = False
+    deferred_release: bool = False
+    released_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def __aenter__(self) -> "_SessionLease":
         return self
@@ -102,33 +107,101 @@ class _SessionLease:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        await self.release()
+        if not self.deferred_release:
+            await self.release()
+
+    def defer_release(self) -> None:
+        """Keep admission through the handler's out-of-scope teardown."""
+        self.deferred_release = True
+
+    async def mark_closing(self) -> None:
+        await self.registry.mark_closing(self)
 
     async def release(self) -> None:
         if self.released:
             return
-        self.released = True
-        await self.registry.release(self.entity_id)
+        await self.registry.release(self)
 
 
 class WebCodecsSessionRegistry:
-    """Bound active experimental WebCodecs sessions."""
+    """Bound WebCodecs owners and serialize reopen after real teardown."""
 
     def __init__(self, max_sessions: int = WEBCODECS_MAX_SESSIONS) -> None:
         self._max_sessions = max_sessions
         self._lock = asyncio.Lock()
-        self._entities: set[str] = set()
+        self._entities: dict[str, _SessionLease] = {}
+        self._generation = 0
 
-    async def acquire(self, entity_id: str) -> _SessionLease:
-        async with self._lock:
-            if entity_id in self._entities or len(self._entities) >= self._max_sessions:
-                raise WebCodecsSourceError("session_limit")
-            self._entities.add(entity_id)
-        return _SessionLease(self, entity_id)
+    async def acquire(
+        self,
+        entity_id: str,
+        *,
+        wait_timeout: float = WEBCODECS_REOPEN_WAIT_SECONDS,
+        on_wait: Any | None = None,
+    ) -> _SessionLease:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, wait_timeout)
+        notified = False
+        while True:
+            async with self._lock:
+                current = self._entities.get(entity_id)
+                if current is None:
+                    if len(self._entities) >= self._max_sessions:
+                        raise WebCodecsSourceError("session_limit")
+                    self._generation += 1
+                    lease = _SessionLease(self, entity_id, self._generation)
+                    self._entities[entity_id] = lease
+                    return lease
+                if not current.closing:
+                    raise WebCodecsSourceError("session_limit")
+                released_event = current.released_event
 
-    async def release(self, entity_id: str) -> None:
+            if not notified and callable(on_wait):
+                await on_wait()
+                notified = True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise WebCodecsSourceError("session_cleanup_timeout")
+            try:
+                await asyncio.wait_for(released_event.wait(), timeout=remaining)
+            except TimeoutError as exc:
+                raise WebCodecsSourceError("session_cleanup_timeout") from exc
+
+    async def mark_closing(self, lease: _SessionLease) -> None:
         async with self._lock:
-            self._entities.discard(entity_id)
+            if self._entities.get(lease.entity_id) is lease:
+                lease.closing = True
+
+    async def release(self, lease: _SessionLease) -> None:
+        async with self._lock:
+            current = self._entities.get(lease.entity_id)
+            if current is not lease or current.generation != lease.generation:
+                return
+            self._entities.pop(lease.entity_id, None)
+            lease.released = True
+            lease.released_event.set()
+
+    async def wait_until_released(
+        self,
+        entity_id: str,
+        *,
+        timeout: float = WEBCODECS_REOPEN_WAIT_SECONDS,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
+        while True:
+            async with self._lock:
+                lease = self._entities.get(entity_id)
+                if lease is None:
+                    return
+                released_event = lease.released_event
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise WebCodecsSourceError("session_cleanup_timeout")
+            try:
+                await asyncio.wait_for(released_event.wait(), timeout=remaining)
+            except TimeoutError as exc:
+                raise WebCodecsSourceError("session_cleanup_timeout") from exc
 
     def active_count(self) -> int:
         return len(self._entities)
@@ -445,6 +518,7 @@ class _H264PyAVOwner:
         self._loop = loop
         self._commands: queue.Queue[tuple[str, _LoopFutureBridge]] = queue.Queue()
         self._ready = _LoopFutureBridge(loop)
+        self._finished = _LoopFutureBridge(loop)
         self._close_future: _LoopFutureBridge | None = None
         self._state_lock = threading.Lock()
         self._terminated = False
@@ -460,6 +534,11 @@ class _H264PyAVOwner:
     @property
     def ready(self) -> asyncio.Future[tuple[list[bytes], list[bytes], str | None]]:
         return self._ready.future
+
+    @property
+    def finished(self) -> asyncio.Future[None]:
+        """Resolve only after the owner has finished container operations."""
+        return self._finished.future
 
     def next_packet(self) -> asyncio.Future[_H264PacketSnapshot | None]:
         future = _LoopFutureBridge(self._loop)
@@ -638,6 +717,7 @@ class _H264PyAVOwner:
                     _LOGGER.exception(
                         "Comelit Mini App WebCodecs PyAV close future resolution failed"
                     )
+            self._finished.set_result(None)
 
 
 class H264AccessUnitSource:
@@ -687,10 +767,10 @@ class H264AccessUnitSource:
             await cls._close_owner(owner)
             raise
         except WebCodecsSourceError:
-            owner.join(WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT)
+            await cls._close_owner(owner)
             raise
         except Exception as exc:
-            owner.join(WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT)
+            await cls._close_owner(owner)
             raise WebCodecsSourceError("source_open_failed") from exc
 
     @classmethod
@@ -773,25 +853,21 @@ class H264AccessUnitSource:
     @staticmethod
     async def _close_owner(owner: _H264PyAVOwner) -> None:
         close_future = owner.close()
-        completed = False
-        try:
-            await asyncio.wait_for(
-                _await_owner_future(close_future),
-                timeout=WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT,
-            )
-            completed = True
-        except TimeoutError:
-            if owner.join(0):
-                return
+        done, _pending = await asyncio.wait(
+            {close_future}, timeout=WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT
+        )
+        if close_future in done:
+            # Surface a real close failure, but always wait below until the
+            # owner has finished all container operations before releasing it.
+            await _await_owner_future(close_future)
+        else:
             _LOGGER.warning(
-                "Comelit Mini App WebCodecs PyAV owner did not stop within %.1fs; "
-                "close remains queued on owner thread",
+                "Comelit Mini App WebCodecs PyAV owner is still reading after %.1fs; "
+                "admission remains held until its owner thread closes",
                 WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT,
             )
-            return
-        finally:
-            timeout = WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT if completed else 0
-            owner.join(timeout)
+        await _await_owner_future(owner.finished)
+        owner.join(0)
 
     async def aclose(self) -> None:
         if not self._close_started:
@@ -829,8 +905,16 @@ def webcodecs_log_line(
         "session_open",
         "source_resolved",
         "source_cancel_requested",
+        "media_release_started",
         "media_release_returned",
+        "media_remote_terminal_confirmed",
         "source_task_joined",
+        "pyav_owner_closed",
+        "session_wait_started",
+        "session_ready",
+        "registry_ready",
+        "session_cleanup_timeout",
+        "media_open_started",
         "intercom_media_ready",
         "source_open",
         "first_source_packet",
@@ -839,6 +923,7 @@ def webcodecs_log_line(
         "unit_too_large",
         "backlog_exceeded",
         "session_limit",
+        "session_cleanup_timeout",
         "source_eof",
         "session_close",
         "source_open_failed",

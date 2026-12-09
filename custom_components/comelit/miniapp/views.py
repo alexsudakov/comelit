@@ -583,7 +583,6 @@ class MiniAppCameraMSEView(_MiniAppView):
                 )
             )
 
-        lease = None
         upstream = None
         pump_task: asyncio.Task[None] | None = None
         state_tasks: list[asyncio.Task[None]] = []
@@ -659,6 +658,7 @@ class MiniAppCameraMSEView(_MiniAppView):
                 if message.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                     await close_with_error("mse_ws_closed")
                     break
+        lease = None
 
         try:
             try:
@@ -781,6 +781,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         request: web.Request,
         entity_id: str,
     ) -> web.StreamResponse:
+        lease = None
         _token, session = self._require_session(request)
         if not entity_id.startswith("camera."):
             raise web.HTTPNotFound
@@ -948,7 +949,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 and await self.controller.attached_webcodecs_entrance_ready()
             )
             try:
-                lease = await webcodecs_mod.SESSION_REGISTRY.acquire(entity_id)
+                lease = await webcodecs_mod.SESSION_REGISTRY.acquire(
+                entity_id,
+                on_wait=lambda: websocket.send_json({"type": "session_closing"}),
+            )
             except webcodecs_mod.WebCodecsSourceError:
                 log_event("session_limit")
                 await close_with_error(
@@ -958,6 +962,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 )
                 return websocket
 
+            lease.defer_release()
             async with lease:
                 log_event("session_open")
                 source_kind = "ordinary_rtsp"
@@ -1314,6 +1319,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             # One teardown body, one cancellation handler: whatever await is
             # interrupted, both child tasks are signalled synchronously before
             # this task unwinds, and the detached release keeps running.
+            if lease is not None:
+                await lease.mark_closing()
             teardown_children = [
                 task
                 for task in (client_watch_task, source_task)
@@ -1430,6 +1437,15 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 )
                 raise
             finally:
+                async def _release_registry_after_owners_finish():
+                    owners = [task for task in (source_task, release_task) if task is not None]
+                    if owners:
+                        await asyncio.gather(*owners, return_exceptions=True)
+                    if lease is not None:
+                        await lease.release()
+
+                registry_retirement = asyncio.create_task(_release_registry_after_owners_finish())
+                registry_retirement.add_done_callback(_consume_task_result)
                 # Cancellation of the handler used to skip session_close and
                 # WEBCODECS_SUMMARY. Emit both synchronously, exactly once,
                 # even if the release or child join was interrupted.
