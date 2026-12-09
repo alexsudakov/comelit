@@ -861,6 +861,7 @@ p128_drive_attached_stop(void)
         r42_media_stage = R42_MEDIA_FAILED;
         return;
     }
+    p134_attached_stop_queued = TRUE;
     if (g_r35_session.call_generation == p128_attached_generation) {
         g_r35_session.call_sequence = (guint8)(p128_attached_sequence + 1u);
         g_r35_session.stop_sent = 1;
@@ -868,6 +869,299 @@ p128_drive_attached_stop(void)
         (void)r35_dispose_media_rx_channel(&g_r35_session, p128_attached_channel);
     }
     (void)p12_flush_tx();
+}
+
+
+/* Attached signaling, independent of the lifetime of the media owner.
+ * The current transaction uses the R35 cursor; a superseded media owner
+ * retains its own cursor and address roles until its reservation terminates.
+ * Use the existing single P12 writer, including partial-write handling. */
+typedef struct {
+    unsigned generation;
+    guint16 connection;
+    guint8 source[10], dest[10], cursor;
+    gboolean last_valid, release_seen;
+    guint8 last_sequence, last_flags, last_body[10], release_ack;
+    unsigned last_len;
+    guint16 short_channel;
+    unsigned pending_count;
+    guint8 pending_next;
+    gboolean empty_pending;
+    guint8 empty_ack;
+} P134CallRx;
+
+static P134CallRx p134_current, p134_old;
+static unsigned p134_ack_generation;
+static guint8 p134_ack_value;
+static gboolean p134_ack_empty;
+
+static P134CallRx *
+p134_current_rx(void)
+{
+    if (p134_current.generation != g_r35_session.call_generation) {
+        memset(&p134_current, 0, sizeof(p134_current));
+        p134_current.generation = g_r35_session.call_generation;
+        p134_current.connection = g_r35_session.call_ctp_connection;
+        memcpy(p134_current.source, g_r35_session.source_logical, 10);
+        memcpy(p134_current.dest, g_r35_session.dest_logical, 10);
+    }
+    p134_current.cursor = (guint8)g_r35_session.call_ack;
+    return &p134_current;
+}
+
+static void
+p134_retire_current(void)
+{
+    if (p128_attached_generation &&
+        p128_attached_generation == g_r35_session.call_generation)
+        p134_old = *p134_current_rx();
+    memset(&p134_current, 0, sizeof(p134_current));
+}
+
+static gboolean
+p134_rx_matches(const P134CallRx *rx, const R35CtpEnvelopeView *view)
+{
+    return rx->generation && view->connection == (rx->connection ^ 0x8000u) &&
+        memcmp(view->source_raw, rx->dest, 10) == 0 &&
+        memcmp(view->dest_raw, rx->source, 10) == 0;
+}
+
+static gboolean
+p134_ack_in_flight(const P134CallRx *rx, guint8 ack, gboolean empty)
+{
+    return p12_tx_pending && p12_tx_kind == P12_TX_P134_CALL_ACK &&
+        p134_ack_generation == rx->generation && p134_ack_value == ack &&
+        p134_ack_empty == empty;
+}
+
+static void
+p134_queue_ack(P134CallRx *rx, guint8 ack, gboolean empty)
+{
+    if (p134_ack_in_flight(rx, ack, empty))
+        return;
+    if (empty) {
+        rx->empty_pending = TRUE;
+        rx->empty_ack = ack;
+        return;
+    }
+    /* Every accepted nonempty message consumes one sequence. The pending
+     * contiguous range is bounded to avoid ambiguous wraparound. */
+    if (!rx->pending_count) {
+        rx->pending_next = ack;
+        rx->pending_count = 1;
+    } else if (ack == (guint8)(rx->pending_next + rx->pending_count) &&
+               rx->pending_count < 255u) {
+        ++rx->pending_count;
+    }
+}
+
+static void
+p134_drive_ack(void)
+{
+    if (p12_tx_pending || !pseudotcp_open || pseudotcp_graceful_stop_started)
+        return;
+    P134CallRx *rx = NULL;
+    if (p134_old.generation && p134_old.generation == p128_attached_generation &&
+        !p128_attached_release_ambiguous &&
+        (p134_old.pending_count || p134_old.empty_pending))
+        rx = &p134_old;
+    else if (p134_current.generation &&
+             p134_current.generation == g_r35_session.call_generation &&
+             !p128_call_ambiguous &&
+             (p134_current.pending_count || p134_current.empty_pending))
+        rx = &p134_current;
+    if (!rx)
+        return;
+
+    gboolean empty = rx->empty_pending;
+    guint8 ack = empty ? rx->empty_ack : rx->pending_next;
+    guint8 seq = rx == &p134_current ? (guint8)g_r35_session.call_sequence :
+        (guint8)(p128_attached_sequence + !!p134_attached_stop_queued);
+    guint8 packet[R45_PACKET_MAX_LEN];
+    unsigned length;
+    if (!r45_build_packet(packet, &length, 0, rx->connection, seq, ack,
+            NULL, 0, rx->source, rx->dest) ||
+        !p12_queue_vip_frame(v4_ctpp_channel_id, packet, length, P12_TX_P134_CALL_ACK)) {
+        printf("P134_CALL_ACK_QUEUE_FAILED=%u\n", rx->generation);
+        return;
+    }
+    p134_ack_generation = rx->generation;
+    p134_ack_value = ack;
+    p134_ack_empty = empty;
+    if (empty)
+        rx->empty_pending = FALSE;
+    else {
+        ++rx->pending_next;
+        --rx->pending_count;
+    }
+    (void)p12_flush_tx();
+}
+
+static void
+p134_ack_completed(void)
+{
+    P134CallRx *rx = p134_ack_generation == p134_current.generation ?
+        &p134_current : &p134_old;
+    if (rx->generation == p134_ack_generation && rx->release_seen &&
+        !p134_ack_empty && p134_ack_value == rx->release_ack &&
+        rx->generation == p128_attached_generation &&
+        !p128_attached_release_ambiguous) {
+        p128_attached_release = TRUE;
+        printf("P134_ATTACHED_RELEASE_ACK_FLUSHED=%u\n", rx->generation);
+        p128_attached_terminal();
+    }
+}
+
+static gboolean
+p134_receive_call(guint32 request_id, const guint8 *body, guint len)
+{
+    R35CtpEnvelopeView view;
+    if (request_id != v4_ctpp_channel_id ||
+        !r35_parse_ctp_envelope(body, len, &view) ||
+        (view.flags & R35_CTP_FLAG_SYN_MASK))
+        return FALSE;
+
+    P134CallRx *rx = NULL;
+    gboolean current = FALSE;
+    if (g_r35_session.call_generation &&
+        (r35_call_ready(&g_r35_session) ||
+         (p134_current.generation == g_r35_session.call_generation &&
+          p134_current.release_seen)) &&
+        view.connection == (g_r35_session.call_ctp_connection ^ 0x8000u) &&
+        memcmp(view.source_raw, g_r35_session.dest_logical, 10) == 0 &&
+        memcmp(view.dest_raw, g_r35_session.source_logical, 10) == 0) {
+        rx = p134_current_rx();
+        current = TRUE;
+    } else if (p134_old.generation == p128_attached_generation &&
+               p134_rx_matches(&p134_old, &view)) {
+        rx = &p134_old;
+    }
+    if (!rx)
+        return FALSE;
+
+    const guint8 *inner = view.inner_body;
+    guint n = view.inner_len;
+    guint16 op = n >= 2u ? r35_read_be16(inner) : 0;
+    gboolean caps = view.flags == R35_CTP_FLAG_DATA && n == 8u &&
+        op == R36_OP_CAPABILITIES;
+    /* R54 still owns the initial capability exchange. Remember the exact
+     * peer DATA for later duplicate detection; do not generate a second ACK. */
+    if (current && caps && !g_r54_peer_data_ack_flushed && !rx->release_seen &&
+        (inner[4] & R36_CAP_VIDEO_REQUEST_BIT)) {
+        if (g_r54_call_adoption.diag.peer_capabilities_seen)
+            return TRUE;
+        if (view.sequence != (guint8)(g_r54_invite_view.sequence + 1u))
+            return TRUE;
+        rx->last_valid = TRUE;
+        rx->last_sequence = view.sequence;
+        rx->last_flags = view.flags;
+        rx->last_len = n;
+        memcpy(rx->last_body, inner, n);
+        return FALSE;
+    }
+    if ((current && p128_call_ambiguous) ||
+        (!current && p128_attached_release_ambiguous))
+        return TRUE;
+
+    if (view.flags == 0 && n == 0) {
+        gboolean cursor_ok = view.sequence == rx->cursor ||
+            view.sequence == (guint8)(rx->cursor - 1u);
+        if (!cursor_ok)
+            return FALSE; /* Other independent ACK consumers still scope their own messages. */
+        if (rx->generation == p128_attached_generation &&
+            p128_attached_refresh_deadline &&
+            g_get_monotonic_time() < p128_attached_refresh_deadline &&
+            view.acknowledgement == g_r67_attached_refresh_sequence_after) {
+            p128_attached_refresh_deadline = 0;
+            printf("P128_ATTACHED_REFRESH_ACK=STRUCTURAL\n");
+            return TRUE;
+        }
+        if (rx->generation == p128_attached_generation &&
+            p134_attached_stop_queued &&
+            p128_attached_stop_flushed == rx->generation &&
+            view.acknowledgement == (guint8)(p128_attached_sequence + 1u)) {
+            if (!p134_attached_stop_ack) {
+                p134_attached_stop_ack = TRUE;
+                printf("P134_ATTACHED_STOP_ACK=%u\n", rx->generation);
+            }
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    if (view.flags == R35_CTP_FLAG_DATA && n == 0) {
+        if (!rx->release_seen && view.sequence == rx->cursor) {
+            p134_queue_ack(rx, rx->cursor, TRUE);
+            p134_drive_ack();
+        }
+        return TRUE;
+    }
+    gboolean release = op == R37_OP_RELEASE &&
+        (n == 2u || n == 3u) &&
+        (view.flags == R35_CTP_FLAG_DATA || view.flags == R37_CTP_FLAG_FIN ||
+         view.flags == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN));
+    gboolean connect = view.flags == R35_CTP_FLAG_DATA && n == 2u && op == 0x000cu;
+    gboolean short_req = view.flags == R35_CTP_FLAG_DATA && n == 10u && op == 0x0011u;
+    if (!release && !connect && !short_req && !caps)
+        return op == R37_OP_RELEASE; /* malformed RELEASE cannot fall through */
+
+    gboolean duplicate = rx->last_valid && view.sequence == rx->last_sequence &&
+        rx->cursor == (guint8)(view.sequence + 1u) &&
+        view.flags == rx->last_flags && n == rx->last_len &&
+        memcmp(inner, rx->last_body, n) == 0;
+    if (duplicate) {
+        p134_queue_ack(rx, rx->cursor, FALSE);
+        p134_drive_ack();
+        return TRUE;
+    }
+    if (rx->release_seen || view.sequence != rx->cursor || rx->pending_count >= 255u)
+        return TRUE;
+    if (short_req) {
+        guint16 channel = read_le16(inner + 8);
+        if (!channel || channel == v4_ctpp_channel_id ||
+            (p128_attached_generation == rx->generation && channel == p128_attached_channel) ||
+            (inner[2] != 0x18 && inner[2] != 0x98) ||
+            (inner[2] == 0x98 && channel != rx->short_channel) ||
+            (rx->short_channel && channel != rx->short_channel))
+            return TRUE;
+        rx->short_channel = inner[2] == 0x18 ? channel : 0;
+    }
+
+    ++rx->cursor;
+    if (current)
+        g_r35_session.call_ack = rx->cursor;
+    if (rx->generation == p128_attached_generation && p128_attached_stopping)
+        p128_attached_ack = rx->cursor;
+    rx->last_valid = TRUE;
+    rx->last_sequence = view.sequence;
+    rx->last_flags = view.flags;
+    rx->last_len = n;
+    memcpy(rx->last_body, inner, n);
+    p134_queue_ack(rx, rx->cursor, FALSE);
+
+    if (release) {
+        rx->release_seen = TRUE;
+        rx->release_ack = rx->cursor;
+        if (current) {
+            r64_note_remote_release();
+            p128_attached_stop(rx->generation);
+            r35_teardown_call(&g_r35_session);
+            r54_tx_clear_wait_deadline();
+            g_r54_tx_state = R54_TX_STATE_IDLE;
+            printf("R37_REMOTE_RELEASE_OBSERVED=true\n");
+            printf("P128_CALL_RELEASED=%u\n", rx->generation);
+            fflush(stdout);
+        }
+    } else if (caps && !(inner[4] & R36_CAP_VIDEO_REQUEST_BIT) && current) {
+        r64_note_capability_cleared();
+        p128_attached_stop(rx->generation);
+        if (g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY)
+            g_r54_tx_state = R54_TX_STATE_IDLE;
+        printf("R37_CAPABILITY_CLEARED_OBSERVED=true\n");
+        fflush(stdout);
+    }
+    p134_drive_ack();
+    return TRUE;
 }
 
 static void
@@ -955,6 +1249,7 @@ p128_tick(void)
         p128_attached_stop(p128_attached_generation);
     if (g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY && !p128_reserved)
         (void)r54_tx_drive();
+    p134_drive_ack();
     p128_drive_attached_stop();
     preview_drive();
 }

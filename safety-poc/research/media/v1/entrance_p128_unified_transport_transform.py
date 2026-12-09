@@ -26,7 +26,7 @@ def transform(source: str) -> str:
         ("#include <errno.h>", "#include <errno.h>\n#include <fcntl.h>"),
         ('#define RUN_DIR     "/run/comelit-p2p"',
          '#ifndef RUN_DIR\n#define RUN_DIR     "/run/comelit-p2p"\n#endif'),
-        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_R54_INVITE_ACK,"),
+        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_R54_INVITE_ACK,"),
         ("static unsigned r42_attempted_call_generation = 0;",
          """static unsigned r42_attempted_call_generation = 0;
 static gboolean p128_reserve(void);
@@ -47,6 +47,7 @@ static gboolean p128_attached_release;
 static gboolean p128_attached_release_ambiguous;
 static gboolean p128_attached_close;
 static unsigned p128_attached_stop_flushed;
+static gboolean p134_attached_stop_queued, p134_attached_stop_ack;
 static guint8 p128_attached_sequence, p128_attached_ack;
 static gint64 p128_attached_refresh_deadline;
 
@@ -84,6 +85,8 @@ r42_media_profile(guint16 channel)
     p128_attached_release_ambiguous = FALSE;
     p128_attached_close = FALSE;
     p128_attached_stop_flushed = 0;
+    p134_attached_stop_queued = FALSE;
+    p134_attached_stop_ack = FALSE;
     p128_attached_refresh_deadline = 0;
     p128_attached_stopping = FALSE;
     printf("P128_ATTACHED_OWNER=%u\\n", p128_attached_generation);"""),
@@ -150,6 +153,10 @@ r42_media_profile(guint16 channel)
             preview.control_ack_flushed++;
             break;
 
+        case P12_TX_P134_CALL_ACK:
+            p134_ack_completed();
+            break;
+
         case P12_TX_R54_INVITE_ACK:
 """),
         ("""        case P12_TX_R67_ATTACHED_REFRESH:
@@ -198,6 +205,7 @@ r42_media_profile(guint16 channel)
                     r35_read_be16(body + 2) == (p128_attached_connection ^ 0x8000u))
                     p128_attached_release_ambiguous = TRUE;
                 p128_attached_stop(p128_attached_generation);
+                p134_retire_current();
                 printf("P128_RING_ADOPTED=%u\\n", g_r35_session.call_generation + 1u);
                 v4_ring_observed =
                     TRUE;"""),
@@ -327,7 +335,7 @@ p80_try_forward_wrapped_rtp("""),
 
     # Admit terminal evidence for the exact old media transaction even if
     # R54 has already adopted another inbound call on this transport.
-    return replace(
+    source = replace(
         source,
         "        if (preview_receive(request_id, body, body_len)) {",
         """        guint16 attached_close_word;
@@ -376,6 +384,62 @@ p80_try_forward_wrapped_rtp("""),
         }
         if (preview_receive(request_id, body, body_len)) {""",
     )
+
+
+    # Route established call messages before legacy capability handling.
+    # Initial INVITE and peer capability adoption remain R54-owned.
+    start = source.index("        if (request_id == v4_ctpp_channel_id && p128_attached_generation) {")
+    end = source.index("        if (preview_receive(request_id, body, body_len)) {", start)
+    source = source[:start] + source[end:]
+    source = replace(source,
+        """        if (preview_receive(request_id, body, body_len)) {
+            p12_consume_post_ack(frame_len);
+            continue;
+        }""",
+        """        if (preview_receive(request_id, body, body_len) ||
+            p134_receive_call(request_id, body, body_len)) {
+            p12_consume_post_ack(frame_len);
+            continue;
+        }""")
+    # The unified handler owns RELEASE and capability clear, including
+    # rejected messages; the legacy R37 handler must never see them.
+    start = source.index("            /* R37_WIRING_PROTOCOL_STOP_BEGIN */")
+    marker = "            /* R37_WIRING_PROTOCOL_STOP_END */"
+    end = source.index(marker, start) + len(marker)
+    source = source[:start] + source[end:]
+
+    # R68 remains digest-pinned. Change only the final P128 runtime's R67
+    # maintenance transaction: empty DATA consumes no TX sequence.
+    start = source.index("/* R67_ATTACHED_MEDIA_REFRESH_BEGIN */")
+    end = source.index("/* R67_ATTACHED_MEDIA_REFRESH_END */", start)
+    refresh = source[start:end]
+    refresh = replace(refresh, "R67_ATTACHED_REFRESH_CADENCE_SECONDS 15u",
+        "R67_ATTACHED_REFRESH_CADENCE_SECONDS 20u")
+    refresh = replace(refresh,
+        """    R35MediaRequestSources src;
+    unsigned char body[R35_MEDIAREQ26_BODY_LEN];
+    unsigned char packet[R35_CALL_BOUND_PACKET_LEN];
+    gboolean queued;""",
+        """    unsigned char packet[80];
+    unsigned length;
+    gboolean queued;""")
+    a = refresh.index("    memset(&src, 0, sizeof(src));")
+    b = refresh.index("        g_r67_attached_refresh_fail_closed = 1u;", a)
+    refresh = refresh[:a] + """    if (!r45_build_packet(packet, &length, R35_CTP_FLAG_DATA,
+            g_r35_session.call_ctp_connection, g_r35_session.call_sequence,
+            g_r35_session.call_ack, NULL, 0,
+            g_r35_session.source_logical, g_r35_session.dest_logical)) {
+""" + refresh[b:]
+    refresh = replace(refresh, "(g_r67_attached_refresh_sequence_before + 1u) & 0xffu",
+        "g_r67_attached_refresh_sequence_before")
+    refresh = replace(refresh, "        R35_CALL_BOUND_PACKET_LEN,\n        P12_TX_R67_ATTACHED_REFRESH);",
+        "        length,\n        P12_TX_R67_ATTACHED_REFRESH);")
+    refresh = replace(refresh, "    memset(body, 0, sizeof(body));\n", "")
+    refresh = replace(refresh, '    printf("R67_ATTACHED_REFRESH_OPCODE=0x0011\\n");\n', "")
+    refresh = replace(refresh, "R67_ATTACHED_REFRESH_FRAME=MEDIAREQ26_OPEN",
+        "R67_ATTACHED_REFRESH_FRAME=EMPTY_DATA")
+    source = source[:start] + refresh + source[end:]
+    return source
 
 
 if __name__ == "__main__":

@@ -544,13 +544,43 @@ main(int argc, char **argv)
         assert(g_r67_attached_refresh_timer_source_id);
         r67_remove_attached_refresh_timer("harness");
         assert(r67_attached_refresh_delay_cb(GUINT_TO_POINTER(1)) == G_SOURCE_REMOVE);
-        expect_mediareq(0x14, channel);
+        assert(sent_length == 40 && sent_frame[8] == R35_CTP_FLAG_DATA);
+        assert(r35_read_be16(sent_frame + 14) == 0);
         unsigned ack = g_r67_attached_refresh_sequence_after;
+        assert(ack == g_r35_session.call_sequence);
+        assert(ack == g_r67_attached_refresh_sequence_before);
         assert(p128_attached_refresh_deadline);
         peer_message(0x4301, 0, 0, ack, NULL, 0);
         assert(p128_attached_refresh_deadline);
         peer_message(0x4300, 0, 0, ack, NULL, 0);
+        assert(p128_attached_refresh_deadline); /* wrong RX sequence */
+        peer_message(0x4300, 0, 9, ack, NULL, 0);
         assert(!p128_attached_refresh_deadline);
+
+        /* P134: empty DATA is non-consuming, CONNECT and short MEDIAREQ
+         * advance exactly once; duplicate responses do not advance. */
+        guint8 tx = (guint8)g_r35_session.call_sequence;
+        unsigned before_ack = sends;
+        peer_message(0x4300, R35_CTP_FLAG_DATA, 9, tx, NULL, 0);
+        assert(sends == before_ack + 1 && sent_length == 40 && sent_frame[8] == 0);
+        assert(sent_frame[12] == tx && sent_frame[13] == 9 && g_r35_session.call_ack == 9);
+        const guint8 connect[2] = {0, 0x0c};
+        peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, connect, sizeof(connect));
+        assert(sends == before_ack + 1 && g_r35_session.call_ack == 9);
+        partial_next_write = 12;
+        peer_message(0x4300, R35_CTP_FLAG_DATA, 9, tx, connect, sizeof(connect));
+        assert(p12_tx_pending && g_r35_session.call_ack == 10);
+        peer_message(0x4300, R35_CTP_FLAG_DATA, 9, tx, connect, sizeof(connect));
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        assert(sends == before_ack + 2 && sent_frame[13] == 10);
+        guint8 short_req[10] = {0, 0x11, 0x18};
+        write_le16(short_req+8, 201);
+        peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, short_req, sizeof(short_req));
+        assert(sent_length == 40 && sent_frame[13] == 11 && g_r35_session.call_ack == 11);
+        peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, short_req, sizeof(short_req));
+        assert(sent_frame[13] == 11 && g_r35_session.call_ack == 11);
+        assert(g_r35_session.call_sequence == tx && p128_reserved);
 
         block_write = TRUE;
         command("attached-stop 1\n");
@@ -564,9 +594,34 @@ main(int argc, char **argv)
         assert(stops == 1);
         rtpc_response(4, channel);
         assert(p128_reserved && p128_attached_generation == 1);
+        guint8 stop_ack = (guint8)(p128_attached_sequence + 1u);
+        peer_message(0x4300, 0, 3, stop_ack, NULL, 0);
+        assert(!p134_attached_stop_ack);
+        peer_message(0x4300, 0, 11, stop_ack, NULL, 0);
+        assert(p134_attached_stop_ack && p128_reserved && r35_call_ready(&g_r35_session));
         const guint8 release[2] = {0, 0x0e};
-        peer_message(0x4300, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+        peer_message(0x4300, R37_CTP_FLAG_FIN, 3, stop_ack, release, sizeof(release));
+        assert(p128_reserved && r35_call_ready(&g_r35_session) && !p128_attached_release);
+        /* Second signaling may proceed without second media admission. */
+        incoming_ring(0x4301, 0);
+        incoming_capabilities(0x4301);
+        assert(g_r54_peer_data_ack_flushed && p128_reserved && p128_attached_generation == 1);
+        peer_message(0x4300, R37_CTP_FLAG_FIN, 3, stop_ack, release, sizeof(release));
+        assert(p128_reserved && r35_call_ready(&g_r35_session));
+        peer_message(0x4300, R37_CTP_FLAG_FIN, 11, stop_ack, release, sizeof(release));
         assert(!p128_reserved && !p128_attached_generation && access(p128_marker, F_OK) != 0);
+        assert(g_r35_session.call_generation == 2 && r35_call_ready(&g_r35_session));
+        tick();
+        assert(p128_attached_generation == 2 && p128_reserved);
+        guint16 new_channel = p128_attached_channel;
+        peer_message(0x4301, R37_CTP_FLAG_FIN, 3, 0, release, sizeof(release));
+        assert(r35_call_ready(&g_r35_session) && !p128_attached_stopping);
+        peer_message(0x4301, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+        assert(!r35_call_ready(&g_r35_session) && p128_attached_stopping);
+        tick();
+        rtpc_response(4, new_channel);
+        assert(!p128_reserved && !p128_attached_generation);
+        printf("P134_NATIVE_CONTROL_REGRESSION=PASS\n");
         return 0;
     }
 
