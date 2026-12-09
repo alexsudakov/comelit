@@ -141,6 +141,13 @@ _NATIVE_MARKER_PREFIXES = (
     "RTP_",
     "CTPP_TRACE_",
 )
+_P134_SCOPED_MARKERS = frozenset({
+    "P128_ATTACHED_OWNER", "P128_ATTACHED_ACTIVE", "P128_ATTACHED_STOPPING",
+    "P128_ATTACHED_TERMINAL", "P128_CALL_RELEASED", "P128_RING_ADOPTED",
+    "P134_PREVIEW_HANDOFF", "P134_ATTACHED_CALL_ENDED",
+    "P134_ATTACHED_STOP_FLUSHED", "P134_ATTACHED_STOP_ACK",
+    "P134_ATTACHED_CLOSE_CONFIRMED", "P134_ATTACHED_RELEASE_ACK_FLUSHED",
+})
 _NATIVE_MARKER_TAIL_LIMIT = 20
 _NATIVE_PUBLIC_FAILURE_MARKER_LIMIT = 20
 _NATIVE_MARKER_PROTECTED_LIMIT = 40
@@ -383,7 +390,7 @@ _R67_ATTACHED_REFRESH_REASONS = frozenset(
     }
 )
 _R67_ATTACHED_REFRESH_OPCODES = frozenset({"0x0011"})
-_R67_ATTACHED_REFRESH_FRAMES = frozenset({"MEDIAREQ26_OPEN"})
+_R67_ATTACHED_REFRESH_FRAMES = frozenset({"MEDIAREQ26_OPEN", "EMPTY_DATA"})
 _R67_ATTACHED_REFRESH_MARKERS = frozenset(
     {
         "R67_ATTACHED_REFRESH_SESSION_RESET",
@@ -473,6 +480,7 @@ _CALL_ADOPTION_FAILURE_STAGES = frozenset(
     }
 )
 _CANARY_OBSERVABILITY_MARKERS = {
+    **{key: key for key in _P134_SCOPED_MARKERS},
     "R42_CALL_GENERATION": "CALL_INIT_SEEN",
     "R54_CALL_ADOPTION_STARTED": "CALL_ADOPTION_STARTED",
     "R54_INVITE_ACK_SENT": "INVITE_ACK_SENT",
@@ -740,6 +748,8 @@ class NativeMediaReservation:
         self.ready = False
         self.stopping = False
         self.released = False
+        # Diagnostic provenance for this reservation, never admission proof.
+        self.call_handoff = False
 
     def revoke_readiness(self) -> None:
         self.stopping = True
@@ -1138,7 +1148,10 @@ class ComelitRingRuntime:
         key, value = line.split("=", 1)
         if not _NATIVE_MARKER_KEY_RE.fullmatch(key):
             return
-        if not key.startswith(_NATIVE_MARKER_PREFIXES):
+        if key in _P134_SCOPED_MARKERS:
+            if not (value.isascii() and value.isdecimal() and 0 < len(value) <= 20):
+                return
+        elif not key.startswith(_NATIVE_MARKER_PREFIXES):
             return
         if key.startswith("R67_") and key not in _R67_ATTACHED_REFRESH_MARKERS:
             return
@@ -1149,7 +1162,9 @@ class ComelitRingRuntime:
             return
 
         vocabulary = _P116_MARKER_VOCABULARIES.get(key)
-        if vocabulary is not None:
+        if key in _P134_SCOPED_MARKERS:
+            safe_value = value
+        elif vocabulary is not None:
             safe_value = value if value in vocabulary else "<redacted>"
         elif key in _RING_PROBE_MARKER_KEYS:
             # Owner-authorized bounded disclosure of the two probe scalars.
@@ -1277,6 +1292,10 @@ class ComelitRingRuntime:
         self._native_marker_ctpp_trace_tail = flattened
 
     def _safe_native_marker_value(self, key: str, value: str) -> str | None:
+        if key in _P134_SCOPED_MARKERS:
+            return value if (
+                value.isascii() and value.isdecimal() and 0 < len(value) <= 20
+            ) else None
         if key.startswith("R67_") and key not in _R67_ATTACHED_REFRESH_MARKERS:
             return None
         if (
@@ -1438,7 +1457,11 @@ class ComelitRingRuntime:
                 safe_value,
             )
             return
-        if key in _R67_VALUE_AWARE_DEDUP_KEYS:
+        if key in _P134_SCOPED_MARKERS:
+            if value_emissions.get(key, 0) >= _OBSERVABILITY_CANARY_EVENT_LIMIT_PER_KEY:
+                return
+            dedup_key = f"{criterion}={safe_value}"
+        elif key in _R67_VALUE_AWARE_DEDUP_KEYS:
             if (
                 value_emissions.get(key, 0)
                 >= _R67_VALUE_AWARE_DEDUP_LIMIT_PER_GENERATION
@@ -1454,7 +1477,7 @@ class ComelitRingRuntime:
         if dedup_key in seen:
             return
         seen.add(dedup_key)
-        if key in _R67_VALUE_AWARE_DEDUP_KEYS:
+        if key in _R67_VALUE_AWARE_DEDUP_KEYS or key in _P134_SCOPED_MARKERS:
             value_emissions[key] = value_emissions.get(key, 0) + 1
 
         _LOGGER.info(
@@ -2011,6 +2034,16 @@ class ComelitRingRuntime:
                 owner.revoke_readiness()
             elif state in {"released", "rejected", "uncertain"}:
                 owner.finish(released=state != "uncertain")
+        elif key in {"P134_PREVIEW_HANDOFF", "P134_ATTACHED_CALL_ENDED"}:
+            owner = (
+                self._preview_owner if key == "P134_PREVIEW_HANDOFF"
+                else self._attached_owner
+            )
+            if (
+                owner is not None and owner.process is process
+                and value == str(owner.generation) and not owner.finished.is_set()
+            ):
+                owner.call_handoff = True
         elif key == "P130_PREVIEW_RELEASE_DIAG":
             fields = value.split()
             owner = self._preview_owner

@@ -114,7 +114,8 @@ r42_media_profile(guint16 channel)
         ("            r58_stop_publish_closed();",
          """            /* P12 completion already proves the STOP write. The
              * local R58 disposal marker cannot release the reservation. */
-            p128_attached_stop_flushed = p128_attached_generation;"""),
+            p128_attached_stop_flushed = p128_attached_generation;
+            printf("P134_ATTACHED_STOP_FLUSHED=%u\\n", p128_attached_generation);"""),
         ("""            if (!r42_queue_mediareq_open()) {""",
          """            if (p128_attached_stopping) {
                 /* No MEDIAREQ OPEN was queued. Only the RTPC needs closing. */
@@ -199,8 +200,13 @@ r42_media_profile(guint16 channel)
                     r35_read_be16(body + 2) == (preview.connection ^ 0x8000u) &&
                     preview.stage != PREVIEW_IDLE)
                     preview_uncertain(); /* The same pair cannot demux both calls. */
-                else
+                else {
+                    if (preview.opened && !preview.stop_requested &&
+                        preview.stage != PREVIEW_IDLE && preview.stage != PREVIEW_UNCERTAIN)
+                        printf("P134_PREVIEW_HANDOFF=%llu\\n",
+                            (unsigned long long)preview.generation);
                     preview_stop();
+                }
                 if (p128_attached_generation &&
                     r35_read_be16(body + 2) == (p128_attached_connection ^ 0x8000u))
                     p128_attached_release_ambiguous = TRUE;
@@ -346,6 +352,7 @@ p80_try_forward_wrapped_rtp("""),
                 FALSE, NULL, &attached_close_word)) {
             if (attached_close_word == 0) {
                 p128_attached_close = TRUE;
+                printf("P134_ATTACHED_CLOSE_CONFIRMED=%u\\n", p128_attached_generation);
                 r42_media_stage = R42_MEDIA_CLOSED;
                 r42_media_channel_id = 0;
                 p128_attached_terminal();

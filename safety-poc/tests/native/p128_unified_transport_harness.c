@@ -571,13 +571,21 @@ main(int argc, char **argv)
         peer_message(0x4300, R35_CTP_FLAG_DATA, 9, tx, connect, sizeof(connect));
         assert(p12_tx_pending && g_r35_session.call_ack == 10);
         peer_message(0x4300, R35_CTP_FLAG_DATA, 9, tx, connect, sizeof(connect));
-        block_write = FALSE;
-        assert(p12_flush_tx());
-        assert(sends == before_ack + 2 && sent_frame[13] == 10);
+        /* Empty DATA at the old cursor while a consuming ACK is in flight
+         * must not later regress the advertised cursor. */
+        peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, NULL, 0);
         guint8 short_req[10] = {0, 0x11, 0x18};
         write_le16(short_req+8, 201);
         peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, short_req, sizeof(short_req));
-        assert(sent_length == 40 && sent_frame[13] == 11 && g_r35_session.call_ack == 11);
+        assert(g_r35_session.call_ack == 11);
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        assert(sends == before_ack + 2 && sent_frame[13] == 10);
+        tick();
+        assert(sends == before_ack + 3 && sent_length == 40 &&
+            sent_frame[13] == 11 && g_r35_session.call_ack == 11);
+        tick();
+        assert(sends == before_ack + 3);
         peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, short_req, sizeof(short_req));
         assert(sent_frame[13] == 11 && g_r35_session.call_ack == 11);
         assert(g_r35_session.call_sequence == tx && p128_reserved);

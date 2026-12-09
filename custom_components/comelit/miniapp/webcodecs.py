@@ -490,6 +490,8 @@ def is_expected_pyav_handoff_exit(
     This changes diagnostic severity, not media ownership, exception
     propagation or any physical effect.
     """
+    if isinstance(exc, WebCodecsSourceError) and exc.code == "source_open_failed":
+        exc = exc.__cause__ or exc
     cls = type(exc)
     return (
         handoff is True

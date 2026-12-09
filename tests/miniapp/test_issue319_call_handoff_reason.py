@@ -68,6 +68,12 @@ def test_exit_error_is_normal_only_when_real_pyav_handoff_is_confirmed():
         "Immediate exit requested: '/run/comelit-media/local-rtp.sdp'"
     )
     assert webcodecs.is_expected_pyav_handoff_exit(interrupted, handoff=True)
+    wrapped = webcodecs._source_open_failed(interrupted)
+    assert webcodecs.is_expected_pyav_handoff_exit(wrapped, handoff=True)
+    assert not webcodecs.is_expected_pyav_handoff_exit(wrapped, handoff=False)
+    unrelated = RuntimeError("unrelated")
+    unrelated.__cause__ = interrupted
+    assert not webcodecs.is_expected_pyav_handoff_exit(unrelated, handoff=True)
     assert not webcodecs.is_expected_pyav_handoff_exit(
         interrupted, handoff=False
     )

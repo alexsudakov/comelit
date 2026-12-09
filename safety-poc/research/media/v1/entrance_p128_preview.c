@@ -944,6 +944,8 @@ p134_queue_ack(P134CallRx *rx, guint8 ack, gboolean empty)
         rx->empty_ack = ack;
         return;
     }
+    if (rx->empty_pending && rx->empty_ack != ack)
+        rx->empty_pending = FALSE; /* A newer consuming ACK covers it. */
     /* Every accepted nonempty message consumes one sequence. The pending
      * contiguous range is bounded to avoid ambiguous wraparound. */
     if (!rx->pending_count) {
@@ -973,7 +975,7 @@ p134_drive_ack(void)
     if (!rx)
         return;
 
-    gboolean empty = rx->empty_pending;
+    gboolean empty = !rx->pending_count && rx->empty_pending;
     guint8 ack = empty ? rx->empty_ack : rx->pending_next;
     guint8 seq = rx == &p134_current ? (guint8)g_r35_session.call_sequence :
         (guint8)(p128_attached_sequence + !!p134_attached_stop_queued);
@@ -1142,6 +1144,8 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len)
     if (release) {
         rx->release_seen = TRUE;
         rx->release_ack = rx->cursor;
+        if (rx->generation == p128_attached_generation)
+            printf("P134_ATTACHED_CALL_ENDED=%u\n", rx->generation);
         if (current) {
             r64_note_remote_release();
             p128_attached_stop(rx->generation);

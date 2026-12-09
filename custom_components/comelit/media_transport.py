@@ -1063,6 +1063,10 @@ class ComelitEntranceMediaTransport:
         )
 
     @property
+    def preview_owner(self) -> NativeMediaReservation | None:
+        return getattr(self, "_preview_owner", None)
+
+    @property
     def ring_observed(self) -> bool:
         """Whether the current session saw a confirmed Ring.
 
@@ -1070,6 +1074,9 @@ class ComelitEntranceMediaTransport:
         that is running now.  It is used only to explain that session's end;
         it is not call identity and never starts a media session.
         """
+        if getattr(self, "_runtime", None) is not None:
+            owner = self.preview_owner
+            return owner is not None and owner.call_handoff
         if not getattr(self, "_ring_observed", False):
             return False
         observed_at = getattr(self, "_ring_observed_at", None)

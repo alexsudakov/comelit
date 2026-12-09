@@ -151,6 +151,16 @@ class MiniAppWebCodecsEntranceLease:
     transport: Any
     reason: str
     released: bool = False
+    native_owner: Any = None
+
+    def __post_init__(self) -> None:
+        self.native_owner = getattr(self.transport, "preview_owner", None)
+
+    @property
+    def call_handoff(self) -> bool:
+        if self.native_owner is not None:
+            return bool(self.native_owner.call_handoff)
+        return bool(getattr(self.transport, "ring_observed", False))
 
     @property
     def local_sdp_path(self) -> Path:
@@ -168,6 +178,13 @@ class MiniAppAttachedWebCodecsEntranceLease:
     controller: "ComelitMiniAppController"
     local_sdp_path: Path
     released: bool = False
+    native_owner: Any = None
+
+    @property
+    def call_handoff(self) -> bool:
+        if self.native_owner is not None:
+            return bool(self.native_owner.call_handoff)
+        return self.controller.attached_call_handoff_for_current_session()
 
     async def release(self) -> None:
         if self.released:
@@ -622,6 +639,7 @@ class ComelitMiniAppController:
             return MiniAppAttachedWebCodecsEntranceLease(
                 controller=self,
                 local_sdp_path=source_path,
+                native_owner=getattr(session, "owner", None),
             )
 
     async def _request_attached_ring_stop(

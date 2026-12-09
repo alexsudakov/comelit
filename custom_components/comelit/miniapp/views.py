@@ -1116,6 +1116,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     except webcodecs_mod.WebCodecsSourceError as exc:
                         send_source_eof = False
                         code = exc.code
+                        if source_open_queued and entrance_lease is not None and (
+                            webcodecs_mod.is_expected_pyav_handoff_exit(
+                                exc, handoff=entrance_lease.call_handoff
+                            )
+                        ):
+                            await queue.put(("handoff_exit", code))
+                            return
                         if attached_webcodecs:
                             code = (
                                 "attached_webcodecs_transport_closed"
@@ -1134,21 +1141,21 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         # blocked read when the upstream transport closes.
                         # It is a normal source terminal, not a camera fault.
                         handoff = (
-                            self.controller.attached_call_handoff_for_current_session()
-                            if attached_webcodecs
-                            else self.controller.entrance_ring_handoff_for_current_session()
-                        ) if target.kind == "entrance" else False
-                        if webcodecs_mod.is_expected_pyav_handoff_exit(
+                            entrance_lease is not None and entrance_lease.call_handoff
+                        )
+                        if source_open_queued and webcodecs_mod.is_expected_pyav_handoff_exit(
                             exc, handoff=handoff
                         ):
                             _LOGGER.info(
                                 "Comelit WebCodecs source terminal "
                                 "terminal_cause=source_transport_closed"
                             )
+                            await queue.put(("handoff_exit", "source_open_failed"))
+                            return
                         else:
                             _LOGGER.warning(
-                                "Comelit WebCodecs source failed unexpectedly",
-                                exc_info=True,
+                                "Comelit WebCodecs source failed unexpectedly: %s",
+                                type(exc).__name__,
                             )
                         await queue.put(
                             (
@@ -1209,15 +1216,16 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 if kind == "client_close":
                                     reason = "client_close"
                                     break
-                                if kind == "error":
-                                    if error_is_call_handoff(
-                                        str(code),
+                                if kind in {"error", "handoff_exit"}:
+                                    if kind == "handoff_exit" and error_is_call_handoff(
+                                        "attached_webcodecs_transport_closed"
+                                        if attached_webcodecs else str(code),
                                         kind="attached"
                                         if attached_webcodecs
                                         else target.kind,
                                         delivered_units=units,
-                                        ring_handoff=self.controller.entrance_ring_handoff_for_current_session(),
-                                        attached_handoff=self.controller.attached_call_handoff_for_current_session(),
+                                        ring_handoff=bool(entrance_lease and entrance_lease.call_handoff),
+                                        attached_handoff=bool(entrance_lease and entrance_lease.call_handoff),
                                     ):
                                         log_event("source_eof")
                                         _LOGGER.info(
@@ -1227,6 +1235,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                         )
                                         await send_eos("call_handoff")
                                         break
+                                    if kind == "handoff_exit" and attached_webcodecs:
+                                        code = "attached_webcodecs_transport_closed"
                                     if code == "unit_too_large":
                                         log_event("unit_too_large")
                                     elif code == "backlog_exceeded":
@@ -1243,10 +1253,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                             kind="attached"
                                             if attached_webcodecs
                                             else target.kind,
-                                            ring_handoff=(
-                                                self.controller.attached_call_handoff_for_current_session()
-                                                if attached_webcodecs
-                                                else self.controller.entrance_ring_handoff_for_current_session()
+                                            ring_handoff=bool(
+                                                entrance_lease and entrance_lease.call_handoff
                                             ),
                                         )
                                     )

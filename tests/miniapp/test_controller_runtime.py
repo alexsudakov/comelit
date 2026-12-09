@@ -6141,3 +6141,18 @@ def test_attached_hls_remote_close_during_activation_releases_miniapp_only(monke
     }
     assert controller._attached_viewers == {}
     assert controller._miniapp_attached_resource is None
+
+
+def test_p134_entrance_lease_keeps_handoff_on_its_original_owner():
+    from types import SimpleNamespace
+    owner = SimpleNamespace(call_handoff=False)
+    other = SimpleNamespace(call_handoff=True)
+    transport = SimpleNamespace(preview_owner=owner, ring_observed=True)
+    lease = controller_mod.MiniAppWebCodecsEntranceLease(
+        manager=None, transport=transport, reason="miniapp_webcodecs"
+    )
+    transport.preview_owner = other
+    assert not lease.call_handoff
+    owner.call_handoff = True
+    assert lease.call_handoff
+    assert not lease.released
