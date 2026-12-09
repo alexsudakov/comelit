@@ -157,7 +157,13 @@ class WebCodecsSessionRegistry:
                 released_event = current.released_event
 
             if not notified and callable(on_wait):
-                await on_wait()
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise WebCodecsSourceError("session_cleanup_timeout")
+                try:
+                    await asyncio.wait_for(on_wait(), timeout=remaining)
+                except TimeoutError as exc:
+                    raise WebCodecsSourceError("session_cleanup_timeout") from exc
                 notified = True
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -739,6 +745,11 @@ class H264AccessUnitSource:
         self._close_started = False
         self._first_unit_ns: int | None = None
 
+    @property
+    def owner_finished(self) -> asyncio.Future[None]:
+        """Resolve after the PyAV owner has completed all container operations."""
+        return self._owner.finished
+
     @classmethod
     async def _open(
         cls,
@@ -913,7 +924,6 @@ def webcodecs_log_line(
         "session_wait_started",
         "session_ready",
         "registry_ready",
-        "session_cleanup_timeout",
         "media_open_started",
         "intercom_media_ready",
         "source_open",
@@ -945,6 +955,7 @@ _WEBSOCKET_SESSION_REASONS = frozenset(
         "source_open_failed",
         "backlog_exceeded",
         "session_limit",
+        "session_cleanup_timeout",
         "attached_webcodecs_bootstrap_not_ready",
         "attached_webcodecs_source_failed",
         "attached_webcodecs_decoder_init_failed",

@@ -809,6 +809,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         first_source_logged = False
         first_binary_logged = False
         source_task: asyncio.Task[None] | None = None
+        source_owner_finished: asyncio.Future[None] | None = None
         client_watch_task: asyncio.Task[None] | None = None
         entrance_lease = None
         attached_webcodecs = False
@@ -890,6 +891,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             errors += 1
             if code in {
                 "session_limit",
+                "session_cleanup_timeout",
                 "attached_webcodecs_session_limit",
                 "attached_webcodecs_bootstrap_not_ready",
                 "attached_webcodecs_source_failed",
@@ -948,21 +950,36 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 target.kind == "entrance"
                 and await self.controller.attached_webcodecs_entrance_ready()
             )
+
+            async def notify_session_closing() -> None:
+                if not await send_json({"type": "session_closing"}):
+                    raise webcodecs_mod.WebCodecsSourceError(
+                        "session_cleanup_timeout"
+                    )
+
             try:
                 lease = await webcodecs_mod.SESSION_REGISTRY.acquire(
-                entity_id,
-                on_wait=lambda: websocket.send_json({"type": "session_closing"}),
-            )
-            except webcodecs_mod.WebCodecsSourceError:
-                log_event("session_limit")
-                await close_with_error(
-                    "attached_webcodecs_session_limit"
-                    if attached_webcodecs_candidate
-                    else "session_limit"
+                    entity_id,
+                    on_wait=notify_session_closing,
                 )
+            except webcodecs_mod.WebCodecsSourceError as exc:
+                if exc.code == "session_cleanup_timeout":
+                    log_event("session_cleanup_timeout")
+                    await close_with_error(exc.code)
+                else:
+                    log_event("session_limit")
+                    await close_with_error(
+                        "attached_webcodecs_session_limit"
+                        if attached_webcodecs_candidate
+                        else "session_limit"
+                    )
                 return websocket
 
             lease.defer_release()
+            attached_webcodecs_candidate = (
+                target.kind == "entrance"
+                and await self.controller.attached_webcodecs_entrance_ready()
+            )
             async with lease:
                 log_event("session_open")
                 source_kind = "ordinary_rtsp"
@@ -1048,13 +1065,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 log_event("source_resolved")
 
                 async def produce_units() -> None:
-                    nonlocal queued_bytes, queued_units
+                    nonlocal queued_bytes, queued_units, source_owner_finished
                     unit_source: webcodecs_mod.H264AccessUnitSource | None = None
                     send_source_eof = True
                     first_source_packet_queued = False
                     source_open_queued = False
                     try:
                         unit_source = await source_opener(source)
+                        source_owner_finished = getattr(unit_source, "owner_finished", None)
                         source_open_queued = True
                         await queue.put(
                             ("source_open", webcodecs_mod.monotonic_ms(started))
@@ -1438,7 +1456,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 raise
             finally:
                 async def _release_registry_after_owners_finish():
-                    owners = [task for task in (source_task, release_task) if task is not None]
+                    owners = [
+                        owner
+                        for owner in (source_task, release_task, source_owner_finished)
+                        if owner is not None
+                    ]
                     if owners:
                         await asyncio.gather(*owners, return_exceptions=True)
                     if lease is not None:

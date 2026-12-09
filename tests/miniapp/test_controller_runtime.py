@@ -5429,6 +5429,79 @@ def test_webcodecs_client_close_releases_before_source_join(monkeypatch, caplog)
 
     asyncio.run(run())
 
+def test_webcodecs_registry_waits_for_pyav_owner_after_source_cancel(monkeypatch):
+    controller, hass = _controller(surveillance_label="Outside")
+    token, _session = controller.sessions.create(424242, 12345678)
+    hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
+    registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
+    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(
+        views_mod.webcodecs_mod,
+        "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT",
+        0.01,
+    )
+    source_box = {}
+
+    class _SourceWithIndependentOwner:
+        def __init__(self):
+            self.owner_finished = asyncio.get_running_loop().create_future()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
+
+        async def aclose(self):
+            await asyncio.shield(self.owner_finished)
+
+    async def open_source(_source):
+        source_box["source"] = _SourceWithIndependentOwner()
+        return source_box["source"]
+
+    monkeypatch.setattr(
+        views_mod.webcodecs_mod,
+        "open_h264_access_unit_source",
+        open_source,
+    )
+    view = views_mod.MiniAppCameraWebCodecsView(controller)
+
+    async def run():
+        with _MSEWebSocketPatch(
+            monkeypatch,
+            _FakeWSMessage(
+                views_mod.WSMsgType.TEXT,
+                '{"type":"webcodecs","value":"h264"}',
+            ),
+            messages=("wait_forever",),
+        ):
+            await asyncio.wait_for(
+                view.get(_mse_request(controller, token), "camera.driveway"),
+                timeout=1.0,
+            )
+
+        source = source_box["source"]
+        assert source.owner_finished.cancelled() is False
+        assert source.owner_finished.done() is False
+        assert registry.active_count() == 1
+        with pytest.raises(webcodecs_mod.WebCodecsSourceError) as exc:
+            await registry.wait_until_released("camera.driveway", timeout=0.01)
+        assert exc.value.code == "session_cleanup_timeout"
+        assert registry.active_count() == 1
+
+        source.owner_finished.set_result(None)
+        await registry.wait_until_released("camera.driveway", timeout=1.0)
+        assert registry.active_count() == 0
+        current = asyncio.current_task()
+        assert not [
+            task
+            for task in asyncio.all_tasks()
+            if task is not current and not task.done()
+        ]
+
+    asyncio.run(run())
+
+
 def test_webcodecs_reopen_during_teardown_is_refused_without_second_owner(
     monkeypatch,
 ):
@@ -5728,52 +5801,55 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
     async def run():
         registry = views_mod.webcodecs_mod.SESSION_REGISTRY
         assert registry.active_count() == 0
-        with caplog.at_level(
-            logging.INFO, logger="custom_components.comelit.miniapp.views"
-        ):
-            with _MSEWebSocketPatch(
-                monkeypatch,
-                _FakeWSMessage(
-                    views_mod.WSMsgType.TEXT,
-                    '{"type":"webcodecs","value":"h264"}',
-                ),
-                messages=(_FakeWSMessage(views_mod.WSMsgType.CLOSE),),
+        try:
+            with caplog.at_level(
+                logging.INFO, logger="custom_components.comelit.miniapp.views"
             ):
-                await asyncio.wait_for(
-                    view.get(
-                        _mse_request(controller, token),
-                        "camera.comelit_entrance",
+                with _MSEWebSocketPatch(
+                    monkeypatch,
+                    _FakeWSMessage(
+                        views_mod.WSMsgType.TEXT,
+                        '{"type":"webcodecs","value":"h264"}',
                     ),
-                    timeout=2.0,
-                )
-        await asyncio.wait_for(release_started.wait(), timeout=1.0)
-        assert release_calls == ["miniapp_webcodecs"]
-        assert manager.phase == "stopping"
-        assert transport.active is True
-        assert registry.active_count() == 1
-        messages = [record.getMessage() for record in caplog.records]
-        assert any(
-            "COMELIT_MINIAPP_WEBCODECS_CLOSE_TEARDOWN" in message
-            and "phase=release_join_timeout" in message
-            for message in messages
-        )
-
-        # Keep the second owner blocked until the same release really completes.
-        with pytest.raises(controller_mod.MiniAppOperationError) as exc:
-            await controller.acquire_webcodecs_entrance(
-                controller.get_webcodecs_camera_target("camera.comelit_entrance")
+                    messages=(_FakeWSMessage(views_mod.WSMsgType.CLOSE),),
+                ):
+                    await asyncio.wait_for(
+                        view.get(
+                            _mse_request(controller, token),
+                            "camera.comelit_entrance",
+                        ),
+                        timeout=2.0,
+                    )
+            await asyncio.wait_for(release_started.wait(), timeout=1.0)
+            assert release_calls == ["miniapp_webcodecs"]
+            assert manager.phase == "stopping"
+            assert transport.active is True
+            assert registry.active_count() == 1
+            messages = [record.getMessage() for record in caplog.records]
+            assert any(
+                "COMELIT_MINIAPP_WEBCODECS_CLOSE_TEARDOWN" in message
+                and "phase=release_join_timeout" in message
+                for message in messages
             )
-        assert str(exc.value) == "intercom_media_busy"
-        assert manager.acquire_calls == [("entrance", "miniapp_webcodecs")]
-        assert registry.active_count() == 1
 
-        allow_release_finish.set()
-        current = asyncio.current_task()
-        pending = [task for task in asyncio.all_tasks() if task is not current]
-        await asyncio.wait_for(
-            asyncio.gather(*pending, return_exceptions=True), timeout=1.0
-        )
-        await asyncio.sleep(0)
+            # Preserve the second-owner refusal while release remains blocked.
+            with pytest.raises(controller_mod.MiniAppOperationError) as exc:
+                await controller.acquire_webcodecs_entrance(
+                    controller.get_webcodecs_camera_target("camera.comelit_entrance")
+                )
+            assert str(exc.value) == "intercom_media_busy"
+            assert manager.acquire_calls == [("entrance", "miniapp_webcodecs")]
+            assert registry.active_count() == 1
+        finally:
+            # Always finish the fake release and drain the registry in this
+            # event loop, even when an assertion above fails.
+            allow_release_finish.set()
+            current = asyncio.current_task()
+            pending = [task for task in asyncio.all_tasks() if task is not current]
+            await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True), timeout=1.0
+            )
+            await asyncio.sleep(0)
         assert registry.active_count() == 0
         assert manager.release_calls == ["miniapp_webcodecs"]
         assert manager.phase == "inactive"
