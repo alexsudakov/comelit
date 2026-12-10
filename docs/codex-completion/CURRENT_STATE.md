@@ -1,5 +1,7 @@
 # Точка продолжения — 2026-12-06
 
+> Исторический checkpoint P129/b26 ниже сохранён для provenance. Его запрет на generation-based local reservation recovery заменён согласованным контрактом P135 в PROJECT_SPEC.md и ACCEPTANCE.md. Этот документ не подтверждает текущий deployment или квалификацию нового кандидата.
+
 ## Идентичность
 Проверено через GitHub: main = 522a1d1c38d7d2f6e59b925bab39009103725ec0, tree = 65595267e74b8e706f1de83eccf5d656a25fa864. [P128 #366](https://github.com/alexsudakov/comelit/pull/366) merged, exact publication commit e6565438bb88d2a3d373d4f0c13feca5c4add426; merge 1e4ef9d78c0192834a0a08d152de37a6cf745d04, qualified tree 029a41f082e639cf75151d1455f51d93276a4fa7. Операторские отчёты: reproducible build A/B, native harness, VERIFY-2 8/8 и Critic-2 PASS. [Release #367](https://github.com/alexsudakov/comelit/pull/367) merged, изменил только manifest 1.7.32b25→1.7.32b26; GitHub checks/package PASS, native release-only VERIFY r327/r328 technical HOLD сохранены, owner-authorized one-time release-only acceptance. Не заявлять native PASS релизного дерева.
 

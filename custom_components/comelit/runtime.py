@@ -718,7 +718,8 @@ def _native_gate() -> None:
         raise ComelitRingRuntimeError("native_binary_missing")
     # The previous packaged helper autonomously opens RTPC without the P128
     # reservation file. Refuse to spawn it against this ownership contract.
-    if b"P128_CALL_RELEASED=%u" not in _NATIVE_BINARY.read_bytes():
+    native = _NATIVE_BINARY.read_bytes()
+    if b"P128_CALL_RELEASED=%u" not in native or b"P135_RESERVATION_RECOVERY=%s" not in native:
         raise ComelitRingRuntimeError("unified_native_build_required")
     if not _NATIVE_LIB.is_dir():
         raise ComelitRingRuntimeError("native_library_dir_missing")
@@ -925,22 +926,21 @@ class ComelitRingRuntime:
         current = asyncio.current_task()
         try:
             await asyncio.sleep(_CALL_STATE_TIMEOUT_SECONDS)
-            snapshot = self._call_state_tracker().snapshot()
-            if snapshot.event_id != event_id:
+            tracker = self._call_state_tracker()
+            snapshot = tracker.snapshot()
+            if snapshot.event_id != event_id or not tracker.active:
                 return
-            # Feed the actual 120-second boundary to the bounded shadow model.
-            # This has no production effect: the shadow emit gate is hard-off.
+            # A local observation deadline is neither a call terminal nor
+            # evidence of transport failure. Keep the active call and media
+            # ownership unchanged until an attributed lifecycle event.
             shadow_hook = getattr(self, "_shadow_hook", None)
             if shadow_hook is not None:
                 shadow_hook.note_watchdog_boundary_crossed()
-            if self._call_state_tracker().fail_active("call_state_timeout"):
-                self._attached_call_handoff = False
-                _LOGGER.warning(
-                    "Comelit call-state watchdog expired after %ss; "
-                    "remote release was not observed",
-                    int(_CALL_STATE_TIMEOUT_SECONDS),
-                )
-                self._notify_status()
+            _LOGGER.warning(
+                "Comelit call-state watchdog reached %ss; "
+                "remote release was not observed; call state unchanged",
+                int(_CALL_STATE_TIMEOUT_SECONDS),
+            )
         except asyncio.CancelledError:
             return
         finally:
@@ -2672,6 +2672,20 @@ class ComelitRingRuntime:
 
             if line == "ICE_GATHER=PASS":
                 self._offer_ready.set()
+                continue
+
+            if line in {
+                "P135_TRANSPORT_GUARD=PASS",
+                "P135_RESERVATION_RECOVERY=NO_STALE",
+                "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
+            }:
+                _LOGGER.info("Comelit native admission: %s", line)
+                continue
+            if line in {
+                "P135_TRANSPORT_GUARD=BLOCKED",
+                "P135_RESERVATION_RECOVERY=BLOCKED",
+            }:
+                _LOGGER.warning("Comelit native admission: %s", line)
                 continue
 
             if line == "V4_RING_LISTENER_READY=true":

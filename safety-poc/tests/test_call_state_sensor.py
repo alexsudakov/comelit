@@ -177,6 +177,74 @@ class CallStateIntegrationContractTests(unittest.TestCase):
         self.assertEqual(asyncio.run(run(2)), CALL_STATE_IDLE)
         self.assertEqual(events.count(runtime.EVENT_RING), 4)
 
+    def test_watchdog_is_diagnostic_for_current_active_call(self) -> None:
+        import asyncio
+        import types
+        from unittest.mock import Mock, patch
+
+        tools = str(ROOT / "tests" / "miniapp" / "tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from optionf_pr1a_replay import _load_component_module
+
+        runtime = _load_component_module(str(ROOT), "runtime")
+
+        async def run():
+            hass = types.SimpleNamespace()
+            entry = types.SimpleNamespace(
+                async_create_background_task=lambda hass, coro, name: asyncio.create_task(coro)
+            )
+            instance = runtime.ComelitRingRuntime(
+                hass, None, entry=entry, device_uuid="", vip_token="", oauth=None
+            )
+            tracker = instance._call_state_tracker()
+            tracker.begin(panel="entrance", event_id="watchdog-old", started_at="t0")
+            instance._attached_media_open.set()
+            instance._attached_media_busy.set()
+            instance._attached_call_handoff = True
+            boundary = Mock()
+            with patch.object(runtime, "_CALL_STATE_TIMEOUT_SECONDS", 0), \
+                    patch.object(instance, "_shadow_hook", types.SimpleNamespace(
+                        note_watchdog_boundary_crossed=boundary)), \
+                    patch.object(instance, "_notify_status") as notify:
+                before = instance.call_status()
+                with self.assertLogs(runtime._LOGGER, level="WARNING") as log:
+                    instance._schedule_call_state_timeout("watchdog-old")
+                    task = instance._call_state_timeout_task
+                    await task
+                self.assertIn("call state unchanged", " ".join(log.output))
+                self.assertEqual(instance.call_status(), before)
+                self.assertEqual(tracker.state, CALL_STATE_RINGING)
+                self.assertTrue(instance.attached_media_busy)
+                self.assertTrue(instance.attached_call_handoff)
+                self.assertIsNone(instance._call_state_timeout_task)
+                boundary.assert_called_once_with()
+                notify.assert_not_called()
+
+                # The old event cannot affect a new call or consume its watchdog.
+                tracker.begin(panel="entrance", event_id="watchdog-new", started_at="t1")
+                before = instance.call_status()
+                await instance._async_expire_call_state("watchdog-old")
+                self.assertEqual(instance.call_status(), before)
+                boundary.assert_called_once_with()
+                notify.assert_not_called()
+
+                # A terminal event can still end a call after the watchdog.
+                self.assertTrue(tracker.remote_release())
+                self.assertEqual(tracker.state, CALL_STATE_IDLE)
+
+                # Actual loss, unlike elapsed time, still produces error.
+                tracker.begin(panel="entrance", event_id="watchdog-loss", started_at="t2")
+                self.assertTrue(tracker.fail_active("listener_failure"))
+                await instance._async_expire_call_state("watchdog-loss")
+                self.assertEqual(tracker.state, CALL_STATE_ERROR)
+                self.assertEqual(tracker.snapshot().last_error, "listener_failure")
+                boundary.assert_called_once_with()
+                self.assertTrue(tracker.remote_release())
+                self.assertEqual(tracker.state, CALL_STATE_IDLE)
+
+        asyncio.run(run())
+
     def test_media_close_does_not_end_call_state(self) -> None:
         close_block = self.runtime.split(
             'if line == "R42_MEDIA_CHANNEL_CLOSED=true":', 1

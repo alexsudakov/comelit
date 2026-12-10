@@ -3,6 +3,152 @@ static const char *p128_marker;
 static guint16 p128_next_channel;
 static guint8 p128_ctp_pairs[0x8000];
 
+/* One local native transport owns the guard until process exit. The guard
+ * file is never removed: replacing it would split the flock domain. */
+static int p135_guard_fd = -1;
+static gboolean p135_start_known, p135_start_present, p135_ready_seen;
+static gboolean p135_admission_ready;
+static struct stat p135_start_marker, p135_owned_marker;
+
+static gboolean
+p135_empty_marker(const struct stat *st)
+{
+    return S_ISREG(st->st_mode) && st->st_uid == geteuid() &&
+        st->st_nlink == 1 && st->st_size == 0;
+}
+
+static gboolean
+p135_same_marker(const struct stat *a, const struct stat *b)
+{
+    return p135_empty_marker(a) && p135_empty_marker(b) &&
+        a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+        a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+        a->st_ctim.tv_nsec == b->st_ctim.tv_nsec &&
+        a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+        a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
+/* b35 and earlier do not hold the guard. On this single-owner HA runtime,
+ * reject a surviving managed helper before migrating an empty legacy marker.
+ * Names are the installed executable basenames, not call identities. */
+static gboolean
+p135_no_other_helper(void)
+{
+    DIR *dir = opendir("/proc");
+    if (!dir)
+        return FALSE;
+    char self[32];
+    snprintf(self, sizeof(self), "%ld", (long)getpid());
+    gboolean ok = TRUE;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            ok = errno == 0;
+            break;
+        }
+        const char *name = entry->d_name;
+        if (!*name || strspn(name, "0123456789") != strlen(name) ||
+            !strcmp(name, self))
+            continue;
+        char path[64], buf[4096];
+        if (snprintf(path, sizeof(path), "/proc/%s/stat", name) >= (int)sizeof(path)) {
+            ok = FALSE;
+            break;
+        }
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            if (errno == ENOENT || errno == ESRCH)
+                continue;
+            ok = FALSE;
+            break;
+        }
+        ssize_t n;
+        do { n = read(fd, buf, sizeof(buf) - 1); } while (n < 0 && errno == EINTR);
+        int err = errno;
+        close(fd);
+        if (n < 0 && (err == ENOENT || err == ESRCH))
+            continue;
+        if (n <= 0) {
+            ok = FALSE;
+            break;
+        }
+        buf[n] = 0;
+        char *left = strchr(buf, '('), *right = strrchr(buf, ')');
+        if (!left || !right || right <= left || right[1] != ' ' || !right[2]) {
+            ok = FALSE;
+            break;
+        }
+        char state = right[2];
+        *right = 0;
+        if (state != 'Z' && state != 'X' &&
+            (!strcmp(left + 1, "comelit-v4") || !strcmp(left + 1, "comelit-media"))) {
+            ok = FALSE;
+            break;
+        }
+    }
+    closedir(dir);
+    return ok;
+}
+
+static gboolean
+p135_startup_guard(void)
+{
+    const char *path = getenv("COMELIT_MEDIA_RESERVATION");
+    if (!path || !*path)
+        return TRUE; /* Legacy listener-only diagnostics: no media admission. */
+    if (p135_guard_fd >= 0)
+        return FALSE;
+    gchar *guard = g_strconcat(path, ".guard", NULL);
+    int fd = open(guard, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    struct stat held, named;
+    gboolean ok = fd >= 0 && fstat(fd, &held) == 0 && p135_empty_marker(&held) &&
+        flock(fd, LOCK_EX | LOCK_NB) == 0 && lstat(guard, &named) == 0 &&
+        p135_same_marker(&held, &named) && p135_no_other_helper();
+    g_free(guard);
+    if (!ok) {
+        if (fd >= 0)
+            close(fd);
+        return FALSE;
+    }
+    p135_guard_fd = fd;
+    if (lstat(path, &p135_start_marker) == 0) {
+        p135_start_known = p135_empty_marker(&p135_start_marker);
+        p135_start_present = TRUE;
+    } else {
+        p135_start_known = errno == ENOENT;
+        p135_start_present = FALSE;
+    }
+    printf("P135_TRANSPORT_GUARD=PASS\n");
+    fflush(stdout);
+    return TRUE;
+}
+
+/* Invoked in the native registration callback, before listener READY is
+ * exposed or either OPEN path is eligible. No wire TX and no remote proof. */
+static void
+p135_on_listener_ready(void)
+{
+    if (p135_ready_seen)
+        return;
+    p135_ready_seen = TRUE;
+    if (p135_guard_fd >= 0 && p128_control_open && p128_marker &&
+        p135_start_known && pseudotcp_open && v4_registered &&
+        !v4_listener_ready && !p128_reserved && p135_no_other_helper()) {
+        struct stat now;
+        if (p135_start_present) {
+            p135_admission_ready = lstat(p128_marker, &now) == 0 &&
+                p135_same_marker(&p135_start_marker, &now) &&
+                unlink(p128_marker) == 0;
+        } else {
+            p135_admission_ready = lstat(p128_marker, &now) != 0 && errno == ENOENT;
+        }
+    }
+    printf("P135_RESERVATION_RECOVERY=%s\n", !p135_admission_ready ? "BLOCKED" :
+        p135_start_present ? "LOCAL_STALE_CLEARED" : "NO_STALE");
+    fflush(stdout);
+}
+
 static gboolean
 p128_note_ctp_pair(guint16 connection)
 {
@@ -46,12 +192,12 @@ p128_ignore_invite(const guint8 *body, guint len)
     return FALSE;
 }
 
-/* The file is shared across entries and listener restarts. Only the listener
- * that created it can clear it. An I/O error leaves admission closed. */
+/* One reservation per local transport. Normal terminal clears only its
+ * own marker; stale startup recovery is a separate registration boundary. */
 static gboolean
 p128_reserve(void)
 {
-    if (!p128_marker || p128_reserved)
+    if (!p128_marker || p128_reserved || !p135_admission_ready || p135_guard_fd < 0)
         return FALSE;
     gchar *directory = g_path_get_dirname(p128_marker);
     int dir = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -59,7 +205,8 @@ p128_reserve(void)
     if (dir < 0)
         return FALSE;
     int fd = open(p128_marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    gboolean durable = fd >= 0 && fsync(fd) == 0 && fsync(dir) == 0;
+    gboolean durable = fd >= 0 && fstat(fd, &p135_owned_marker) == 0 &&
+        p135_empty_marker(&p135_owned_marker) && fsync(fd) == 0 && fsync(dir) == 0;
     if (fd >= 0)
         close(fd);
     close(dir);
@@ -70,7 +217,10 @@ p128_reserve(void)
 static gboolean
 p128_release_reservation(void)
 {
-    if (!p128_reserved || unlink(p128_marker) != 0)
+    struct stat now;
+    if (!p128_reserved || p135_guard_fd < 0 || !p128_marker ||
+        lstat(p128_marker, &now) != 0 ||
+        !p135_same_marker(&p135_owned_marker, &now) || unlink(p128_marker) != 0)
         return FALSE;
     /* If unlink is rolled back by a crash, the marker conservatively remains. */
     p128_reserved = FALSE;
@@ -1231,7 +1381,7 @@ static void
 p128_control_init(void)
 {
     const char *path = getenv("COMELIT_MEDIA_RESERVATION");
-    if (path && *path &&
+    if (path && *path && p135_guard_fd >= 0 &&
         fcntl(STDIN_FILENO, F_SETFL, O_NONBLOCK) == 0) {
         p128_marker = path;
         p128_control_open = TRUE;

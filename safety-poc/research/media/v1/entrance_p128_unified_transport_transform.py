@@ -451,6 +451,18 @@ p80_try_forward_wrapped_rtp("""),
     refresh = replace(refresh, "R67_ATTACHED_REFRESH_FRAME=MEDIAREQ26_OPEN",
         "R67_ATTACHED_REFRESH_FRAME=EMPTY_DATA")
     source = source[:start] + refresh + source[end:]
+    source = replace(source, "#include <fcntl.h>",
+        "#include <fcntl.h>\n#include <sys/file.h>\n#include <dirent.h>")
+    source = replace(source, "main(void)\n{\n",
+        """main(void)
+{
+    if (!p135_startup_guard()) {
+        fprintf(stderr, "P135_TRANSPORT_GUARD=BLOCKED\\n");
+        return 2;
+    }
+""")
+    source = replace(source, "                v4_listener_ready =\n                    TRUE;",
+        "                p135_on_listener_ready();\n                v4_listener_ready =\n                    TRUE;")
     return source
 
 

@@ -8,7 +8,7 @@
 | A02 | Startup/listener | READY, штатная ротация/reconnect, нет лишних owners; отсутствие media startup из idle |
 | A03 | Normal preview | Явное открытие, декодируемый RTP/video, нормальное закрытие, доказанный terminal, listener продолжает работу, повторное открытие |
 | A04 | Media failure | Malformed/missing ACK, notify failure, EOF, timeout, cancellation, abrupt exit, reload; нет ложного release, повторного owner; при подтверждённом освобождении нет ложной блокировки |
-| A05 | Reservation | Owner/generation isolation, legacy marker, I/O uncertainty, stale responses, concurrent entries; старый owner не очищает новый, unknown stays closed |
+| A05 | Reservation | Owner/transport isolation, legacy marker, I/O uncertainty, stale responses, concurrent entries; старый owner не очищает новый; stale local reservation recovery только после завершения старого local transport и READY нового поколения без конкурирующего owner; same-generation READY не очищает marker; unknown local identity stays closed |
 | A06 | Incoming Ring idle | Один реальный Ring → один comelit_ring, authoritative ringing, panel correct, backend remote release → idle |
 | A07 | Ring during preview | Не потерять и не продублировать Ring, корректный handoff, at most one upstream, без обязательной непрерывности старого RTP |
 | A08 | Distinct/retransmitted calls | Проверенная transaction attribution, delayed/duplicate/stale/ambiguous frames; нельзя invent native call ID |
@@ -23,7 +23,10 @@
 | A17 | Native build | Project recipe, pinned verified inputs and dependency manifests, deterministic A/B hashes, BUILD_INFO/provenance, actual packaged binary identity |
 | A18 | Regression/CI | Base-owned policy, focused+full suites, compiled native harness, browser regressions, applicable GitHub test/offline-safety/validate-hacs/package |
 | A19 | Acceptance identity | Independent verification/review on immutable exact candidate, no fake native verdict, no unresolved material defect |
-| A20 | Recovery/operations | Bounded normal operation, explicit safe failure status, documented operator path for unprovable recovery; no extra service |
+| A20 | Recovery/operations | Bounded normal operation; recovery не remote-release proof, не call terminal, no fixed recovery timeout, no forced reconnect or automatic old OPEN retry; new explicit OPEN/new Ring normal admission; explicit safe failure status and operator path for unprovable local recovery; no extra service |
+
+## P135 regression
+Проверить native registration/admission ordering, прежний owner жив/stop unconfirmed, same-generation READY при ACTIVE/STOPPING, stale callback/marker replacement, новый transport до/после READY, legacy empty marker и ошибочный marker, две нормальные последовательные сессии, отказ нового OPEN без retry, новый Ring/handoff, watchdog 120 s diagnostic-only, реальные release/loss и неизменные 600/60 s limits. Не считать local recovery доказательством physical remote release.
 
 ## Проверки
 Прочитать актуальную [.dev/hermes-dev.yaml](../../.dev/hermes-dev.yaml), workflows и effective branch policy. На срезе семь base-owned commands: pytest tests/miniapp (Python 3.12), compileall miniapp/tests, node --check host.js, webcodecs.js, vendor/hls.min.js, comelit-card.js, sh safety-poc/scripts/dev_v2_offline_safety.sh; git diff --check дополнительно. Проверить реальные browser suites tests/miniapp/viewer.browser.cjs и webcodecs.browser.cjs по существующему CI, не подменять node --check; #348 фиксирует gap Native VERIFY. Не ослаблять policy для зелёного статуса. Для changed native inputs — штатная build recipe и full native regression; при неизменных inputs не пересобирать без причины.

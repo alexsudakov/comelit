@@ -1,6 +1,8 @@
 /* Compile with generated comelit-v4.c and the listener's normal dependencies.
  * Only the wire and clock are substituted. No listener bootstrap is called. */
 #include <assert.h>
+#include <sys/wait.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 
 int harness_socket(int, int, int);
@@ -412,6 +414,86 @@ check_rtp(gboolean active)
     assert(p80_try_forward_wrapped_rtp(wrapped, sizeof(wrapped)) == active);
 }
 
+
+static void
+p135_wait_child(pid_t child)
+{
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void
+p135_make_marker(const char *path, gboolean malformed)
+{
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0);
+    if (malformed)
+        assert(write(fd, "x", 1) == 1);
+    assert(close(fd) == 0);
+}
+
+static void
+p135_check_negative_recovery(void)
+{
+    /* A changed or malformed startup marker is not a stale reservation.
+     * A current owner cannot unlink a foreign replacement either. */
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            char dir[] = "p135-negative.XXXXXX";
+            assert(mkdtemp(dir) && chdir(dir) == 0);
+            if (kind < 2)
+                p135_make_marker("./reservation", kind == 1);
+            assert(p135_startup_guard());
+            p128_control_init();
+            if (kind == 0) {
+                assert(rename("./reservation", "./old") == 0);
+                p135_make_marker("./reservation", FALSE);
+            }
+            pseudotcp_open = v4_registered = TRUE;
+            p135_on_listener_ready();
+            if (kind < 2) {
+                assert(!p135_admission_ready && !p128_reserve());
+            } else {
+                assert(p135_admission_ready && p128_reserve());
+                assert(rename("./reservation", "./old") == 0);
+                p135_make_marker("./reservation", FALSE);
+                assert(!p128_release_reservation());
+            }
+            assert(access("./reservation", F_OK) == 0);
+            _exit(0);
+        }
+        p135_wait_child(child);
+    }
+    /* Legacy helper does not participate in flock: it must still prevent
+     * startup/migration while it is alive in the managed PID namespace. */
+    int ready[2], stop[2];
+    assert(pipe(ready) == 0 && pipe(stop) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        close(ready[0]);
+        close(stop[1]);
+        assert(prctl(PR_SET_NAME, "comelit-v4", 0L, 0L, 0L) == 0);
+        assert(write(ready[1], "1", 1) == 1);
+        char value;
+        assert(read(stop[0], &value, 1) == 1);
+        _exit(0);
+    }
+    close(ready[1]);
+    close(stop[0]);
+    char value;
+    assert(read(ready[0], &value, 1) == 1);
+    assert(!p135_startup_guard());
+    assert(access("./reservation", F_OK) == 0);
+    assert(write(stop[1], "1", 1) == 1);
+    close(ready[0]);
+    close(stop[1]);
+    p135_wait_child(child);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -426,11 +508,31 @@ main(int argc, char **argv)
     }
     commands = pipe_ends[1];
     assert(setenv("COMELIT_MEDIA_RESERVATION", "./reservation", 1) == 0);
+    gboolean reconnect = argc == 2 && strcmp(argv[1], "reconnect") == 0;
+    if (reconnect)
+        p135_check_negative_recovery();
+    assert(p135_startup_guard());
     p128_control_init();
+    assert(!p128_reserve()); /* Neither preview nor Ring can reserve before registration. */
+    if (reconnect) {
+        assert(p135_start_present && access(p128_marker, F_OK) == 0);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            close(p135_guard_fd);
+            p135_guard_fd = -1;
+            assert(!p135_startup_guard());
+            assert(access(p128_marker, F_OK) == 0);
+            _exit(0);
+        }
+        p135_wait_child(child);
+    }
     pseudo_tcp = stream;
     pseudotcp_open = TRUE;
-    v4_listener_ready = TRUE;
     v4_registered = TRUE;
+    p135_on_listener_ready();
+    assert(p135_admission_ready && access(p128_marker, F_OK) != 0);
+    v4_listener_ready = TRUE;
     v4_ctpp_channel_id = 77;
     p12_stage = P12_STAGE_V4_LISTEN_RING;
 
@@ -699,15 +801,31 @@ main(int argc, char **argv)
         return 0;
     }
 
-    if (argc == 2) {
-        assert(access(p128_marker, F_OK) == 0);
-        command("open 1\n");
-        assert(sends == 0 && preview.stage == PREVIEW_IDLE);
+    if (reconnect) {
+        assert(access(p128_marker, F_OK) != 0 && sends == 0);
+        guint16 channel = open_preview("open 1\n");
+        assert(p128_reserved && access(p128_marker, F_OK) == 0);
+        p135_on_listener_ready(); /* duplicate READY, current owner ACTIVE */
+        assert(p128_reserved && access(p128_marker, F_OK) == 0);
+        command("stop 1\n");
+        p135_on_listener_ready(); /* duplicate READY, current owner STOPPING */
+        assert(p128_reserved && access(p128_marker, F_OK) == 0);
+        check_preview_close(channel);
+        tick();
+        assert(preview.release_sent);
+        peer_ctp(0, preview.ack, preview.release_ack, NULL, 0);
+        tick();
+        rtpc_response(4, channel);
+        assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+        assert(access(p128_marker, F_OK) != 0);
         incoming_ring(0x4300, 0);
         assert(g_r35_session.call_generation == 1 && g_r54_call_adoption.diag.invite_ack_sent);
         incoming_capabilities(0x4300);
-        assert(g_r54_peer_data_ack_flushed && !p128_attached_generation &&
-            access(p128_marker, F_OK) == 0);
+        assert(g_r54_peer_data_ack_flushed && p128_attached_generation == 1 &&
+            p128_reserved && access(p128_marker, F_OK) == 0);
+        p135_on_listener_ready();
+        assert(p128_reserved && access(p128_marker, F_OK) == 0);
+        printf("P135_NATIVE_GENERATION_RECOVERY=PASS\n");
         return 0;
     }
 
