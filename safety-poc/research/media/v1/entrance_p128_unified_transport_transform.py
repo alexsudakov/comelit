@@ -123,11 +123,16 @@ r42_media_profile(guint16 channel)
                 if (!r42_queue_media_channel_close())
                     r42_media_stage = R42_MEDIA_FAILED;
             } else if (!r42_queue_mediareq_open()) {"""),
+        ("""    g_r54_pending_peer_capabilities = 0;
+    g_r54_peer_data_ack_enqueued = 0;""",
+         """    g_r54_pending_peer_capabilities = 0;
+    g_r54_pending_peer_video_requested = 0;
+    g_r54_peer_data_ack_enqueued = 0;"""),
         ("""    case R54_TX_STATE_MEDIA_TRIGGER_READY:
         if (!r54_trigger_r42_media_open""",
          """    case R54_TX_STATE_MEDIA_TRIGGER_READY:
         if (!p128_control_open || !r35_call_ready(&g_r35_session) ||
-            p128_call_ambiguous ||
+            !g_r54_pending_peer_video_requested || p128_call_ambiguous ||
             g_get_monotonic_time() >= p128_call_admission_deadline) {
             g_r54_tx_state = R54_TX_STATE_IDLE;
             return TRUE;

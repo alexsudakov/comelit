@@ -1158,6 +1158,9 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len)
         }
     } else if (caps && !(inner[4] & R36_CAP_VIDEO_REQUEST_BIT) && current) {
         r64_note_capability_cleared();
+        /* The initial R54 peer DATA ACK may still be in the P12 writer.
+         * Its completion must not revive a withdrawn media request. */
+        g_r54_pending_peer_video_requested = 0;
         p128_attached_stop(rx->generation);
         if (g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY)
             g_r54_tx_state = R54_TX_STATE_IDLE;

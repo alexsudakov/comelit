@@ -94,7 +94,7 @@ harness_tcp_send(PseudoTcpSocket *socket, const gchar *bytes, guint32 len)
     if (len == 23 && read_le32(sent_frame + 4) == 0 &&
         memcmp(sent_frame + 16, "RTPC", 4) == 0)
         assert(access(p128_marker, F_OK) == 0);
-    if (len == 68 && read_le32(sent_frame + 4) == v4_ctpp_channel_id &&
+    if (sent_length == 68 && read_le32(sent_frame + 4) == v4_ctpp_channel_id &&
         r35_read_be16(sent_frame + 16) == 0x0011 && sent_frame[18] == 0x94) {
         assert(read_le16(sent_frame + 24) ==
             (p128_attached_generation ? p128_attached_channel : preview.channel));
@@ -630,6 +630,72 @@ main(int argc, char **argv)
         rtpc_response(4, new_channel);
         assert(!p128_reserved && !p128_attached_generation);
         printf("P134_NATIVE_CONTROL_REGRESSION=PASS\n");
+
+        /* Withdrawal during a partially written initial peer DATA ACK.
+         * Completing that ACK must not reopen an obsolete video request. */
+        incoming_ring(0x4302, 0);
+        partial_next_write = 12;
+        incoming_capabilities(0x4302);
+        assert(p12_tx_pending && p12_tx_kind == P12_TX_R54_PEER_DATA_ACK);
+        assert(g_r35_session.call_ack == 9 && !p128_reserved);
+        const guint8 cleared[8] = {0, 3, 0x50, 0x07, 0};
+        peer_message(0x4302, R35_CTP_FLAG_DATA, 9, 0, cleared, sizeof(cleared));
+        assert(g_r35_session.call_ack == 10 && r35_call_ready(&g_r35_session));
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        tick();
+        assert(g_r54_peer_data_ack_flushed && g_r54_tx_state == R54_TX_STATE_IDLE);
+        assert(!p128_reserved && !p128_attached_generation &&
+            !p80_media_forwarding_enabled);
+        assert(r35_call_ready(&g_r35_session) && g_r35_session.call_generation == 3);
+        assert(sent_length == 40 && sent_frame[13] == 10);
+        printf("P134_NATIVE_DEFERRED_WITHDRAWAL=PASS\n");
+
+        /* Replacement INVITE while old STOP is partially written: keep
+         * its exact old cursor/connection, let new signaling complete,
+         * and do not release before the old scoped RELEASE ACK flushes. */
+        incoming_ring(0x4303, 0);
+        incoming_capabilities(0x4303);
+        guint16 old_channel = p128_attached_channel;
+        assert(p128_attached_generation == 4 && p128_reserved);
+        expect_mediareq(0x14, old_channel);
+        unsigned before_stop = stops;
+        partial_next_write = 12;
+        command("attached-stop 4\n");
+        assert(p12_tx_pending && p12_tx_kind == P12_TX_R35_MEDIA_STOP);
+        assert(p128_attached_stop_flushed == 0 && stops == before_stop);
+        incoming_ring(0x4304, 0);
+        assert(g_r35_session.call_generation == 5 && p128_attached_generation == 4);
+        assert(p128_reserved && p134_old.generation == 4);
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        tick();
+        assert(stops == before_stop + 1 && p128_attached_stop_flushed == 4);
+        assert(g_r54_call_adoption.diag.invite_ack_sent);
+        incoming_capabilities(0x4304);
+        assert(g_r54_peer_data_ack_flushed && p128_attached_generation == 4);
+        rtpc_response(4, old_channel);
+        guint8 old_stop_ack = (guint8)(p128_attached_sequence + 1u);
+        peer_message(0x4303, 0, 9, old_stop_ack, NULL, 0);
+        assert(p134_attached_stop_ack && p128_attached_close && p128_reserved);
+        partial_next_write = 12;
+        peer_message(0x4303, R37_CTP_FLAG_FIN, 9, old_stop_ack,
+            release, sizeof(release));
+        assert(p12_tx_pending && p12_tx_kind == P12_TX_P134_CALL_ACK &&
+            p128_reserved && !p128_attached_release);
+        assert(g_r35_session.call_generation == 5 && r35_call_ready(&g_r35_session));
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        assert(!p128_reserved && !p128_attached_generation);
+        tick();
+        assert(p128_attached_generation == 5 && p128_reserved);
+        guint16 final_channel = p128_attached_channel;
+        assert(final_channel != old_channel);
+        peer_message(0x4304, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+        tick();
+        rtpc_response(4, final_channel);
+        assert(!p128_reserved && !p128_attached_generation);
+        printf("P134_NATIVE_PARTIAL_STOP_REPLACEMENT=PASS\n");
         return 0;
     }
 
