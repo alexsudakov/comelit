@@ -338,9 +338,11 @@ class Issue319MediaOwnerCallAdapterTests(unittest.TestCase):
             self.assertNotIn(token, text)
 
     def test_packaged_native_helpers_match_base_evidence(self):
+        # P134 promotes only the reproducibly built listener. Keep the
+        # independent byte-level pin for both packaged helpers.
         expected = {
             "comelit-media": "b046e50bc9927c8947e9811cee20276d945c989389abe5ac37a6ee46a5416dab",
-            "comelit-v4": "325b20947dcb7d8eccb1f399ddfd976f240c6009e3eb9bd2e08f7c073519efb5",
+            "comelit-v4": "a855f84841507795d2dcd90106ac169ac42db83122b4a7d98c9e1d823172703a",
         }
         native = ROOT.parent / "custom_components" / "comelit" / "native"
         for name, digest in expected.items():

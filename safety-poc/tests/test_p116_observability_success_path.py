@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -326,6 +327,9 @@ class P116ObservabilitySuccessPathTests(unittest.TestCase):
 
 class NativeRuntimeIdentityDiagnosticTests(unittest.TestCase):
     def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmpdir = Path(temporary.name)
         media_transport._NATIVE_BINARY_IDENTITY_CACHE = None
         media_transport._NATIVE_BINARY_IDENTITY_LOGGED = False
 
@@ -334,7 +338,7 @@ class NativeRuntimeIdentityDiagnosticTests(unittest.TestCase):
         media_transport._NATIVE_BINARY_IDENTITY_LOGGED = False
 
     def test_identity_match_mismatch_and_unreadable_are_sanitized(self) -> None:
-        path = ROOT / "safety-poc" / "tmp-native-identity-test"
+        path = self.tmpdir / "tmp-native-identity-test"
         path.write_bytes(b"native")
         try:
             with patch.object(media_transport, "_MEDIA_NATIVE_BINARY", path):
@@ -375,7 +379,7 @@ class NativeRuntimeIdentityDiagnosticTests(unittest.TestCase):
             path.unlink(missing_ok=True)
 
     def test_identity_uses_size_mtime_cache_before_rehashing(self) -> None:
-        path = ROOT / "safety-poc" / "tmp-native-identity-cache-test"
+        path = self.tmpdir / "tmp-native-identity-cache-test"
         path.write_bytes(b"native-one")
         calls = 0
 
@@ -400,7 +404,7 @@ class NativeRuntimeIdentityDiagnosticTests(unittest.TestCase):
             path.unlink(missing_ok=True)
 
     def test_identity_info_line_emits_once_per_process(self) -> None:
-        path = ROOT / "safety-poc" / "tmp-native-identity-log-test"
+        path = self.tmpdir / "tmp-native-identity-log-test"
         path.write_bytes(b"native")
         try:
             with patch.object(media_transport, "_MEDIA_NATIVE_BINARY", path):
