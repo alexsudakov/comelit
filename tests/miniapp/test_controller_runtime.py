@@ -5060,11 +5060,14 @@ def test_attached_call_handoff_requires_a_live_call():
     assert controller.attached_call_handoff_for_current_session() is False
 
 
-def test_streaming_session_interrupted_by_a_call_is_explained_as_handoff(monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_streaming_session_interrupted_by_a_call_is_explained_as_handoff(monkeypatch, scoped):
     """Live evidence 2026-11-19: a streaming session died with source_open_failed."""
     controller, hass = _controller(surveillance_label="Outside")
     manager, transport = _install_webcodecs_entrance_runtime(hass)
-    transport.ring_observed = True
+    transport.ring_observed = not scoped
+    if scoped:
+        transport.preview_owner = types.SimpleNamespace(call_handoff=True)
     token, _session = controller.sessions.create(424242, 12345678)
 
     async def streaming_then_failing(source):
@@ -5098,10 +5101,13 @@ def test_streaming_session_interrupted_by_a_call_is_explained_as_handoff(monkeyp
     assert manager.release_calls == ["miniapp_webcodecs"]
 
 
-def test_streaming_failure_without_a_ring_keeps_its_diagnostic(monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_streaming_failure_without_a_ring_keeps_its_diagnostic(monkeypatch, scoped):
     controller, hass = _controller(surveillance_label="Outside")
     _manager, transport = _install_webcodecs_entrance_runtime(hass)
-    transport.ring_observed = False
+    transport.ring_observed = scoped
+    if scoped:
+        transport.preview_owner = types.SimpleNamespace(call_handoff=False)
     token, _session = controller.sessions.create(424242, 12345678)
 
     async def streaming_then_failing(source):
@@ -5134,14 +5140,17 @@ def test_streaming_failure_without_a_ring_keeps_its_diagnostic(monkeypatch):
     assert texts[-1] == {"type": "error", "code": "source_open_failed"}
 
 
-def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypatch, scoped):
     controller, hass = _controller(surveillance_label="Outside")
     _install_webcodecs_entrance_runtime(hass)
     coordinator = _install_attached_ring_coordinator(hass)
     domain_data = hass.data.setdefault(controller_mod.DOMAIN, {})
     domain_data[controller_mod.DATA_RUNTIMES] = {
-        "entry-1": types.SimpleNamespace(attached_call_handoff=True)
+        "entry-1": types.SimpleNamespace(attached_call_handoff=not scoped)
     }
+    if scoped:
+        coordinator.attached_transport.owner = types.SimpleNamespace(call_handoff=True)
     token, _session = controller.sessions.create(424242, 12345678)
 
     async def closing_after_open(_source):

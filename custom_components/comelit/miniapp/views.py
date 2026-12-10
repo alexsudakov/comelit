@@ -1159,7 +1159,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             )
                         await queue.put(
                             (
-                                "error",
+                                "unexpected_error",
                                 "attached_webcodecs_transport_closed"
                                 if attached_webcodecs
                                 and source_open_queued
@@ -1216,8 +1216,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 if kind == "client_close":
                                     reason = "client_close"
                                     break
-                                if kind in {"error", "handoff_exit"}:
-                                    if kind == "handoff_exit" and error_is_call_handoff(
+                                if kind in {"error", "handoff_exit", "unexpected_error"}:
+                                    if kind != "unexpected_error" and error_is_call_handoff(
                                         "attached_webcodecs_transport_closed"
                                         if attached_webcodecs else str(code),
                                         kind="attached"
