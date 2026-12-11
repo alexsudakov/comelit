@@ -30,6 +30,7 @@ MEDIA="b046e50bc9927c8947e9811cee20276d945c989389abe5ac37a6ee46a5416dab"
 PREFIX="custom_components/comelit/"
 PHASE="initial"
 STAGE=None
+RESUME_STAGE=ROOT+"/.p135-b36.XXH482Gj"
 
 def say(s):
     print(s,flush=True)
@@ -48,7 +49,7 @@ def qga(argv,data=None,timeout=120):
     out=run(cmd,data,timeout+30)
     r=json.loads(out)
     if not (r.get("exited") in (True,1) and r.get("exitcode")==0 and not r.get("out-truncated") and not r.get("err-truncated")):
-        allowed={"INTEGRATION_PATH","INSTALLED_VERSION","INSTALLED_SYMLINK","INSTALLED_BYTES_MODES","RESERVATION_PRESENT_OR_AMBIGUOUS","GUARD_KIND","PROC_READ_AMBIGUOUS","HELPER_COUNT_OR_IDENTITY","GUARD_NOT_PRESENT","GUEST_ZIP_HASH","STAGE_EXISTS","ZIP_LAYOUT","ZIP_PATH","ZIP_TRAVERSAL","ZIP_MEMBER"}
+        allowed={"INTEGRATION_PATH","INSTALLED_VERSION","INSTALLED_SYMLINK","INSTALLED_BYTES_MODES","RESERVATION_PRESENT_OR_AMBIGUOUS","GUARD_KIND","PROC_READ_AMBIGUOUS","HELPER_COUNT_OR_IDENTITY","GUARD_NOT_PRESENT","RESUME_STAGE_PATH","RESUME_BACKUP_ALREADY_EXISTS","RESUME_ZIP_HASH","RESUME_NEW_PATH","RESUME_SYMLINK","RESUME_FILE_KIND","RESUME_BYTES_MODES","GUEST_ZIP_HASH","STAGE_EXISTS","ZIP_LAYOUT","ZIP_PATH","ZIP_TRAVERSAL","ZIP_MEMBER"}
         reason=next((x for x in str(r.get("err-data","")).splitlines() if x.strip() in allowed),"QGA_COMMAND_NOT_CONFIRMED")
         if reason.strip()=="INSTALLED_BYTES_MODES":
             for line in str(r.get("err-data","")).splitlines():
@@ -200,12 +201,13 @@ def core_running():
 def main():
     global PHASE,STAGE
     need(os.geteuid()==0,"ROOT_REQUIRED")
+    need(sys.argv[1:]==["--resume-staged","--owner-ui-idle-confirmed"],"EXPLICIT_OWNER_UI_CONFIRMATION_REQUIRED")
     say("PROJECT=Comelit P135; OPERATION=INSTALL_B36_A2")
     say("CANDIDATE="+A2+" TREE="+TREE)
     inv=ct_check()
     need(len(inv["old"])==74 and len(inv["new"])==74,"INVENTORY_COUNT")
     for rev,label in ((B35,"B35"),(A2,"B36_A2")):
-        say(label+"_ZIP_MODE_NORMALIZATIONS="+compact(inv["normalized"][rev]))
+        say(label+"_ZIP_MODE_NORMALIZATION_COUNT="+str(len(inv["normalized"][rev])))
     raw=run(["pct","exec",CT,"--","runuser","-u","hermes","--","cat",ZIP])
     need(sha(raw)==ZIP_SHA,"HOST_ZIP_HASH")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -222,20 +224,32 @@ def main():
     need(core_running(),"CORE_NOT_RUNNING")
     say("B35_RUNTIME_CHECK="+ha_py(HA_CHECK,compact(inv["old"]),"1.7.32b35","before"))
     PHASE="stage_only"
-    STAGE=sh('test -d "$1/custom_components/comelit"; umask 077; mktemp -d "$1/.p135-b36.XXXXXXXX"',ROOT)
-    need(STAGE.startswith(ROOT+"/.p135-b36.") and "/" not in STAGE[len(ROOT)+1:],"STAGE_PATH")
-    say("BACKUP_AND_STAGE="+STAGE)
+    STAGE=RESUME_STAGE
     guest="/config/"+Path(STAGE).name
-    sh('umask 077; test ! -e "$1"; : > "$1"',STAGE+"/candidate.zip")
-    for i in range(0,len(raw),128*1024):
-        sh('base64 -d >> "$1"',STAGE+"/candidate.zip",data=base64.b64encode(raw[i:i+128*1024]))
-    say(ha_py(EXTRACT,guest,compact(inv["new"]),ZIP_SHA))
-    # Recheck the live local owner immediately before the single stop.
-    need(core_running(),"CORE_STATE_CHANGED")
-    say("FINAL_LOCAL_GATE="+ha_py(HA_CHECK,compact(inv["old"]),"1.7.32b35","before_stop"))
-    # One owner UI confirmation, immediately before the single restart.
-    say("UI: sensor.comelit_call_state=idle; listener ready; no active viewer/recording; no conflicting operation.")
-    need(input("Confirm actual UI state now (type INSTALL): ").strip()=="INSTALL","OWNER_UI_GATE")
+    # Reuse the retained verified stage, never extract or overwrite again.
+    stage_check=r'''
+import hashlib,json,os,stat,sys
+from pathlib import Path
+p=Path(sys.argv[1]); expected=json.loads(sys.argv[2]); digest=sys.argv[3]
+def need(x,y):
+    if not x: raise SystemExit(y)
+need(p.is_dir() and not p.is_symlink() and p.resolve()==p,"RESUME_STAGE_PATH")
+need(not os.path.lexists(p/"previous"),"RESUME_BACKUP_ALREADY_EXISTS")
+z=p/"candidate.zip"; new=p/"new"
+need(z.is_file() and not z.is_symlink() and hashlib.sha256(z.read_bytes()).hexdigest()==digest,"RESUME_ZIP_HASH")
+need(new.is_dir() and not new.is_symlink(),"RESUME_NEW_PATH")
+actual={}
+for f in new.rglob("*"):
+    need(not f.is_symlink(),"RESUME_SYMLINK")
+    if f.is_dir():continue
+    need(f.is_file(),"RESUME_FILE_KIND")
+    actual["custom_components/comelit/"+f.relative_to(new).as_posix()]=[hashlib.sha256(f.read_bytes()).hexdigest(),stat.S_IMODE(f.stat().st_mode)]
+need(actual==expected,"RESUME_BYTES_MODES")
+print("RETAINED_STAGE_BYTES_MODES=PASS")
+'''
+    say("BACKUP_AND_STAGE="+STAGE)
+    say(ha_py(stage_check,guest,compact(inv["new"]),ZIP_SHA))
+    say("OWNER_UI_CONFIRMATION=EXPLICIT_COMMAND_ARGUMENT")
     need(core_running(),"CORE_STATE_CHANGED")
     say("IMMEDIATE_LOCAL_GATE="+ha_py(HA_CHECK,compact(inv["old"]),"1.7.32b35","immediate"))
     PHASE="core_stop_requested"
