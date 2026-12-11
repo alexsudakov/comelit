@@ -47,7 +47,10 @@ def qga(argv,data=None,timeout=120):
     cmd+=["--",*argv]
     out=run(cmd,data,timeout+30)
     r=json.loads(out)
-    need(r.get("exited") in (True,1) and r.get("exitcode")==0 and not r.get("out-truncated") and not r.get("err-truncated"),"QGA_COMMAND_NOT_CONFIRMED")
+    if not (r.get("exited") in (True,1) and r.get("exitcode")==0 and not r.get("out-truncated") and not r.get("err-truncated")):
+        allowed={"INTEGRATION_PATH","INSTALLED_VERSION","INSTALLED_SYMLINK","INSTALLED_BYTES_MODES","RESERVATION_PRESENT_OR_AMBIGUOUS","GUARD_KIND","PROC_READ_AMBIGUOUS","HELPER_COUNT_OR_IDENTITY","GUARD_NOT_PRESENT","GUEST_ZIP_HASH","STAGE_EXISTS","ZIP_LAYOUT","ZIP_PATH","ZIP_TRAVERSAL","ZIP_MEMBER"}
+        reason=next((x for x in str(r.get("err-data","")).splitlines() if x.strip() in allowed),"QGA_COMMAND_NOT_CONFIRMED")
+        raise RuntimeError(reason.strip())
     return r.get("out-data","").strip()
 def sh(code,*args,timeout=120,data=None):
     return qga(["/bin/sh","-eu","-c",code,"p135",*args],data,timeout)
@@ -119,7 +122,9 @@ marker=Path("/config/.storage/comelit.media-reservation")
 guard=Path(str(marker)+".guard")
 need(not os.path.lexists(marker),"RESERVATION_PRESENT_OR_AMBIGUOUS")
 if os.path.lexists(guard):
-    need(stat.S_ISREG(guard.lstat().st_mode) and not guard.is_symlink(),"GUARD_KIND")
+    need(stat.S_ISREG(guard.lstat().st_mode) and not guard.is_symlink() and guard.lstat().st_size==0,"GUARD_KIND")
+if stage=="after":
+    need(guard.is_file() and not guard.is_symlink(),"GUARD_NOT_PRESENT")
 helpers=[]
 for p in Path("/proc").iterdir():
     if not p.name.isdigit():continue
@@ -191,10 +196,6 @@ def main():
     say("CANDIDATE_PACKAGE_AND_BOARD_GUARDS=PASS")
     need(core_running(),"CORE_NOT_RUNNING")
     say("B35_RUNTIME_CHECK="+ha_py(HA_CHECK,compact(inv["old"]),"1.7.32b35","before"))
-    # Before any HA writes: current authoritative state is confirmed by owner
-    # in the authenticated HA UI because no verified HA API credential is available.
-    say("UI: sensor.comelit_call_state=idle; listener ready; no active viewer/recording; no conflicting operation.")
-    need(input("Confirm actual UI state now by typing IDLE: ").strip()=="IDLE","OWNER_UI_GATE")
     PHASE="stage_only"
     STAGE=sh('test -d "$1/custom_components/comelit"; umask 077; mktemp -d "$1/.p135-b36.XXXXXXXX"',ROOT)
     need(STAGE.startswith(ROOT+"/.p135-b36.") and "/" not in STAGE[len(ROOT)+1:],"STAGE_PATH")
@@ -207,8 +208,9 @@ def main():
     # Recheck the live local owner immediately before the single stop.
     need(core_running(),"CORE_STATE_CHANGED")
     say("FINAL_LOCAL_GATE="+ha_py(HA_CHECK,compact(inv["old"]),"1.7.32b35","before_stop"))
-    # Owner must check current UI again if the state changed during transfer.
-    need(input("Confirm still idle, no viewer/recording (type INSTALL): ").strip()=="INSTALL","OWNER_FINAL_GATE")
+    # One owner UI confirmation, immediately before the single restart.
+    say("UI: sensor.comelit_call_state=idle; listener ready; no active viewer/recording; no conflicting operation.")
+    need(input("Confirm actual UI state now (type INSTALL): ").strip()=="INSTALL","OWNER_UI_GATE")
     need(core_running(),"CORE_STATE_CHANGED")
     say("IMMEDIATE_LOCAL_GATE="+ha_py(HA_CHECK,compact(inv["old"]),"1.7.32b35","immediate"))
     PHASE="core_stop_requested"
@@ -220,6 +222,7 @@ def main():
     # No marker/guard operations, no .storage or config writes.
     sh('test ! -e "$1/previous"; test -d "$1/new"; test -d "$2"; test ! -e "$3"; test ! -L "$3"; mv "$2" "$1/previous"; mv "$1/new" "$2"; sync',STAGE,ROOT+"/custom_components/comelit",ROOT+"/.storage/comelit.media-reservation")
     say("B35_BACKUP=YES; B35_BACKUP_PATH="+STAGE+"/previous")
+    since=qga(["date","-u","+%Y-%m-%dT%H:%M:%SZ"])
     PHASE="core_start_requested"
     qga(["ha","core","start"],timeout=240)
     need(core_running(),"CORE_START_NOT_CONFIRMED")
@@ -237,6 +240,23 @@ def main():
     need(last is not None,"POST_INSTALL_RUNTIME_NOT_CONFIRMED")
     say("B36_RUNTIME_CHECK="+last)
     say("INSTALLED_FILES_AND_MODES=PASS")
+    # Count only known exact strings from this start; never emit raw log lines.
+    logscan=r'''if ! log=$(docker logs --since "$1" homeassistant 2>&1); then printf "LOG_READ=UNAVAILABLE\n"; exit 0; fi
+for tag in "P135_TRANSPORT_GUARD=PASS" "P135_TRANSPORT_GUARD=BLOCKED" "P135_RESERVATION_RECOVERY=NO_STALE" "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED" "P135_RESERVATION_RECOVERY=BLOCKED" "Comelit ring listener READY for persistent 3300s cycle"; do
+    n=$(printf "%s\n" "$log" | grep -Fc "$tag" || true); printf "%s count=%s\n" "$tag" "$n"
+done'''
+    deadline=time.monotonic()+60
+    logs=""
+    while time.monotonic()<deadline:
+        logs=sh(logscan,since)
+        need("P135_TRANSPORT_GUARD=BLOCKED count=0" in logs and "P135_RESERVATION_RECOVERY=BLOCKED count=0" in logs or logs=="LOG_READ=UNAVAILABLE","NATIVE_ADMISSION_BLOCKED_OR_AMBIGUOUS")
+        if "P135_TRANSPORT_GUARD=PASS count=1" in logs and "P135_RESERVATION_RECOVERY=NO_STALE count=1" in logs and "Comelit ring listener READY for persistent 3300s cycle count=1" in logs:
+            break
+        if logs=="LOG_READ=UNAVAILABLE":break
+        time.sleep(5)
+    say(logs)
+    observed=("P135_TRANSPORT_GUARD=PASS count=1" in logs and "P135_RESERVATION_RECOVERY=NO_STALE count=1" in logs and "Comelit ring listener READY for persistent 3300s cycle count=1" in logs and "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED count=0" in logs)
+    say("NATIVE_ADMISSION_LOGS="+("OBSERVED" if observed else "NOT_CONFIRMED"))
     say("PHYSICAL_ACCEPTANCE=NOT_RUN")
     say("REMOTE_RELEASE=NOT_PROVEN")
     say("RESERVATION_MANUALLY_CHANGED=NO")
