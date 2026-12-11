@@ -50,6 +50,11 @@ def qga(argv,data=None,timeout=120):
     if not (r.get("exited") in (True,1) and r.get("exitcode")==0 and not r.get("out-truncated") and not r.get("err-truncated")):
         allowed={"INTEGRATION_PATH","INSTALLED_VERSION","INSTALLED_SYMLINK","INSTALLED_BYTES_MODES","RESERVATION_PRESENT_OR_AMBIGUOUS","GUARD_KIND","PROC_READ_AMBIGUOUS","HELPER_COUNT_OR_IDENTITY","GUARD_NOT_PRESENT","GUEST_ZIP_HASH","STAGE_EXISTS","ZIP_LAYOUT","ZIP_PATH","ZIP_TRAVERSAL","ZIP_MEMBER"}
         reason=next((x for x in str(r.get("err-data","")).splitlines() if x.strip() in allowed),"QGA_COMMAND_NOT_CONFIRMED")
+        if reason.strip()=="INSTALLED_BYTES_MODES":
+            for line in str(r.get("err-data","")).splitlines():
+                if line.startswith("INSTALLED_MISMATCH="):
+                    # Contains only expected repository paths, counts and permission bits.
+                    say(line)
         raise RuntimeError(reason.strip())
     return r.get("out-data","").strip()
 def sh(code,*args,timeout=120,data=None):
@@ -86,8 +91,10 @@ need(not g("status","--porcelain","--untracked-files=all") and not g("remote") a
 need(g("rev-parse",b35+"^{tree}").decode().strip()==b35tree,"B35_IDENTITY")
 need(g("rev-parse","4933c98ab4f4ff5c0f176ccddc187680678b728f:.dev/hermes-dev.yaml").decode().strip()=="2ac1ad2ca608f86ab3de6e4850e91cb5d16a1050","BASE_POLICY")
 prefix="custom_components/comelit/"
+normalized={}
 def inventory(rev):
     out={}
+    differences=[]
     for e in g("ls-tree","-r","-z",rev,"--",prefix).split(b"\0"):
         if not e: continue
         a,p=e.split(b"\t",1); mode,kind,oid=a.decode().split();name=p.decode()
@@ -95,9 +102,17 @@ def inventory(rev):
         if "__pycache__" in rel.parts or rel.suffix==".pyc" or rel.name.startswith("."):continue
         need(kind=="blob" and mode in ("100644","100755"),"GIT_FILE_KIND")
         data=g("cat-file","blob",oid)
-        out[name]=[hashlib.sha256(data).hexdigest(),int(mode[-3:],8)]
+        git_mode=int(mode[-3:],8)
+        # Match the exact previously qualified ZIP policy, not Git executable bits.
+        package_mode=0o755 if name in (prefix+"native/comelit-v4",prefix+"native/comelit-media") else 0o644
+        if name in (prefix+"native/comelit-v4",prefix+"native/comelit-media"):
+            need(git_mode==0o755,"NATIVE_GIT_MODE")
+        if git_mode!=package_mode:
+            differences.append([name,oct(git_mode),oct(package_mode)])
+        out[name]=[hashlib.sha256(data).hexdigest(),package_mode]
+    normalized[rev]=differences
     return out
-print(json.dumps({"old":inventory(b35),"new":inventory(a2)},separators=(",",":")))
+print(json.dumps({"old":inventory(b35),"new":inventory(a2),"normalized":normalized},separators=(",",":")))
 '''
 
 # Run inside the actual managed HA container. Do not output command lines,
@@ -117,7 +132,12 @@ for p in root.rglob("*"):
     need(not p.is_symlink(),"INSTALLED_SYMLINK")
     if p.is_file() and "__pycache__" not in p.parts and p.suffix!=".pyc":
         actual["custom_components/comelit/"+p.relative_to(root).as_posix()]=[sha(p),stat.S_IMODE(p.stat().st_mode)]
-need(actual==expected,"INSTALLED_BYTES_MODES")
+if actual!=expected:
+    missing=set(expected)-set(actual); extra=set(actual)-set(expected)
+    different_bytes=[n for n in sorted(set(actual)&set(expected)) if actual[n][0]!=expected[n][0]]
+    different_modes=[[n,oct(actual[n][1]),oct(expected[n][1])] for n in sorted(set(actual)&set(expected)) if actual[n][1]!=expected[n][1]]
+    print("INSTALLED_MISMATCH="+json.dumps({"missing":sorted(missing),"extra_count":len(extra),"bytes":different_bytes,"modes":different_modes},separators=(",",":")),file=sys.stderr)
+    raise SystemExit("INSTALLED_BYTES_MODES")
 marker=Path("/config/.storage/comelit.media-reservation")
 guard=Path(str(marker)+".guard")
 need(not os.path.lexists(marker),"RESERVATION_PRESENT_OR_AMBIGUOUS")
@@ -184,13 +204,18 @@ def main():
     say("CANDIDATE="+A2+" TREE="+TREE)
     inv=ct_check()
     need(len(inv["old"])==74 and len(inv["new"])==74,"INVENTORY_COUNT")
+    for rev,label in ((B35,"B35"),(A2,"B36_A2")):
+        say(label+"_ZIP_MODE_NORMALIZATIONS="+compact(inv["normalized"][rev]))
     raw=run(["pct","exec",CT,"--","runuser","-u","hermes","--","cat",ZIP])
     need(sha(raw)==ZIP_SHA,"HOST_ZIP_HASH")
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         need(z.testzip() is None and len(z.infolist())==74 and set(z.namelist())==set(inv["new"]),"HOST_ZIP_LAYOUT")
         for e in z.infolist():
             mode=e.external_attr>>16
-            need(stat.S_ISREG(mode) and [sha(z.read(e)),stat.S_IMODE(mode)]==inv["new"][e.filename],"HOST_ZIP_MEMBER")
+            expected_hash,expected_mode=inv["new"][e.filename]
+            need(stat.S_ISREG(mode),"HOST_ZIP_KIND:"+e.filename)
+            need(sha(z.read(e))==expected_hash,"HOST_ZIP_BYTES:"+e.filename)
+            need(stat.S_IMODE(mode)==expected_mode,"HOST_ZIP_MODE:"+e.filename+":"+oct(stat.S_IMODE(mode))+":expected="+oct(expected_mode))
         need(inv["new"][PREFIX+"native/comelit-v4"]==[NATIVE,0o755] and inv["new"][PREFIX+"native/comelit-media"]==[MEDIA,0o755],"NATIVE_HASH")
         need(json.loads(z.read(PREFIX+"manifest.json"))["version"]=="1.7.32b36","PACKAGE_VERSION")
     say("CANDIDATE_PACKAGE_AND_BOARD_GUARDS=PASS")
