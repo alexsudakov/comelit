@@ -62,6 +62,21 @@ def project(obj,depth=0):
                     a=safe_value(v)
                     if a is not None or v is None:out[k]=a
     return out
+SEMANTIC=set("""state call_state media_phase phase media_active media_attached conversation_active attached_media_active attached_media_open attached_media_busy listener_ready ready running reconnect_count consecutive_failures last_error reason failure_reason pid start_ticks reservation reservation_inode guard media_owner owner_count helper_count upstream_owner_count recording_state last_native_exit_code""".split())
+def transitions_only(v):
+    if not isinstance(v,dict):return {}
+    out={}
+    for k,x in v.items():
+        if isinstance(x,dict):
+            y=transitions_only(x)
+            if y:out[k]=y
+        elif k in SEMANTIC:
+            if isinstance(x,list):
+                out[k]=[transitions_only(i) if isinstance(i,dict) else i for i in x[:8]]
+            else:out[k]=x
+        elif k=="helpers" and isinstance(x,list):
+            out[k]=[transitions_only(i) for i in x[:8] if isinstance(i,dict)]
+    return out
 def dump(x):return json.dumps(x,ensure_ascii=True,separators=(",",":"))
 '''
 HA=COMMON+r'''
@@ -106,13 +121,13 @@ if {"metadata_id","last_updated_ts","attributes_id"}<=cols("states") and "shared
         for t,state,attr in before+rows:
             data=project(decoded(attr))
             # Counters are summarized by first/last/change; avoid per-frame dumps.
-            slim={k:v for k,v in data.items() if k not in ("media_diagnostics","recording_result","snapshot_count","snapshot_sequence","sequence","last_rtp","rtp_in","rtp_out","rtp_packets_in","rtp_packets_out")}
+            slim=transitions_only(data)
             record={"state":safe_value(state),"attrs":slim}
             if record!=prev:
                 count+=1
-                if count<=45:print("STATE "+entity+" "+utc(t)+" "+dump(record))
+                if count<=24:print("STATE "+entity+" "+utc(t)+" "+dump(record))
                 last=(t,record);prev=record
-        if count>45 and last:print("STATE_LAST "+entity+" "+utc(last[0])+" "+dump(last[1]))
+        if count>24 and last:print("STATE_LAST "+entity+" "+utc(last[0])+" "+dump(last[1]))
         print("STATE_COUNTS "+entity+" rows="+str(len(rows))+" transitions="+str(count))
 else:print("RECORDER_STATES=SCHEMA_UNSUPPORTED")
 eventnames=("comelit_ring","comelit_snapshot_updated","comelit_recording_complete","comelit_ring_interaction","call_service")
@@ -219,11 +234,12 @@ for d in dirs[-3:]:
             if not v:continue
             # retain timestamps only from explicitly known time fields
             stamp=next((safe_value(row.get(k)) for k in ("utc","ts","timestamp","time","time_utc") if safe_value(row.get(k)) is not None),None)
-            if v!=prev:
-                transitions+=1;last={"time":stamp,"data":v}
-                if transitions<=15:print("OBS "+label+" "+dump(last))
-                prev=v
-        if transitions>15 and last:print("OBS_LAST "+label+" "+dump(last))
+            semantic=transitions_only(v)
+            if semantic and semantic!=prev:
+                transitions+=1;last={"time":stamp,"data":semantic}
+                if transitions<=24:print("OBS "+label+" "+dump(last))
+                prev=semantic
+        if transitions>24 and last:print("OBS_LAST "+label+" "+dump(last))
         print("OBS_COUNTS "+label+" rows="+str(len(rows))+" transitions="+str(transitions))
 # Exact immutable checkout: locate relevant implementation without dumping source.
 s=Path("/var/tmp/comelit-p135-local-20261210/p135-qualification.w3k7bmyl/src")
