@@ -127,10 +127,26 @@ def test_listener_delivers_ring_and_updates_call_state_during_preview_stop(monke
         await dispatch("P128_CALL_RELEASED=1", "P128_ATTACHED_TERMINAL=2")
         assert runtime.call_status()["state"] == "ringing"
 
+        before_watchdog = runtime.call_status()
+        assert before_watchdog["state"] == "ringing"
+        assert before_watchdog["event_id"] == second
+        assert before_watchdog["last_error"] is None
+        handoff = runtime._attached_call_handoff
         boundary.set()
         await runtime._call_state_timeout_task
         assert sleeps == [120.0, 120.0]
-        assert runtime.call_status()["last_error"] == "call_state_timeout"
+        assert runtime.call_status() == before_watchdog
+        assert runtime._attached_call_handoff == handoff
+        assert len(events) == 2 and commands == [b"open 1\n"]
+        # The previous generation is not a terminal for the current call.
+        await dispatch("P128_CALL_RELEASED=1")
+        assert runtime.call_status() == before_watchdog
+        # A scoped release still ends the call after the diagnostic boundary.
+        await dispatch("P128_CALL_RELEASED=2")
+        assert runtime.call_status()["state"] == "idle"
+        assert runtime.call_status()["event_id"] is None
+        assert runtime.call_status()["last_error"] is None
+        assert len(events) == 2 and commands == [b"open 1\n"]
         await dispatch()
 
     asyncio.run(scenario())
