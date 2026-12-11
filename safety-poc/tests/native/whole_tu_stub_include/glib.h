@@ -103,6 +103,8 @@ gboolean g_str_has_prefix();
 gint g_strcmp0();
 gpointer g_strdup();
 gpointer g_strdup_printf();
+/* P135 reservation guard: real GLib variadic string concatenation API. */
+gchar *g_strconcat(const gchar *string1, ...);
 GBytes *g_bytes_new(gconstpointer, gsize);
 guint g_bytes_hash(gconstpointer);
 gboolean g_bytes_equal(gconstpointer, gconstpointer);

@@ -68,11 +68,23 @@ class RuntimeReliabilityHardeningTests(unittest.TestCase):
         self.assertIn("RECONNECT_MAX_DELAY_SECONDS = 300", supervisor)
         self.assertIn("async_step_reauth_confirm", flow)
 
-    def test_call_state_timeout_is_bounded_error_not_fake_remote_release(self) -> None:
+    def test_call_state_watchdog_is_diagnostic_not_fake_terminal(self) -> None:
         runtime = read("custom_components/comelit/runtime.py")
         state = read("custom_components/comelit/call_state.py")
         self.assertIn("_CALL_STATE_TIMEOUT_SECONDS = 120.0", runtime)
-        self.assertIn('fail_active("call_state_timeout")', runtime)
+        start = runtime.index("    async def _async_expire_call_state(")
+        end = runtime.index("\n    def call_status(", start)
+        watchdog = runtime[start:end]
+        self.assertIn("await asyncio.sleep(_CALL_STATE_TIMEOUT_SECONDS)", watchdog)
+        self.assertIn("snapshot.event_id != event_id or not tracker.active", watchdog)
+        self.assertIn("shadow_hook.note_watchdog_boundary_crossed()", watchdog)
+        self.assertIn("remote release was not observed; call state unchanged", watchdog)
+        for terminal in ("fail_active(", "remote_release(", ".reset(", "_attached_call_handoff", "_notify_status("):
+            self.assertNotIn(terminal, watchdog)
+        self.assertIn('fail_active("listener_failure")', runtime)
+        self.assertIn('fail_active("listener_stopped_during_call")', runtime)
+        # Keep the accepted error vocabulary for compatibility, but do not
+        # produce a call-state failure merely from the diagnostic watchdog.
         self.assertIn('"call_state_timeout"', state)
 
     def test_reject_stage_is_validated_before_status_result(self) -> None:
