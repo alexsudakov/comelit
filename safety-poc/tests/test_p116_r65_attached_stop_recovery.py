@@ -185,7 +185,7 @@ class _RuntimeForRecovery:
         self.listener_ready = True
         self.attached_media_open = True
         self.attached_media_busy = True
-        self.call_state = "active"
+        self.call_state = "ringing"
         self.start_count = 0
 
     def status(self) -> dict[str, object]:
@@ -208,7 +208,8 @@ class _RuntimeForRecovery:
         self.listener_ready = False
         self.attached_media_open = False
         self.attached_media_busy = False
-        self.call_state = "idle"
+        # Local runtime stop is not a remote call terminal.
+        self.call_state = "error"
         self.events.append("runtime_stop_confirmed")
 
     async def async_start(self) -> None:
@@ -352,7 +353,7 @@ class AttachedStopRecoveryContracts(unittest.TestCase):
         asyncio.run(supervisor.async_recover_attached_media_stop_failure())
         self.assertFalse(runtime.attached_media_open)
         self.assertFalse(runtime.attached_media_busy)
-        self.assertEqual(runtime.call_state, "idle")
+        self.assertEqual(runtime.call_state, "error")
         self.assertEqual(runtime.start_count, 1)
         self.assertEqual(supervisor.state, module.LISTENER_STATE_READY)
 
@@ -433,7 +434,7 @@ class AttachedStopRecoveryContracts(unittest.TestCase):
         self.assertFalse(supervisor.attached_media_busy)
         if supervisor.attached_media_busy:
             raise RuntimeError("stale_attached_busy_blocks_next_ring")
-        self.assertEqual(runtime.call_state, "idle")
+        self.assertEqual(runtime.call_state, "error")
 
     def test_attached_stop_failure_marks_recovery_and_recycles_listener_static(self) -> None:
         recovery = _function_source(
@@ -455,7 +456,7 @@ class AttachedStopRecoveryContracts(unittest.TestCase):
         self.assertIn("async_stop_attached_media(", self.attached)
         self.assertIn("owner=owner", self.attached)
 
-    def test_runtime_reset_remains_the_only_attached_flag_cleanup_on_recycle(self) -> None:
+    def test_runtime_recycle_clears_attached_flags_without_call_reset(self) -> None:
         transport_stop = self.attached.split("async def async_stop", 1)[1].split(
             "class ComelitAttachedRingMediaSession",
             1,
@@ -465,7 +466,12 @@ class AttachedStopRecoveryContracts(unittest.TestCase):
         runtime_stop = _function_source(self.runtime, "async_stop")
         self.assertIn("self._attached_media_busy.clear()", runtime_stop)
         self.assertIn("self._attached_media_open.clear()", runtime_stop)
-        self.assertIn("self._call_state_tracker().reset()", runtime_stop)
+        self.assertNotIn("self._call_state_tracker().reset()", runtime_stop)
+        self.assertNotIn("remote_release(", runtime_stop)
+        self.assertIn('self._call_state_tracker().fail_active("listener_stopped_during_call")', runtime_stop)
+        unconfirmed = runtime_stop.index('raise ComelitRingRuntimeError("runtime_stop_not_confirmed")')
+        for cleanup in ("self._attached_media_busy.clear()", "self._attached_media_open.clear()"):
+            self.assertLess(unconfirmed, runtime_stop.index(cleanup))
 
 
 if __name__ == "__main__":
