@@ -463,6 +463,22 @@ p80_try_forward_wrapped_rtp("""),
 """)
     source = replace(source, "                v4_listener_ready =\n                    TRUE;",
         "                p135_on_listener_ready();\n                v4_listener_ready =\n                    TRUE;")
+    source = replace(source,
+        "static gboolean\nabsolute_timeout_cb(gpointer data)",
+        "static gboolean p136_rotation_wait(void);\n\nstatic gboolean\nabsolute_timeout_cb(gpointer data)")
+    source = replace(source,
+        """    if (v4_listener_ready) {
+
+        printf(
+            "V4_LISTENER_TIMEOUT=true\\n"
+        );""",
+        """    if (v4_listener_ready) {
+        if (p136_rotation_wait())
+            return G_SOURCE_REMOVE;
+
+        printf(
+            "V4_LISTENER_TIMEOUT=true\\n"
+        );""")
     return source
 
 

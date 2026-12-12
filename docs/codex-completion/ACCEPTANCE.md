@@ -28,6 +28,9 @@
 ## P135 regression
 Проверить native registration/admission ordering, прежний owner жив/stop unconfirmed, same-generation READY при ACTIVE/STOPPING, stale callback/marker replacement, новый transport до/после READY, legacy empty marker и ошибочный marker, две нормальные последовательные сессии, отказ нового OPEN без retry, новый Ring/handoff, watchdog 120 s diagnostic-only, реальные release/loss и неизменные 600/60 s limits. Не считать local recovery доказательством physical remote release.
 
+## P136 rotation regression
+Idle rotation, active preview with real teardown, call without media, foreign release, queued ACK and bounded abnormal expiry with active attached reservation. Verify native harness on generated source, preserve existing protocol tests and 600/60 s media limits. Physical behavior across the extended registration interval remains a separate evidence item.
+
 ## Проверки
 Прочитать актуальную [.dev/hermes-dev.yaml](../../.dev/hermes-dev.yaml), workflows и effective branch policy. На срезе семь base-owned commands: pytest tests/miniapp (Python 3.12), compileall miniapp/tests, node --check host.js, webcodecs.js, vendor/hls.min.js, comelit-card.js, sh safety-poc/scripts/dev_v2_offline_safety.sh; git diff --check дополнительно. Проверить реальные browser suites tests/miniapp/viewer.browser.cjs и webcodecs.browser.cjs по существующему CI, не подменять node --check; #348 фиксирует gap Native VERIFY. Не ослаблять policy для зелёного статуса. Для changed native inputs — штатная build recipe и full native regression; при неизменных inputs не пересобирать без причины.
 

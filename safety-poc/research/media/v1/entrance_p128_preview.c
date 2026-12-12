@@ -1390,9 +1390,73 @@ p128_control_init(void)
     }
 }
 
+
+/* The original 3300 s cycle is a local scheduling boundary, not a call
+ * terminal. Drain already admitted work on the existing tick, for a
+ * single bounded interval. A deadline must never certify remote release. */
+#define P136_ROTATION_GRACE_SECONDS 660
+static gint64 p136_rotation_deadline;
+
+static gboolean
+p136_rotation_busy(void)
+{
+    /* A call without video is still a call. A missing/mismatched receive
+     * tracker for an adopted generation is conservatively nonterminal. */
+    gboolean call_unreleased = g_r35_session.call_generation &&
+        (p134_current.generation != g_r35_session.call_generation ||
+         !p134_current.release_seen);
+    return call_unreleased || r35_call_ready(&g_r35_session) ||
+        p128_reserved || p128_attached_generation ||
+        preview.stage != PREVIEW_IDLE || p12_tx_pending ||
+        g_r54_tx_state != R54_TX_STATE_IDLE ||
+        p134_current.pending_count || p134_current.empty_pending ||
+        v4_door_stage != V4_DOOR_IDLE || v4_door_signal_pending;
+}
+
+/* Return TRUE if the historical idle-timeout branch must not run. */
+static gboolean
+p136_rotation_wait(void)
+{
+    if (!p136_rotation_busy()) {
+        if (p136_rotation_deadline)
+            printf("P136_LISTENER_ROTATION=DRAINED\n");
+        p136_rotation_deadline = 0;
+        return FALSE;
+    }
+    gint64 now = g_get_monotonic_time();
+    if (!p136_rotation_deadline) {
+        p136_rotation_deadline = now +
+            (gint64)P136_ROTATION_GRACE_SECONDS * G_USEC_PER_SEC;
+        printf("P136_LISTENER_ROTATION=DEFERRED\n");
+        fflush(stdout);
+    } else if (now >= p136_rotation_deadline) {
+        /* Leave ownership/marker untouched. This is abnormal transport
+         * loss, not a successful STOP, CLOSE or attributed call release. */
+        p136_rotation_deadline = 0;
+        printf("P136_LISTENER_ROTATION=BOUND_EXPIRED\n");
+        fflush(stdout);
+        failed = TRUE;
+        if (loop)
+            g_main_loop_quit(loop);
+    }
+    return TRUE;
+}
+
+static gboolean
+p136_rotation_poll(void)
+{
+    if (!p136_rotation_deadline ||
+        (g_get_monotonic_time() < p136_rotation_deadline && p136_rotation_busy()))
+        return FALSE;
+    (void)absolute_timeout_cb(NULL);
+    return TRUE;
+}
+
 static void
 p128_tick(void)
 {
+    if (p136_rotation_poll())
+        return;
     p128_read_commands();
     gint64 now = g_get_monotonic_time();
     gboolean refresh_unconfirmed =
@@ -1409,4 +1473,5 @@ p128_tick(void)
     p134_drive_ack();
     p128_drive_attached_stop();
     preview_drive();
+    (void)p136_rotation_poll();
 }

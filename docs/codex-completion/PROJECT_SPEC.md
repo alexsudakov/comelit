@@ -14,6 +14,8 @@ P128 ввёл единый persistent PseudoTCP/CTPP runtime с preview и attac
 - Вызов, recording, snapshot, viewer и native media имеют разные lifecycle. Closing viewer, Ignore, окончание записи и локальные таймеры не завершают вызов. Watchdog 120 s диагностический: не завершает активный call, handoff или media. ringing→idle требует backend remote-release evidence; abnormal failures могут перейти в error.
 - Не выводить физическую call identity из frame SHA, event_id, времени, opaque field или generation. Использовать только доказанную transaction attribution; при неоднозначности fail-closed. Не требовать непрерывности старого RTP при новом вызове, но сохранять корректную доставку Ring и безопасный переход владельца.
 
+- P136 listener rotation: 3300 s остаётся плановой локальной границей. При активном call, media owner, незавершённых scoped ACK или Door write ротация откладывается до безопасного завершения на существующем native tick, максимум на 660 s от первого достижения границы. Истечение отсрочки — abnormal transport failure, не remote release. Не очищать reservation и не синтезировать call idle; 600 s media cap и 60 s warm lease не продлеваются. 660 s — локальный operational bound, не доказанное ограничение протокола.
+
 ## Media
 - camera.comelit_entrance открывается только явным действием или легитимным входящим Ring, не thumbnail, entity picture, preload или HA startup.
 - Не более одного upstream media owner, совместное использование существующего inbound media для viewer/snapshot/recording без второго подключения. Attached viewer join-only, не инициирует attached channel из idle.

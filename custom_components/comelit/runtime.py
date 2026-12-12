@@ -2688,6 +2688,16 @@ class ComelitRingRuntime:
                 _LOGGER.warning("Comelit native admission: %s", line)
                 continue
 
+            if line in {
+                "P136_LISTENER_ROTATION=DEFERRED",
+                "P136_LISTENER_ROTATION=DRAINED",
+            }:
+                _LOGGER.info("Comelit native listener: %s", line)
+                continue
+            if line == "P136_LISTENER_ROTATION=BOUND_EXPIRED":
+                _LOGGER.warning("Comelit native listener: %s", line)
+                continue
+
             if line == "V4_RING_LISTENER_READY=true":
                 self._listener_ready.set()
                 _LOGGER.info(

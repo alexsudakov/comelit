@@ -494,12 +494,80 @@ p135_check_negative_recovery(void)
     p135_wait_child(child);
 }
 
+
+static void
+p136_check_rotation(void)
+{
+    /* Idle cycle retains historical normal completion. */
+    assert(!p136_rotation_busy());
+    assert(absolute_timeout_cb(NULL) == G_SOURCE_REMOVE);
+    assert(!failed && !p136_rotation_deadline);
+
+    /* A live preview drains via real existing protocol harness steps. */
+    guint16 channel = open_preview("open 1\n");
+    assert(p136_rotation_busy() && p128_reserved);
+    assert(absolute_timeout_cb(NULL) == G_SOURCE_REMOVE);
+    gint64 deadline = p136_rotation_deadline;
+    assert(deadline == time_us + (gint64)P136_ROTATION_GRACE_SECONDS * G_USEC_PER_SEC);
+    assert(!p136_rotation_poll() && p136_rotation_deadline == deadline);
+    command("stop 1\n");
+    check_preview_close(channel);
+    tick();
+    assert(preview.release_sent && p136_rotation_deadline == deadline);
+    peer_ctp(0, preview.ack, preview.release_ack, NULL, 0);
+    tick();
+    rtpc_response(4, channel);
+    assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+    assert(p136_rotation_poll() && !failed && !p136_rotation_deadline);
+
+    /* CALL_INIT with no attached media must still defer. A foreign FIN
+     * must not release this call. A local ACK blocked in the single writer
+     * must finish before the listener is allowed to rotate. */
+    const guint8 release[2] = {0, 0x0e};
+    incoming_ring(0x4300, 0);
+    assert(g_r35_session.call_generation == 1 && !p128_attached_generation);
+    assert(p136_rotation_busy());
+    assert(absolute_timeout_cb(NULL) == G_SOURCE_REMOVE);
+    deadline = p136_rotation_deadline;
+    peer_message(0x4301, R37_CTP_FLAG_FIN,
+        (guint8)g_r35_session.call_ack, 0, release, sizeof(release));
+    assert(!p136_rotation_poll() && p136_rotation_deadline == deadline);
+    block_write = TRUE;
+    peer_message(0x4300, R37_CTP_FLAG_FIN,
+        (guint8)g_r35_session.call_ack, (guint8)g_r35_session.call_sequence,
+        release, sizeof(release));
+    assert(p134_current.release_seen && p12_tx_pending);
+    assert(!p136_rotation_poll() && p136_rotation_deadline == deadline);
+    block_write = FALSE;
+    assert(p12_flush_tx());
+    assert(p136_rotation_poll() && !failed && !p136_rotation_deadline);
+
+    /* A call with attached media at the absolute rotation bound is an
+     * abnormal exit. Do not send a retry, clear the marker, or claim release. */
+    incoming_ring(0x4302, 0);
+    incoming_capabilities(0x4302);
+    assert(p128_attached_generation == 2 && p128_reserved);
+    assert(absolute_timeout_cb(NULL) == G_SOURCE_REMOVE);
+    deadline = p136_rotation_deadline;
+    guint before = sends;
+    time_us = deadline - 1;
+    assert(!p136_rotation_poll() && p136_rotation_deadline == deadline);
+    assert(!failed && p128_reserved && sends == before);
+    time_us = deadline;
+    p128_tick();
+    assert(failed && !p136_rotation_deadline);
+    assert(p128_attached_generation == 2 && p128_reserved &&
+        access(p128_marker, F_OK) == 0 && !p134_current.release_seen);
+    assert(sends == before);
+    printf("P136_NATIVE_ROTATION=PASS\n");
+}
+
 int
 main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 &&
         (strcmp(argv[1], "attached") == 0 || strcmp(argv[1], "reconnect") == 0 ||
-         strcmp(argv[1], "normal-close") == 0)));
+         strcmp(argv[1], "normal-close") == 0 || strcmp(argv[1], "rotation") == 0)));
     int pipe_ends[2];
     assert(pipe(pipe_ends) == 0);
     if (pipe_ends[0] != STDIN_FILENO) {
@@ -535,6 +603,11 @@ main(int argc, char **argv)
     v4_listener_ready = TRUE;
     v4_ctpp_channel_id = 77;
     p12_stage = P12_STAGE_V4_LISTEN_RING;
+
+    if (argc == 2 && strcmp(argv[1], "rotation") == 0) {
+        p136_check_rotation();
+        return 0;
+    }
 
     if (argc == 2 && strcmp(argv[1], "normal-close") == 0) {
         for (unsigned attempt = 1; attempt <= 2; ++attempt) {
