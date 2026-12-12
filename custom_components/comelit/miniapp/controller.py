@@ -684,28 +684,19 @@ class ComelitMiniAppController:
         except asyncio.CancelledError:
             raise
 
-        request_stop = False
         async with self._attached_viewer_lock:
             key = (token, viewer_id)
             lease = self._attached_viewers.get(key)
             if lease is None or lease.expires_at != expires_at:
                 return
             self._attached_viewers.pop(key, None)
-            request_stop = not self._attached_viewers
             viewer_count = len(self._attached_viewers)
-            resource = self._miniapp_attached_resource
             await self._release_miniapp_attached_resource_locked()
 
         _LOGGER.info(
             "Comelit attached_viewer_expired viewer_count=%s",
             viewer_count,
         )
-        if request_stop:
-            await self._request_attached_ring_stop(
-                "viewer_lease_expired",
-                viewer_count=viewer_count,
-                event_id=resource.ring_event_id if resource is not None else None,
-            )
 
     def _create_attached_viewer_expiry_task(
         self,
@@ -756,9 +747,7 @@ class ComelitMiniAppController:
             loop_now + session_remaining,
             loop_now + ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS,
         )
-        request_stop = False
         viewer_count = 0
-        resource = None
 
         async with self._attached_viewer_lock:
             if action in {"open", "heartbeat"}:
@@ -768,6 +757,10 @@ class ComelitMiniAppController:
                 ):
                     raise MiniAppOperationError("attached_media_not_active")
             existing = self._attached_viewers.pop(key, None)
+            # A delayed heartbeat must not resurrect a closed/expired viewer.
+            # Only an explicit OPEN may create a new viewer lease.
+            if action == "heartbeat" and existing is None:
+                raise MiniAppOperationError("attached_viewer_not_open")
             heartbeat_logged = bool(existing.heartbeat_logged) if existing else False
             if existing is not None:
                 existing.task.cancel()
@@ -795,9 +788,7 @@ class ComelitMiniAppController:
                 viewer_count = len(self._attached_viewers)
             else:
                 viewer_count = len(self._attached_viewers)
-                request_stop = existing is not None and viewer_count == 0
                 if existing is not None:
-                    resource = self._miniapp_attached_resource
                     await self._release_miniapp_attached_resource_locked()
 
         if action == "open":
@@ -808,13 +799,6 @@ class ComelitMiniAppController:
             _LOGGER.info(
                 "Comelit attached_viewer_heartbeat viewer_count=%s",
                 viewer_count,
-            )
-
-        if request_stop:
-            await self._request_attached_ring_stop(
-                "viewer_closed",
-                viewer_count=viewer_count,
-                event_id=resource.ring_event_id if resource is not None else None,
             )
 
         return {

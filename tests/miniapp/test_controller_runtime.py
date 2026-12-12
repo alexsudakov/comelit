@@ -3462,7 +3462,7 @@ def _install_attached_ring_coordinator(
     return coordinator
 
 
-def test_attached_viewer_open_and_explicit_close_requests_ring_stop_once():
+def test_attached_viewer_close_and_explicit_reopen_preserve_ring_owner():
     controller, hass = _controller(surveillance_label="Outside")
     coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
     token, session = controller.sessions.create(424242, 12345678)
@@ -3489,13 +3489,28 @@ def test_attached_viewer_open_and_explicit_close_requests_ring_stop_once():
             viewer_id="viewer_001",
         )
         assert duplicate["viewer_count"] == 0
+        assert coordinator.attached_session.active
+        assert coordinator.attached_transport.stop_calls == 0
+        with pytest.raises(controller_mod.MiniAppOperationError, match="attached_viewer_not_open"):
+            await controller.async_attached_viewer_event(
+                token, session, action="heartbeat", viewer_id="viewer_001"
+            )
+        reopened = await controller.async_attached_viewer_event(
+            token, session, action="open", viewer_id="viewer_002"
+        )
+        assert reopened["viewer_count"] == 1
+        assert coordinator.attached_transport.stop_calls == 0
+        await controller.async_attached_viewer_event(
+            token, session, action="close", viewer_id="viewer_002"
+        )
+        assert controller._miniapp_attached_resource is None
         await controller.async_close_attached_viewers_for_shutdown()
 
     asyncio.run(run())
-    assert coordinator.requests == ["viewer_closed"]
+    assert coordinator.requests == []
 
 
-def test_attached_viewer_expiry_requests_single_teardown(monkeypatch):
+def test_attached_viewer_expiry_releases_viewer_not_ring(monkeypatch):
     controller, hass = _controller(surveillance_label="Outside")
     coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
     token, session = controller.sessions.create(424242, 12345678)
@@ -3508,10 +3523,10 @@ def test_attached_viewer_expiry_requests_single_teardown(monkeypatch):
             action="open",
             viewer_id="viewer_002",
         )
-        await asyncio.wait_for(_wait_for(lambda: coordinator.requests), timeout=1)
+        await asyncio.wait_for(_wait_for(lambda: not controller._attached_viewers and controller._miniapp_attached_resource is None), timeout=1)
 
     asyncio.run(run())
-    assert coordinator.requests == ["viewer_lease_expired"]
+    assert coordinator.requests == []
 
 
 @pytest.mark.parametrize("next_ring_during_cleanup", [False, True])
@@ -3555,7 +3570,7 @@ def test_attached_viewer_heartbeats_keep_lease_alive_until_close(
         )
 
     asyncio.run(run())
-    assert coordinator.requests == ([] if next_ring_during_cleanup else ["viewer_closed"])
+    assert coordinator.requests == []
 
 
 def test_attached_viewer_last_close_stopped_transport_deactivate_is_best_effort(
@@ -3587,7 +3602,7 @@ def test_attached_viewer_last_close_stopped_transport_deactivate_is_best_effort(
 
     asyncio.run(run())
 
-    assert coordinator.requests == ["viewer_closed"]
+    assert coordinator.requests == []
     assert (
         coordinator.attached_session._transport.deactivate_miniapp_output_calls
         == 1
@@ -3622,7 +3637,7 @@ def test_attached_viewer_two_viewers_release_last_only():
         )
 
     asyncio.run(run())
-    assert coordinator.requests == ["viewer_closed"]
+    assert coordinator.requests == []
 
 
 def test_attached_viewer_http_view_does_not_bypass_coordinator():
@@ -3665,7 +3680,7 @@ def test_attached_viewer_endpoint_uses_session_and_is_idempotent():
         assert response.status == 200
 
     asyncio.run(run())
-    assert coordinator.requests == ["viewer_closed"]
+    assert coordinator.requests == []
 
 
 def test_attached_viewer_cleanup_never_invokes_door_gate_or_retry(monkeypatch):
@@ -3695,7 +3710,8 @@ def test_attached_viewer_cleanup_never_invokes_door_gate_or_retry(monkeypatch):
         await controller.async_attached_viewer_event(
             token, session, action="close", viewer_id="viewer_door1"
         )
-        await _wait_for(lambda: coordinator.requests == ["viewer_closed"])
+        assert controller._miniapp_attached_resource is None
+        assert coordinator.requests == []
 
         await controller.async_attached_viewer_event(
             token, session, action="open", viewer_id="viewer_door2"
@@ -3715,7 +3731,7 @@ def test_attached_viewer_cleanup_never_invokes_door_gate_or_retry(monkeypatch):
 
     asyncio.run(run())
 
-    assert coordinator.requests == ["viewer_closed", "viewer_lease_expired"]
+    assert coordinator.requests == []
     assert door_invocations == 0
     assert gate_invocations == 0
     assert automatic_door_retry is False
@@ -3770,7 +3786,7 @@ def test_attached_viewer_shutdown_clears_leases_tasks_and_is_idempotent(monkeypa
         await controller.async_close_attached_viewers_for_shutdown()
 
     asyncio.run(run_close_path())
-    assert coordinator.requests == ["viewer_closed"]
+    assert coordinator.requests == []
 
     controller, hass = _controller(surveillance_label="Outside")
     coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
@@ -3795,7 +3811,7 @@ def test_attached_viewer_shutdown_clears_leases_tasks_and_is_idempotent(monkeypa
         await controller.async_close_attached_viewers_for_shutdown()
 
     asyncio.run(run_expiry_path())
-    assert coordinator.requests == ["viewer_lease_expired"]
+    assert coordinator.requests == []
 
 
 def test_attached_viewer_endpoint_reports_lease_constants():
@@ -3885,7 +3901,7 @@ def test_attached_viewer_heartbeat_and_silent_expiry_use_server_clock(monkeypatc
 
     asyncio.run(run())
     assert sleep_delays == pytest.approx([15], abs=0.1)
-    assert coordinator.requests == ["viewer_lease_expired"]
+    assert coordinator.requests == []
 
 
 def test_attached_viewer_session_expiry_bounds_lease_and_rejects_heartbeat(monkeypatch):
@@ -3950,10 +3966,10 @@ def test_attached_viewer_session_expiry_bounds_lease_and_rejects_heartbeat(monke
 
     asyncio.run(run())
     assert sleep_delays == pytest.approx([3], abs=0.1)
-    assert coordinator.requests == ["viewer_lease_expired"]
+    assert coordinator.requests == []
 
 
-def test_attached_viewer_stop_marker_includes_requested_result(caplog):
+def test_attached_viewer_close_does_not_log_ring_stop(caplog):
     controller, hass = _controller(surveillance_label="Outside")
     _install_attached_ring_coordinator(hass, requested=False, inbound_call=True)
     token, session = controller.sessions.create(424242, 12345678)
@@ -3972,14 +3988,9 @@ def test_attached_viewer_stop_marker_includes_requested_result(caplog):
 
     asyncio.run(run())
     messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        message.startswith(
-            "Comelit ring_media_stop_requested reason=viewer_closed "
-            "viewer_count=0 elapsed_ms="
-        )
-        and message.endswith(" requested=False")
-        for message in messages
-    )
+    assert any("Comelit attached_viewer_close viewer_count=0" in message
+               for message in messages)
+    assert not any("ring_media_stop_requested" in message for message in messages)
     assert not any("ring_media_stop_completed" in message for message in messages)
 
 
@@ -4847,6 +4858,21 @@ def test_attached_ring_close_preserves_camera_view_then_stops_once(tmp_path):
         await controller.async_attached_viewer_event(
             token, miniapp_session, action="close", viewer_id="viewer_full1"
         )
+        assert coordinator.running
+        assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
+        assert transport.stop_calls == 0
+        await controller.async_attached_viewer_event(
+            token, miniapp_session, action="open", viewer_id="viewer_full2"
+        )
+        assert session.status()["leases"] == {
+            "ring_media": 1, "camera_view": 1, "miniapp_attached_view": 1
+        }
+        await controller.async_attached_viewer_event(
+            token, miniapp_session, action="close", viewer_id="viewer_full2"
+        )
+        assert coordinator.running and transport.stop_calls == 0
+        # Stop the coordinator explicitly, independently of the viewer.
+        assert await coordinator.async_request_stop("shutdown")
         await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
 
     asyncio.run(run())
@@ -4890,6 +4916,11 @@ def test_attached_miniapp_close_preserves_concurrent_camera_view_acquire(tmp_pat
         )
         await camera._async_acquire_camera_view_media()
         await close_task
+        assert coordinator.running
+        assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
+        assert transport.stop_calls == 0
+        # Stop the coordinator explicitly, independently of the viewer.
+        assert await coordinator.async_request_stop("shutdown")
         await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
         assert session.status()["leases"] == {"camera_view": 1}
         assert transport.stop_calls == 0
@@ -4957,6 +4988,11 @@ def test_attached_ring_lease_expiry_preserves_camera_view_and_stops_once(
             lease.expires_at,
         )
         monkeypatch.setattr(controller_mod.asyncio, "sleep", original_sleep)
+        assert coordinator.running
+        assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
+        assert transport.stop_calls == 0
+        # Stop the coordinator explicitly, independently of the viewer.
+        assert await coordinator.async_request_stop("shutdown")
         await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
 
     asyncio.run(run())
@@ -4991,6 +5027,11 @@ def test_attached_ring_close_defers_camera_view_release_for_other_provider_consu
         await controller.async_attached_viewer_event(
             token, miniapp_session, action="close", viewer_id="viewer_multi"
         )
+        assert coordinator.running
+        assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
+        assert transport.stop_calls == 0
+        # Stop the coordinator explicitly, independently of the viewer.
+        assert await coordinator.async_request_stop("shutdown")
         await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
         assert session.status()["leases"] == {"camera_view": 1}
         assert session.status()["active"] is True
@@ -5020,6 +5061,11 @@ def test_attached_ring_reopen_after_teardown_fails_closed_with_exact_reason(tmp_
         await controller.async_attached_viewer_event(
             token, miniapp_session, action="close", viewer_id="viewer_reopen"
         )
+        assert coordinator.running
+        assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
+        assert transport.stop_calls == 0
+        # Stop the coordinator explicitly, independently of the viewer.
+        assert await coordinator.async_request_stop("shutdown")
         await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
         assert session.status()["leases"] == {"camera_view": 1}
         await camera._async_release_camera_view_media()

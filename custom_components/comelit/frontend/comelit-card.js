@@ -389,13 +389,14 @@ class ComelitCard extends HTMLElement {
 
     this._focusedCallEventId = call.eventId;
     this._activeTab = "intercom";
+    // A new authoritative Ring ends the previous viewing intent, even on
+    // the same panel. Do not mount HLS or another viewer automatically.
+    this._intercomViewerOpen = false;
+    this._intercomViewerMode = "webcodecs";
+    this._intercomViewerFallbackReason = undefined;
+    this._intercomEndedReason = undefined;
+    this._forceFullRender = true;
     if (call.panel === "entrance" || call.panel === "gate") {
-      if (this._selectedIntercomPanel !== call.panel) {
-        this._intercomViewerOpen = false;
-        this._intercomViewerMode = "webcodecs";
-        this._intercomViewerFallbackReason = undefined;
-        this._intercomEndedReason = undefined;
-      }
       this._selectedIntercomPanel = call.panel;
     }
     return true;
@@ -932,7 +933,23 @@ class ComelitCard extends HTMLElement {
     if (phase === "error") {
       channelState = "error";
     } else if (confirmedIdle) {
-      channelState = "idle";
+      // The on-demand manager being idle is not sufficient during a call.
+      // Only a positively reported live attached source permits a join.
+      // The backend still rechecks native ownership when OPEN is requested.
+      const call = model.callState?.state;
+      const callAttrs = call?.attributes || {};
+      if (call?.state === "idle" && callAttrs.media_attached === false) {
+        channelState = "idle";
+      } else if (
+        call?.state === "ringing" &&
+        callAttrs.panel === "entrance" &&
+        typeof callAttrs.event_id === "string" &&
+        callAttrs.event_id.length > 0
+      ) {
+        channelState = callAttrs.media_attached === true ? "attached" : "waiting";
+      } else if (call?.state === "error") {
+        channelState = "error";
+      }
     } else if (
       ["starting", "active", "stopping"].includes(phase) ||
       attributes.media_active === true
@@ -954,7 +971,7 @@ class ComelitCard extends HTMLElement {
     const camera = this._cameraPresentation(model);
     const ownsViewer =
       this._intercomViewerMode !== "ended" && this._intercomViewerOpen;
-    return camera.channelState !== "idle" && !ownsViewer;
+    return !["idle", "attached"].includes(camera.channelState) && !ownsViewer;
   }
 
   _intercomChannelBusyLabel(model) {
@@ -967,6 +984,9 @@ class ComelitCard extends HTMLElement {
     }
     if (camera.channelState === "unknown") {
       return "Состояние канала неизвестно";
+    }
+    if (camera.channelState === "waiting") {
+      return "Видео вызова пока недоступно";
     }
     return "Освобождение канала…";
   }
@@ -1565,12 +1585,14 @@ class ComelitCard extends HTMLElement {
     if (!currentTarget) {
       return;
     }
-    // The device stopped the preview because of the incoming call. Explain it
-    // and stay idle: no fallback and no new media session are started.
-    this._intercomViewerMode = "ended";
-    this._intercomEndedReason = "call_handoff";
-    this._intercomViewerElement = undefined;
-    currentTarget.innerHTML = this._intercomEndedNotice();
+    // The native handoff ended the old source. Close the old viewing intent
+    // even if the authoritative Ring state update has not arrived yet.
+    this._intercomViewerOpen = false;
+    this._intercomViewerMode = "webcodecs";
+    this._intercomViewerFallbackReason = undefined;
+    this._intercomEndedReason = undefined;
+    this._forceFullRender = true;
+    this._render();
   }
 
   _showIntercomChannelBusy(generation) {

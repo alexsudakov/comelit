@@ -169,6 +169,10 @@ async function main() {
             state: "idle",
             attributes: { friendly_name: "Двор" },
           },
+          "sensor.comelit_call_state": {
+            state: "idle",
+            attributes: {media_attached: false},
+          },
           "camera.comelit_entrance": {
             state: "idle",
             // The integration publishes the media-manager state on every write;
@@ -184,6 +188,12 @@ async function main() {
         callWS: async (message) => {
           if (message?.type === "config/entity_registry/list") {
             return [
+              {
+                entity_id: "sensor.comelit_call_state",
+                platform: "comelit",
+                unique_id: "comelit_call_state",
+                labels: [],
+              },
               {
                 entity_id: "camera.comelit_entrance",
                 platform: "comelit",
@@ -997,6 +1007,77 @@ async function main() {
       }),
       "camera.parking_6048",
     );
+
+
+    // P136: a real shared-card state update closes the old viewer on a new
+    // Ring, never mounts a fallback automatically, and permits exactly one
+    // explicit attached join. Repeated state updates preserve that viewer.
+    const beforeRing = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.setConfig({
+        default_tab: "intercom",
+        webcodecs: {intercom_primary: true, surveillance_primary: true},
+        surveillance: {include: ["camera.parking_6048", "camera.dvor_1"]},
+      });
+      const base = window.__webcodecs.sockets.length;
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+      return base;
+    });
+    await page.waitForFunction(base => window.__webcodecs.sockets.length === base + 1, beforeRing);
+    await page.waitForFunction(base => window.__webcodecs.sockets[base].sent.length === 1, beforeRing);
+    const handoff = await page.evaluate(base => {
+      const card = document.getElementById("card");
+      const oldViewer = card._intercomViewerElement;
+      const legacy = window.__webcodecs.legacyMounts;
+      const update = (attached) => {
+        card.hass = {...card._hass, states: {...card._hass.states,
+          "sensor.comelit_call_state": {
+            state: "ringing", attributes: {
+              panel: "entrance", event_id: "p136-synthetic-ring",
+              media_attached: attached,
+            },
+          },
+        }};
+      };
+      update(false);
+      const waiting = card.shadowRoot.querySelector("[data-intercom-camera-toggle]").disabled;
+      // Simulate a delayed event from the already-disconnected old viewer.
+      oldViewer.dispatchEvent(new CustomEvent("comelit-webcodecs-terminal", {
+        detail: {reason: "source_open_failed"},
+      }));
+      update(true);
+      const button = card.shadowRoot.querySelector("[data-intercom-camera-toggle]");
+      const result = {
+        waiting,
+        open: card._intercomViewerOpen,
+        oldClosed: window.__webcodecs.sockets[base].readyState === WebSocket.CLOSED,
+        buttonEnabled: !button.disabled,
+        buttonText: button.textContent.trim(),
+        sockets: window.__webcodecs.sockets.length,
+        legacyUnchanged: window.__webcodecs.legacyMounts === legacy,
+      };
+      button.click();
+      window.__p136RepeatState = () => update(true);
+      return result;
+    }, beforeRing);
+    assert.deepEqual(handoff, {
+      waiting: true, open: false, oldClosed: true, buttonEnabled: true,
+      buttonText: "Показать камеру", sockets: beforeRing + 1, legacyUnchanged: true,
+    });
+    await page.waitForFunction(base => window.__webcodecs.sockets.length === base + 2, beforeRing);
+    await page.waitForFunction(base => window.__webcodecs.sockets[base + 1].sent.length === 1, beforeRing);
+    assert.equal(await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const viewer = card._intercomViewerElement;
+      window.__p136RepeatState();
+      return card._intercomViewerOpen && viewer === card._intercomViewerElement && viewer.isConnected;
+    }), true);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), beforeRing + 2);
+    await page.evaluate(() => {
+      document.getElementById("card").shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+    });
+    await page.waitForFunction(base => window.__webcodecs.sockets[base + 1].readyState === WebSocket.CLOSED, beforeRing);
+    console.log("P136_RING_EXPLICIT_REOPEN_BROWSER=PASS");
 
     console.log("webcodecs mock canary: PASS");
   } finally {
