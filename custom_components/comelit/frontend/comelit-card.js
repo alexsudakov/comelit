@@ -948,7 +948,13 @@ class ComelitCard extends HTMLElement {
       ) {
         channelState = callAttrs.media_attached === true ? "attached" : "waiting";
       } else if (call?.state === "error") {
-        channelState = "error";
+        // This is a local admission permit only. Keep the authoritative call
+        // error and its identity visible; never synthesize idle or release.
+        const recovered = attributes.media_recovery_admitted === true &&
+          callAttrs.media_attached === false &&
+          ["entrance", "gate"].includes(callAttrs.panel) &&
+          typeof callAttrs.event_id === "string" && callAttrs.event_id.length > 0;
+        channelState = recovered ? "idle" : "error";
       }
     } else if (
       ["starting", "active", "stopping"].includes(phase) ||

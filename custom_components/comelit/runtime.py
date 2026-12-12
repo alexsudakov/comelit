@@ -850,6 +850,9 @@ class ComelitRingRuntime:
         self._media_diagnostics = MediaCallDiagnostics()
         self._status_listeners: set[Callable[[], None]] = set()
         self._call_state = ComelitCallStateTracker()
+        # Exact child that emitted the unresolved attributed call. Retain
+        # through reconnect/stop; never infer a remote terminal from exit.
+        self._call_transport_process: asyncio.subprocess.Process | None = None
         self._call_state_timeout_task: asyncio.Task[None] | None = None
         self._shadow_hook = RingShadowHook(ring_shadow, SHADOW_OWNER_LISTENER)
         self._ring_probe_disclosure = RingProbeDisclosure(RING_PROBE_OWNER_LISTENER)
@@ -1841,7 +1844,7 @@ class ComelitRingRuntime:
         self._last_error = None
         self._media_diagnostics.reset()
         self._cancel_call_state_timeout()
-        self._call_state_tracker().reset()
+        self._call_state_tracker().fail_active("listener_stopped_during_call")
         self._notify_status()
         self._shadow_hook.note_state("listener_start")
         self._task = self._entry.async_create_background_task(
@@ -2007,12 +2010,60 @@ class ComelitRingRuntime:
             # Missing/out-of-order evidence cannot be repaired by a repeat READY.
             self._preview_admission_proof = (process, "blocked")
 
+    @property
+    def call_recovery_required(self) -> bool:
+        return self._call_state_tracker().state == "error"
+
+    @property
+    def call_recovery_admission_confirmed(self) -> bool:
+        """Local admission after an unresolved call's exact transport died."""
+        if not self.call_recovery_required:
+            return False
+        old = getattr(self, "_call_transport_process", None)
+        process = self._process
+        if (
+            old is None or process is None or old is process
+            or getattr(old, "returncode", None) is None
+            or not self._preview_control_ready(process)
+        ):
+            return False
+        proof = getattr(self, "_preview_admission_proof", None)
+        if proof is None or proof[0] is not process or proof[1] != "ready":
+            return False
+        attached = self.attached_media_owner
+        if self.attached_media_busy or (
+            attached is not None and not attached.released and (
+                attached.process is process or attached.process.returncode is None
+                or not attached.finished.is_set()
+            )
+        ):
+            return False
+        preview = self._preview_owner
+        return (
+            preview is None or preview.released
+            or self.preview_local_recovery_confirmed(preview)
+        )
+
+    @property
+    def call_active(self) -> bool:
+        return self._call_state_tracker().active
+
+    @property
+    def ordinary_preview_blocked(self) -> bool:
+        # A fresh attributed Ring revokes ordinary OPEN. Existing attached
+        # consumers use their join-only path, not this new native reservation.
+        return self.call_active or (
+            self.call_recovery_required and not self.call_recovery_admission_confirmed
+        )
+
     def request_preview(self, progress: Callable[[str], None]) -> NativeMediaReservation:
         process = self._process
         if (
             process is None or not self._preview_control_ready(process)
         ):
             raise ComelitRingRuntimeError("listener_preview_not_ready")
+        if self.ordinary_preview_blocked:
+            raise ComelitRingRuntimeError("call_preview_admission_blocked")
         current = self._preview_owner
         if current is not None and not current.released:
             if not self.preview_local_recovery_confirmed(current):
@@ -2218,7 +2269,10 @@ class ComelitRingRuntime:
                 owner.progress(line)
 
     async def async_stop(self) -> None:
+        recovery_was_admitted = self.call_recovery_admission_confirmed
         self._stopping = True
+        if recovery_was_admitted:
+            self._notify_status()
         self._shadow_hook.note_state("listener_stop")
         self._cancel_call_state_timeout()
         process = self._process
@@ -2260,7 +2314,7 @@ class ComelitRingRuntime:
         self._attached_media_open.clear()
         self._attached_call_handoff = False
         self._attached_media_closed.clear()
-        self._call_state_tracker().reset()
+        self._call_state_tracker().fail_active("listener_stopped_during_call")
         self._notify_status()
         await self._hass.async_add_executor_job(_remove_door_target)
         await self._hass.async_add_executor_job(_remove_helper_secret)
@@ -2503,8 +2557,7 @@ class ComelitRingRuntime:
         finally:
             self._cancel_call_state_timeout()
             if (
-                not self._stopping
-                and self._last_error is None
+                self._last_error is None
                 and self._call_state_tracker().fail_active("listener_stopped_during_call")
             ):
                 self._notify_status()
@@ -2714,11 +2767,14 @@ class ComelitRingRuntime:
             self._record_post_call_transport_marker(line)
             if (
                 scoped_ring and dispatched_generation
+                and current_process is process
+                and getattr(self, "_call_transport_process", None) is process
                 and line == f"P128_CALL_RELEASED={dispatched_generation}"
             ):
                 pending_ring = None
                 self._cancel_call_state_timeout()
                 if self._call_state_tracker().remote_release():
+                    self._call_transport_process = None
                     self._attached_call_handoff = True
                     self._notify_status()
             elif (
@@ -2914,6 +2970,11 @@ class ComelitRingRuntime:
             if ring is None or (scoped_ring and ring_generation <= dispatched_generation):
                 continue
             event = ring.as_dict()
+            # Record actual child identity before publishing the call state.
+            # Unscoped/unknown ownership is deliberately not recovery proof.
+            self._call_transport_process = (
+                process if scoped_ring and current_process is process else None
+            )
             emitted = await self._async_emit_ring_event(event)
             if scoped_ring:
                 dispatched_generation = ring_generation

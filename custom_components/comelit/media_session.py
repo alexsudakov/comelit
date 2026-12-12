@@ -280,6 +280,20 @@ class ComelitMediaSessionManager:
         )
 
     @property
+    def call_recovery_admission_confirmed(self) -> bool:
+        """Projected permit for a new explicit OPEN, not call termination."""
+        return (
+            not self._requires_listener_pause and not self._shutdown_requested
+            and self.phase == MEDIA_PHASE_INACTIVE and not self._transport.active
+            and self._stop_task is None
+            and not getattr(self._listener, "attached_media_busy", False)
+            and all(task is None or task.done() for task in (
+                self._expiry_task, self._watchdog_task, self._resume_task))
+            and (not self._leases or self.preview_recovery_confirmed)
+            and getattr(self._transport, "call_recovery_admission_confirmed", False) is True
+        )
+
+    @property
     def panel(self) -> str | None:
         return self._panel
 
@@ -386,6 +400,19 @@ class ComelitMediaSessionManager:
                 raise ComelitMediaSessionError("media_shutdown_in_progress")
             if getattr(self._listener, "attached_media_busy", False):
                 raise ComelitMediaSessionError("attached_inbound_media_busy")
+            if (
+                not self._requires_listener_pause and self._phase != MEDIA_PHASE_ACTIVE
+                and getattr(self._transport, "call_active", False) is True
+            ):
+                # Preserve the existing HA camera attached-claim race path:
+                # no fresh preview may compete with the newly attributed Ring.
+                raise ComelitMediaSessionError("attached_inbound_media_busy")
+            if (
+                not self._requires_listener_pause and self._phase != MEDIA_PHASE_ACTIVE
+                and getattr(self._transport, "call_recovery_required", False) is True
+                and not self.call_recovery_admission_confirmed
+            ):
+                raise ComelitMediaSessionError("call_preview_admission_blocked")
             if self._teardown_unconfirmed:
                 if not self.preview_recovery_confirmed:
                     raise ComelitMediaSessionError("media_teardown_unconfirmed")

@@ -359,6 +359,9 @@ class ComelitEntranceCamera(Camera):
         attrs = {
             "media_active": status["active"],
             "media_phase": status["phase"],
+            "media_recovery_admitted": getattr(
+                self._manager, "call_recovery_admission_confirmed", False
+            ) is True,
             "expires_at": status["expires_at"],
             "remaining_seconds": status["remaining_seconds"],
             "listener_paused": status["listener_paused"],

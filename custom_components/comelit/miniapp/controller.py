@@ -75,7 +75,9 @@ SAFE_STATE_ATTRIBUTES = frozenset(
 # App card path reports «Состояние канала неизвестно» and the camera cannot be
 # opened at all.  Scope is the entrance camera's registry identity
 # (platform == comelit AND unique_id): no other camera gains them.
-ENTRANCE_MEDIA_STATE_ATTRIBUTES = frozenset({"media_phase", "media_active"})
+ENTRANCE_MEDIA_STATE_ATTRIBUTES = frozenset({
+    "media_phase", "media_active", "media_recovery_admitted",
+})
 DOOR_UNIQUE_IDS = {
     DOOR_ENTRANCE: MAIN_ENTRANCE_UNIQUE_ID,
     DOOR_GATE: MAIN_GATE_UNIQUE_ID,

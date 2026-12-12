@@ -70,6 +70,7 @@ def _projection(camera_attributes, *, call_state="idle", call_attributes=None):
             "media_phase": "inactive",
             "media_active": False,
             "entity_picture": "/secret/path",
+            "media_recovery_admitted": True,
         },
     )
     # A foreign camera that reuses the entrance unique_id but not the platform:
@@ -88,6 +89,7 @@ def _projection(camera_attributes, *, call_state="idle", call_attributes=None):
             "friendly_name": "Spoof",
             "media_phase": "inactive",
             "media_active": False,
+            "media_recovery_admitted": True,
         },
     )
     token, session = controller.sessions.create(424242, 12345678, now=1_800_000_000)
@@ -248,3 +250,39 @@ def test_projected_call_state_controls_attached_join_without_auto_open(tmp_path)
         assert row["viewerOpen"] is False, row
     for name in set(rows) - {"attached"}:
         assert rows[name]["before"]["disabled"] is True, rows[name]
+
+def test_p136_b02_projection_requires_literal_scoped_admission(tmp_path):
+    error = {"panel": "entrance", "event_id": "evt-loss", "media_attached": False}
+    cases = [
+        _case("recovered", dict(_RELEASED, media_recovery_admitted=True),
+              call_state="error", call_attributes=error),
+        _case("missing", _RELEASED, call_state="error", call_attributes=error),
+    ]
+    for flag in (False, 1, "true", [], {}, None):
+        cases.append(_case("invalid-" + repr(flag),
+                           dict(_RELEASED, media_recovery_admitted=flag),
+                           call_state="error", call_attributes=error))
+    for label, attributes in (
+        ("attached", dict(error, media_attached=True)),
+        ("unknown-attached", dict(error, media_attached="false")),
+        ("unknown-event", dict(error, event_id="")),
+        ("unknown-panel", dict(error, panel=None)),
+    ):
+        cases.append(_case(label, dict(_RELEASED, media_recovery_admitted=True),
+                           call_state="error", call_attributes=attributes))
+    cases.append(_case("transition", dict(_RELEASED, media_phase="stopping",
+                                          media_recovery_admitted=True),
+                       call_state="error", call_attributes=error))
+    cases.append(_case("new-ring", dict(_RELEASED, media_recovery_admitted=True),
+                       call_state="ringing", call_attributes=error))
+    rows = {row["name"]: row for row in _run_card(cases, tmp_path)}
+    assert rows["recovered"]["before"]["disabled"] is False
+    for name, row in rows.items():
+        assert row["viewerOpen"] is False
+        assert row["after"] == row["before"]
+        if name != "recovered":
+            assert row["before"]["disabled"] is True, row
+    for case in cases:
+        for payload in (case["bootstrap"], case["state"]):
+            assert "media_recovery_admitted" not in payload["states"][DRIVEWAY]["attributes"]
+            assert "media_recovery_admitted" not in payload["states"][SPOOF]["attributes"]

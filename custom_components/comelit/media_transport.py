@@ -1108,6 +1108,21 @@ class ComelitEntranceMediaTransport:
             self._notify_status_bounded()
         self._observe_latency_marker(line)
 
+    @property
+    def call_active(self) -> bool:
+        return getattr(getattr(self, "_runtime", None), "call_active", False) is True
+
+    @property
+    def call_recovery_required(self) -> bool:
+        return getattr(getattr(self, "_runtime", None), "call_recovery_required", False) is True
+
+    @property
+    def call_recovery_admission_confirmed(self) -> bool:
+        return (
+            self.call_recovery_required and self._preview_cleanup_confirmed
+            and self._runtime.call_recovery_admission_confirmed
+        )
+
     async def _async_start_preview(self) -> None:
         if self._stop_calls_in_flight:
             raise ComelitMediaTransportError(_MEDIA_TEARDOWN_UNCONFIRMED_REASON)
@@ -1118,6 +1133,10 @@ class ComelitEntranceMediaTransport:
             and not self.preview_local_recovery_confirmed
         ):
             raise ComelitMediaTransportError(_MEDIA_TEARDOWN_UNCONFIRMED_REASON)
+        if getattr(self._runtime, "ordinary_preview_blocked", False) is True or (
+            self.call_recovery_required and not self.call_recovery_admission_confirmed
+        ):
+            raise ComelitMediaTransportError("call_preview_admission_blocked")
         self._preview_cleanup_complete = False
         self._preview_completed_owner = None
         self._last_error = None

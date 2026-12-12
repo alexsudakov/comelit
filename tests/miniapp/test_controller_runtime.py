@@ -6471,3 +6471,330 @@ def test_p136_b01_admission_requires_ordered_exact_child_evidence():
         with pytest.raises(runtime_mod.ComelitRingRuntimeError):
             runtime.request_preview(lambda line: None)
     asyncio.run(run())
+
+def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(monkeypatch, tmp_path):
+    # Real runtime lifecycle, supervisor, sensor, manager, controller and card.
+    # Only child I/O, HA state store, P2P/bootstrap I/O and local RTP are fakes.
+    loader = _load(ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py",
+                   "_p136_b02_replay")._load_component_module
+    import test_miniapp_projection_gate as projection_gate
+    runtime_mod = loader(str(ROOT), "runtime")
+    supervisor_mod = loader(str(ROOT), "supervisor")
+    transport_mod = loader(str(ROOT), "media_transport")
+    manager_mod = loader(str(ROOT), "media_session")
+    sensor_stub = types.ModuleType("homeassistant.components.sensor")
+    sensor_stub.SensorDeviceClass = types.SimpleNamespace(ENUM="enum")
+    sensor_stub.SensorEntity = object
+    entity_stub = types.ModuleType("homeassistant.helpers.entity")
+    entity_stub.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
+    monkeypatch.setitem(sys.modules, sensor_stub.__name__, sensor_stub)
+    monkeypatch.setitem(sys.modules, entity_stub.__name__, entity_stub)
+    sensor_mod = loader(str(ROOT), "sensor")
+    monkeypatch.setattr(supervisor_mod, "POLL_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr(supervisor_mod, "RECONNECT_INITIAL_DELAY_SECONDS", 0.02)
+    monkeypatch.setattr(supervisor_mod, "RECONNECT_MAX_DELAY_SECONDS", 0.04)
+    monkeypatch.setattr(supervisor_mod, "RECONNECT_NORMAL_DELAY_SECONDS", 0.02)
+    monkeypatch.setattr(transport_mod, "_MEDIA_STATUS_NOTIFY_MIN_INTERVAL_SECONDS", 0.005)
+    monkeypatch.setattr(runtime_mod, "transform_offer", lambda _: b"synthetic")
+
+    async def fake_cloud(*args, **kwargs):
+        return object()
+    monkeypatch.setattr(runtime_mod, "async_negotiate_p2p", fake_cloud)
+
+    class Shim:
+        running = True
+        async def async_stop(self):
+            self.running = False
+
+        def diagnostics(self):
+            # Real camera state projection also runs during active media;
+            # model the local RTP shim diagnostics, not the projection itself.
+            return types.SimpleNamespace(
+                running=self.running, input_packets=0, output_packets=0,
+                eligible_nonidr_i_count=0, injected_count=0,
+                existing_recovery_count=0, idr_count=0,
+                unsupported_packet_count=0, malformed_count=0, last_error=None,
+            )
+
+    async def scenario(with_preview):
+        controller, hass = _controller(surveillance_label="Outside")
+        children, commands, tasks, events, states_seen = [], [], [], [], []
+        def task_factory(_hass, coro, name):
+            task = asyncio.create_task(coro, name=name)
+            tasks.append(task)
+            return task
+        entry = types.SimpleNamespace(entry_id="entry-1",
+                                      async_create_background_task=task_factory)
+        hass.config = types.SimpleNamespace(path=lambda *parts: str(tmp_path.joinpath(*parts)))
+        hass.bus = types.SimpleNamespace(async_fire=lambda kind, data: events.append((kind, data)))
+        hass.async_create_task = lambda coro, *args: asyncio.create_task(coro)
+
+        class Child:
+            def __init__(self):
+                self.stdout = asyncio.StreamReader()
+                self.returncode = None
+                self.exited = asyncio.Event()
+                self.negotiated = asyncio.Event()
+                self.stdin = types.SimpleNamespace(is_closing=lambda: False, write=self.write)
+            def lines(self, *markers):
+                self.stdout.feed_data(("\n".join(markers) + "\n").encode())
+            async def wait(self):
+                await self.exited.wait()
+                return self.returncode
+            def exit(self, rc):
+                if self.returncode is None:
+                    self.returncode = rc
+                    self.stdout.feed_eof()
+                    self.exited.set()
+            def terminate(self):
+                self.exit(1)
+            def kill(self):
+                self.exit(1)
+            def write(self, data):
+                commands.append((self, data))
+                action, generation = data.decode().split()
+                if action == "open":
+                    self.lines(f"P128_PREVIEW={generation} active")
+                elif action == "stop":
+                    self.lines(f"P128_PREVIEW={generation} released")
+                else:
+                    raise AssertionError("unexpected command")
+
+        async def spawn(*args, **kwargs):
+            child = Child()
+            children.append(child)
+            if len(children) == 2:
+                # An intermediate reconnect dies before offer/READY. It must
+                # not overwrite the original failed call's child or identity.
+                child.exit(1)
+            else:
+                child.lines("P135_TRANSPORT_GUARD=PASS",
+                            "P128_CONTROL_READY=true", "ICE_GATHER=PASS")
+            return child
+
+        async def job(fn, *args):
+            if fn is runtime_mod._read_offer:
+                return b"synthetic"
+            if fn is runtime_mod._write_remote:
+                children[-1].negotiated.set()
+            if fn is runtime_mod._touch_stop:
+                children[-1].exit(0)
+            return None
+
+        def executor(fn, *args):
+            return asyncio.create_task(job(fn, *args))
+        hass.async_add_executor_job = executor
+        monkeypatch.setattr(runtime_mod.asyncio, "create_subprocess_exec", spawn)
+        runtime = runtime_mod.ComelitRingRuntime(
+            hass, None, entry=entry, device_uuid="", vip_token="",
+            oauth=types.SimpleNamespace(async_get_access_token=lambda: fake_cloud()),
+        )
+        supervisor = supervisor_mod.ComelitRuntimeSupervisor(hass, runtime, entry=entry)
+        sensor = sensor_mod.ComelitCallStateSensor(runtime)
+        transport = transport_mod.ComelitEntranceMediaTransport(
+            hass, None, entry=entry, device_uuid="", vip_token="", oauth=None, runtime=runtime
+        )
+        async def shim_start():
+            transport._video_recovery_shim = Shim()
+        monkeypatch.setattr(transport, "_async_start_video_recovery_shim", shim_start)
+        monkeypatch.setattr(type(transport), "local_sdp_ready", property(lambda self: self.active))
+        manager = manager_mod.ComelitMediaSessionManager(
+            supervisor, transport, requires_listener_pause=False,
+        )
+        domain = hass.data.setdefault(controller_mod.DOMAIN, {})
+        domain.setdefault(controller_mod.DATA_MEDIA_SESSIONS, {})["entry-1"] = manager
+        domain.setdefault(controller_mod.DATA_MEDIA_TRANSPORTS, {})["entry-1"] = transport
+        camera = _camera_mod().ComelitEntranceCamera(
+            manager, transport, media_provider=_FakeAttachedStreamProvider()
+        )
+        camera.hass = hass
+        camera.stream = None
+        camera._create_stream_lock = None
+        camera._automatic_start_ready = True
+        target = controller.get_webcodecs_camera_target("camera.comelit_entrance")
+
+        def project():
+            hass.states._values["sensor.comelit_call_state"] = FakeState(
+                sensor.native_value, sensor.extra_state_attributes
+            )
+            hass.states._values["camera.comelit_entrance"] = FakeState(
+                "idle", camera.extra_state_attributes
+            )
+            states_seen.append(sensor.native_value)
+
+        remove_sensor = runtime.async_add_status_listener(project)
+        remove_transport = transport.async_add_status_listener(project)
+        remove_manager = manager.async_add_status_listener(project)
+
+        async def until(predicate):
+            async def poll():
+                while not predicate():
+                    await asyncio.sleep(0.002)
+            await asyncio.wait_for(poll(), 3)
+
+        def ring(child, generation):
+            child.lines(f"P128_RING_ADOPTED={generation}",
+                        "V4_RING_OBSERVED=true", "V4_RING_DIRECTION=DEVICE_TO_CLIENT",
+                        "V4_RING_KIND=CALL_INIT", "V4_RING_DOOR=entrance",
+                        "V4_RING_SOURCE=00000643", "V4_RING_RAW_PAYLOAD_EMITTED=false")
+
+        def opens():
+            return sum(data.startswith(b"open ") for _, data in commands)
+
+        old_lease = None
+        try:
+            await supervisor.async_start()
+            await until(lambda: len(children) >= 1 and children[0].negotiated.is_set())
+            old = children[0]
+            old.lines("P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true")
+            await until(lambda: runtime.listener_ready)
+            if with_preview:
+                old_lease = await controller.acquire_webcodecs_entrance(target)
+            ring(old, 1)
+            await until(lambda: sensor.native_value == "ringing")
+            old_status = sensor.extra_state_attributes
+            first_ring_index = states_seen.index("ringing")
+            old.lines("P136_LISTENER_ROTATION=BOUND_EXPIRED")
+            old.exit(1)
+            await until(lambda: sensor.native_value == "error")
+            assert sensor.extra_state_attributes["last_error"] == "listener_failure"
+            if with_preview:
+                await manager.async_force_stop(reason="synthetic_loss")
+                assert not old_lease.native_owner.released
+            await until(lambda: len(children) >= 3 and children[2].negotiated.is_set())
+            new = children[2]
+            assert supervisor.reconnect_count >= 2
+            assert sensor.native_value == "error"
+            assert runtime._call_transport_process is old
+            assert not manager.call_recovery_admission_confirmed
+            with pytest.raises(controller_mod.MiniAppOperationError):
+                await controller.acquire_webcodecs_entrance(target)
+            expected = int(with_preview)
+            assert opens() == expected
+            new.lines("P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
+                      "V4_RING_LISTENER_READY=true")
+            await until(lambda: manager.call_recovery_admission_confirmed)
+            await until(lambda: hass.states.get("camera.comelit_entrance").attributes[
+                "media_recovery_admitted"] is True)
+            assert sensor.native_value == "error"
+            assert all(sensor.extra_state_attributes[k] == old_status[k]
+                       for k in ("panel", "event_id", "started_at"))
+            assert "idle" not in states_seen[first_ring_index:]
+            assert opens() == expected
+            _, session = controller.sessions.create(424242, 12345678, now=1_800_000_000)
+            case = {"name": "recovered-call", "bootstrap": controller.bootstrap(session),
+                    "state": controller.state_payload()}
+            assert case["state"]["states"]["sensor.comelit_call_state"]["state"] == "error"
+            rows = projection_gate._run_card([case], tmp_path)
+            assert rows[0]["before"]["disabled"] is False and rows[0]["viewerOpen"] is False
+
+            # Stale projection is not authority: lose the proof/identity or
+            # cleanup after the card received the valid snapshot.
+            proof = runtime._preview_admission_proof
+            for field, value in (("_preview_admission_proof", (new, "blocked")),
+                                 ("_call_transport_process", None),
+                                 ("_call_transport_process", new),
+                                 ("_stop_unconfirmed", True),
+                                 ("_stopping", True)):
+                previous = getattr(runtime, field)
+                setattr(runtime, field, value)
+                try:
+                    assert not manager.call_recovery_admission_confirmed
+                    with pytest.raises(manager_mod.ComelitMediaSessionError):
+                        await manager.async_acquire(panel="entrance", reason="negative")
+                finally:
+                    setattr(runtime, field, previous)
+            assert runtime._preview_admission_proof == proof
+            old.returncode = None
+            try:
+                assert not manager.call_recovery_admission_confirmed
+                with pytest.raises(manager_mod.ComelitMediaSessionError):
+                    await manager.async_acquire(panel="entrance", reason="negative")
+            finally:
+                old.returncode = 1
+            transport._preview_cleanup_complete = False
+            try:
+                assert not manager.call_recovery_admission_confirmed
+                with pytest.raises(manager_mod.ComelitMediaSessionError):
+                    await manager.async_acquire(panel="entrance", reason="negative")
+            finally:
+                transport._preview_cleanup_complete = True
+            manager._shutdown_requested = True
+            try:
+                assert not manager.call_recovery_admission_confirmed
+                with pytest.raises(manager_mod.ComelitMediaSessionError):
+                    await manager.async_acquire(panel="entrance", reason="negative")
+            finally:
+                manager._shutdown_requested = False
+            new.lines("P128_ATTACHED_OWNER=9", "P128_ATTACHED_ACTIVE=9")
+            await until(lambda: runtime.attached_media_busy)
+            assert not manager.call_recovery_admission_confirmed
+            with pytest.raises(manager_mod.ComelitMediaSessionError):
+                await manager.async_acquire(panel="entrance", reason="negative")
+            new.lines("P128_ATTACHED_TERMINAL=9")
+            await until(lambda: manager.call_recovery_admission_confirmed)
+            assert opens() == expected
+
+            lease = await controller.acquire_webcodecs_entrance(target)
+            assert opens() == expected + 1 and manager.active
+            if old_lease is not None:
+                await old_lease.release()
+                assert manager.active and not old_lease.native_owner.released
+            await lease.release()
+            assert lease.native_owner.released
+            assert sensor.native_value == "error"
+            assert manager.call_recovery_admission_confirmed
+            # Second explicit HA stream request on the same recovered child.
+            stream = await camera.async_create_stream()
+            assert stream is not None and manager.active
+            assert opens() == expected + 2 and runtime._process is new
+            await camera._async_end_camera_view("test")
+            assert manager.call_recovery_admission_confirmed
+            assert sensor.native_value == "error"
+
+            # A release for an old generation on the new child before a Ring
+            # is not attributable; a new Ring replaces the unresolved call.
+            new.lines("P128_CALL_RELEASED=1")
+            await asyncio.sleep(0)
+            assert sensor.native_value == "error"
+            ring(new, 2)
+            await until(lambda: sensor.native_value == "ringing")
+            assert sensor.extra_state_attributes["event_id"] != old_status["event_id"]
+            assert not manager.call_recovery_admission_confirmed
+            with pytest.raises(runtime_mod.ComelitRingRuntimeError):
+                runtime.request_preview(lambda _: None)
+            new.lines("P128_CALL_RELEASED=1")
+            await asyncio.sleep(0)
+            assert sensor.native_value == "ringing"
+            foreign = Child()
+            foreign.lines("P128_CALL_RELEASED=2")
+            foreign.exit(0)
+            await runtime._async_read_output(foreign)
+            assert sensor.native_value == "ringing"
+            new.lines("P128_CALL_RELEASED=2")
+            await until(lambda: sensor.native_value == "idle")
+            ring(new, 3)
+            await until(lambda: sensor.native_value == "ringing")
+            last_call = sensor.extra_state_attributes["event_id"]
+            await supervisor.async_stop()
+            assert sensor.native_value == "error"
+            assert sensor.extra_state_attributes["event_id"] == last_call
+            assert not manager.call_recovery_admission_confirmed
+            assert opens() == expected + 2
+            assert sum(kind == runtime_mod.EVENT_RING for kind, _ in events) == 3
+        finally:
+            remove_sensor()
+            remove_transport()
+            remove_manager()
+            monitor = camera._camera_view_monitor_task
+            pending = [task for task in (supervisor._task, runtime._task,
+                manager._expiry_task, manager._watchdog_task, manager._stop_task,
+                monitor, *tasks) if task is not None and not task.done()]
+            for child in children:
+                child.exit(0)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    for with_preview in (False, True):
+        asyncio.run(scenario(with_preview))
