@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -127,6 +127,7 @@ def _install_camera_stubs() -> None:
     media_session.MEDIA_PHASE_ERROR = "error"
     media_session.MEDIA_PHASE_INACTIVE = "inactive"
     media_session.ComelitMediaSessionManager = object
+    media_session.ComelitMediaSessionError = type("ComelitMediaSessionError", (RuntimeError,), {})
     media_transport = types.ModuleType("custom_components.comelit.media_transport")
     media_transport.ComelitEntranceMediaTransport = object
     ring_media = types.ModuleType("custom_components.comelit.ring_media")
@@ -204,26 +205,37 @@ class CameraViewEndReasonDiagnosticTests(unittest.TestCase):
             media_provider=MagicMock(),
         )
 
-        async def reset_stream() -> None:
-            camera.stream = None
-
-        async def release_media() -> bool:
-            camera._camera_view_owner = None
-            return True
-
-        camera._async_reset_stream = reset_stream
-        camera._async_release_camera_view_media = release_media
+        manager.async_release = AsyncMock()
+        camera._media_provider.async_release_consumer = AsyncMock()
         camera._hls_runtime_diagnostics = lambda: {}
         camera._hls_http_boundary_diagnostics = lambda: {}
         return camera
+
+    @staticmethod
+    def _bind_view(camera):
+        camera._camera_view_owner = camera._manager
+        camera._camera_view_transport = camera._transport
+        camera._camera_view_provider = camera._media_provider
+        camera._camera_view_owner_kind = "on_demand"
+        camera._manager.active = True
+        camera.stream = MagicMock()
+        camera.stream.async_get_image = AsyncMock(return_value=b"synthetic")
 
     def test_end_reason_is_last_only_and_readable_after_teardown(self) -> None:
         camera = self._camera()
 
         async def run() -> None:
-            for reason in CAMERA_VIEW_END_REASONS:
+            for index, reason in enumerate(CAMERA_VIEW_END_REASONS, 1):
+                self._bind_view(camera)
                 result = await camera._async_end_camera_view(reason)
                 self.assertTrue(result)
+                self.assertIsNone(camera.stream)
+                self.assertIsNone(camera._camera_view_owner)
+                self.assertIsNone(camera._camera_view_provider)
+                self.assertEqual(camera._manager.async_release.await_count, index)
+                self.assertEqual(camera._media_provider.async_release_consumer.await_count, index)
+                camera._manager.async_release.assert_awaited_with(reason="camera_view")
+                camera._media_provider.async_release_consumer.assert_awaited_with("camera_view")
                 attrs = camera.extra_state_attributes
                 self.assertEqual(attrs["camera_view_last_end_reason"], reason)
                 self.assertRegex(
@@ -239,7 +251,8 @@ class CameraViewEndReasonDiagnosticTests(unittest.TestCase):
 
     def test_new_diagnostics_are_sanitized_scalars(self) -> None:
         camera = self._camera()
-        asyncio.run(camera._async_end_camera_view("hls_idle"))
+        self._bind_view(camera)
+        self.assertTrue(asyncio.run(camera._async_end_camera_view("hls_idle")))
         attrs = camera.extra_state_attributes
         for key in (
             "native_binary_sha256",
@@ -254,6 +267,65 @@ class CameraViewEndReasonDiagnosticTests(unittest.TestCase):
             self.assertNotIn("/home/", str(value))
             self.assertNotIn("/tmp/", str(value))
             self.assertNotIn("secret", str(value).lower())
+
+
+    def test_sdp_and_still_reject_stale_native_owner(self) -> None:
+        camera = self._camera()
+        self._bind_view(camera)
+        stream = camera.stream
+        first, second = object(), object()
+        camera._camera_view_native_owner = first
+        camera._transport.preview_owner = first
+        camera._transport.local_sdp_path = Path("/synthetic/preview.sdp")
+        camera._transport.local_sdp_ready = False
+        camera._manager.async_acquire = AsyncMock()
+
+        async def read_ready(job):
+            return job()
+
+        camera.hass = types.SimpleNamespace(async_add_executor_job=read_ready)
+
+        async def run():
+            self.assertIsNone(await camera.stream_source())
+            camera._transport.local_sdp_ready = True
+            self.assertEqual(await camera.stream_source(), "/synthetic/preview.sdp")
+            self.assertEqual(await camera.async_camera_image(), b"synthetic")
+
+            async def replace_owner_while_waiting(job):
+                ready = job()
+                camera._transport.preview_owner = second
+                return ready
+
+            camera.hass.async_add_executor_job = replace_owner_while_waiting
+            self.assertIsNone(await camera.stream_source())
+            self.assertIsNone(await camera.async_camera_image())
+            stream.async_get_image.assert_awaited_once()
+            camera._manager.async_acquire.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_attached_claim_wins_after_preview_acquire_rejected(self) -> None:
+        camera = self._camera()
+        session, provider = MagicMock(), MagicMock()
+        session.claimed = False
+        session.async_acquire = AsyncMock()
+        provider.async_acquire_consumer = AsyncMock()
+        camera._attached_session = session
+        camera._attached_transport = MagicMock()
+        camera._attached_provider = provider
+        camera._manager.async_acquire = AsyncMock(side_effect=camera_mod.media_session.ComelitMediaSessionError("attached_inbound_media_busy"))
+
+        async def claim():
+            session.claimed = True
+            return True
+
+        camera._async_wait_for_attached_claim = claim
+        asyncio.run(camera._async_acquire_camera_view_media())
+        camera._manager.async_acquire.assert_awaited_once_with(panel="entrance", reason="camera_view")
+        session.async_acquire.assert_awaited_once_with(panel="entrance", reason="camera_view")
+        provider.async_acquire_consumer.assert_awaited_once_with("camera_view")
+        self.assertIs(camera._camera_view_owner, session)
+        self.assertEqual(camera._camera_view_owner_kind, "attached_inbound")
 
 
 if __name__ == "__main__":

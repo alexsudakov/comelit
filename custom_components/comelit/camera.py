@@ -45,6 +45,7 @@ from .latency_timeline import (
     T20_HLS_FIRST_PART,
     T21_HLS_FIRST_COMPLETE_SEGMENT,
 )
+from . import media_session
 from .media_session import (
     MEDIA_PHASE_ERROR,
     MEDIA_PHASE_INACTIVE,
@@ -778,7 +779,7 @@ class ComelitEntranceCamera(Camera):
                     panel="entrance",
                     reason=_CAMERA_VIEW_LEASE_REASON,
                 )
-            except ComelitMediaSessionError as exc:
+            except media_session.ComelitMediaSessionError as exc:
                 acquire_failed = True
                 # A Ring can win the race after the claimed check above. The
                 # on-demand manager rejects attached media before pausing the
@@ -871,7 +872,9 @@ class ComelitEntranceCamera(Camera):
         ready = await self.hass.async_add_executor_job(
             lambda: transport.local_sdp_ready
         )
-        if not ready or not self._camera_view_matches(binding) or not self._camera_view_is_active():
+        if not ready:
+            return None
+        if not self._camera_view_matches(binding) or not self._camera_view_is_active():
             return None
         return str(path)
 
@@ -949,7 +952,9 @@ class ComelitEntranceCamera(Camera):
         """
         owner = self._camera_view_owner
         stream = self.stream
-        if owner is None or not self._camera_view_is_active() or stream is None:
+        if owner is None or not owner.active or stream is None:
+            return None
+        if not self._camera_view_is_active():
             return None
         return await stream.async_get_image(width=width, height=height)
 

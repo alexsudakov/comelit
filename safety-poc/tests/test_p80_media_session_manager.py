@@ -127,11 +127,12 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_hard_limit_is_600_and_deadline_is_not_rearmed(
         self,
     ) -> None:
-        created_coros = []
+        created_tasks = []
 
         def task_factory(coro, name):
-            created_coros.append((coro, name))
-            return None
+            task = asyncio.create_task(coro, name=name)
+            created_tasks.append(task)
+            return task
 
         manager, _, _, _ = self.make_manager(task_factory=task_factory)
         self.assertEqual(manager.hard_limit_seconds, 600)
@@ -139,7 +140,7 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         first = await manager.async_acquire(panel="entrance", reason="manual")
         first_deadline = manager._deadline_monotonic
         first_expires_at = manager._expires_at
-        first_task_count = len(created_coros)
+        first_task_count = len(created_tasks)
 
         second = await manager.async_acquire(panel="entrance", reason="snapshot")
 
@@ -147,13 +148,15 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["expires_at"], second["expires_at"])
         self.assertEqual(manager._deadline_monotonic, first_deadline)
         self.assertEqual(manager._expires_at, first_expires_at)
-        self.assertEqual(len(created_coros), first_task_count)
-        self.assertEqual(manager._expiry_task, None)
-        self.assertEqual(manager._watchdog_task, None)
+        self.assertEqual(len(created_tasks), first_task_count)
+        self.assertEqual(first_task_count, 2)
+        self.assertIs(manager._expiry_task, created_tasks[0])
+        self.assertIs(manager._watchdog_task, created_tasks[1])
+        self.assertTrue(all(not task.done() for task in created_tasks))
 
         await manager.async_force_stop(reason="test_cleanup")
-        for coro, _ in created_coros:
-            coro.close()
+        await asyncio.gather(*created_tasks, return_exceptions=True)
+        self.assertTrue(all(task.done() for task in created_tasks))
 
     async def test_last_lease_release_tears_down_and_restores_listener(self) -> None:
         manager, listener, _, events = self.make_manager()

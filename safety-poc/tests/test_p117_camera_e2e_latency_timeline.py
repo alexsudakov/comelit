@@ -861,7 +861,16 @@ class CameraLatencyWiringStructuralTests(unittest.TestCase):
         release = _function_source(
             self.tree, self.camera, "_async_release_camera_view_media"
         )
-        self.assertIn("_emit_latency_log", release)
+        locked = _function_source(
+            self.tree, self.camera, "_async_release_camera_view_media_locked"
+        )
+        end = _function_source(self.tree, self.camera, "_async_end_camera_view")
+        self.assertIn("async with self._camera_view_lock", release)
+        self.assertIn("await self._async_release_camera_view_media_locked()", release)
+        self.assertIn("async with self._camera_view_lock", end)
+        self.assertIn("await self._async_release_camera_view_media_locked()", end)
+        self.assertIn("_emit_latency_log", locked)
+        self.assertIn("not timeline.emitted", locked)
 
     def test_log_marker_is_stable_and_greppable(self) -> None:
         self.assertIn("COMELIT_CAMERA_E2E_LATENCY", latency_timeline.LOG_MARKER)
