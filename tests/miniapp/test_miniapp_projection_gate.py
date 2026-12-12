@@ -48,11 +48,19 @@ def _runtime_fixture():
     return module
 
 
-def _projection(camera_attributes):
-    """Run the real controller projection over one entrance-camera state."""
+def _projection(camera_attributes, *, call_state="idle", call_attributes=None):
+    """Run the real controller projection over camera and call states."""
     fixture = _runtime_fixture()
     controller, hass = fixture._controller(surveillance_label="Outside")
     hass.states._values[ENTRANCE] = fixture.FakeState("idle", dict(camera_attributes))
+    call_entity = "sensor.comelit_call_state"
+    if call_state is None:
+        hass.states._values.pop(call_entity, None)
+    else:
+        hass.states._values[call_entity] = fixture.FakeState(
+            call_state,
+            {"media_attached": False} if call_attributes is None else dict(call_attributes),
+        )
     # A surveillance camera that carries the same attributes in HA: it must
     # still be projected through the narrow allowlist only.
     hass.states._values[DRIVEWAY] = fixture.FakeState(
@@ -104,8 +112,8 @@ def _run_card(cases, tmp_path):
     return json.loads(completed.stdout)
 
 
-def _case(name, attributes):
-    bootstrap, state = _projection(attributes)
+def _case(name, attributes, **call):
+    bootstrap, state = _projection(attributes, **call)
     return {"name": name, "bootstrap": bootstrap, "state": state}
 
 
@@ -196,3 +204,47 @@ def test_card_opens_only_on_the_projected_release_state(tmp_path):
         # A disabled button must never open a stream by itself.
         assert row["viewerOpen"] is False, (name, row)
         assert row["registryError"] is None, (name, row)
+
+
+def test_projected_call_state_controls_attached_join_without_auto_open(tmp_path):
+    live = {"panel": "entrance", "event_id": "evt-projection",
+            "media_attached": True, "private_runtime_field": "not-projected"}
+    cases = [
+        _case("attached", _RELEASED, call_state="ringing", call_attributes=live),
+        _case("waiting", _RELEASED, call_state="ringing",
+              call_attributes=dict(live, media_attached=False)),
+        _case("foreign-panel", _RELEASED, call_state="ringing",
+              call_attributes=dict(live, panel="gate")),
+        _case("missing-event", _RELEASED, call_state="ringing",
+              call_attributes=dict(live, event_id="")),
+        _case("missing-call", _RELEASED, call_state=None),
+        _case("missing-attachment", _RELEASED, call_state="idle",
+              call_attributes={}),
+        _case("unknown", _RELEASED, call_state="unavailable",
+              call_attributes=live),
+        _case("contradictory-idle", _RELEASED, call_state="idle",
+              call_attributes=live),
+        _case("malformed-attachment", _RELEASED, call_state="ringing",
+              call_attributes=dict(live, media_attached="true")),
+        _case("call-error", _RELEASED, call_state="error",
+              call_attributes=live),
+        _case("manager-stopping", dict(_RELEASED, media_phase="stopping"),
+              call_state="ringing", call_attributes=live),
+        _case("manager-error", dict(_RELEASED, media_phase="error"),
+              call_state="ringing", call_attributes=live),
+    ]
+    for payload in (cases[0]["bootstrap"], cases[0]["state"]):
+        attrs = payload["states"]["sensor.comelit_call_state"]["attributes"]
+        assert attrs == {k: v for k, v in live.items() if k != "private_runtime_field"}
+    rows = {row["name"]: row for row in _run_card(cases, tmp_path)}
+    joined = rows["attached"]["before"]
+    assert joined["channelState"] == "attached", rows["attached"]
+    assert joined["disabled"] is False, rows["attached"]
+    assert joined["text"] == "Показать камеру", rows["attached"]
+    assert rows["waiting"]["before"]["channelState"] == "waiting", rows["waiting"]
+    for row in rows.values():
+        assert row["after"] == row["before"], row
+        assert row["registryError"] is None, row
+        assert row["viewerOpen"] is False, row
+    for name in set(rows) - {"attached"}:
+        assert rows[name]["before"]["disabled"] is True, rows[name]
