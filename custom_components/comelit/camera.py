@@ -302,6 +302,7 @@ class ComelitEntranceCamera(Camera):
         ) = None
         self._camera_view_provider: HAStreamMediaProvider | None = None
         self._camera_view_owner_kind: str | None = None
+        self._camera_view_native_owner: Any | None = None
         self._camera_view_lock = asyncio.Lock()
         self._camera_view_monitor_task: asyncio.Task[None] | None = None
         self._automatic_start_ready = False
@@ -328,10 +329,22 @@ class ComelitEntranceCamera(Camera):
             or self._manager.preview_recovery_confirmed
         )
 
+    def _camera_view_is_active(self) -> bool:
+        owner = self._camera_view_owner
+        native_owner = self._camera_view_native_owner
+        return bool(owner is not None and owner.active and (
+            native_owner is None or self._transport.preview_owner is native_owner))
+
+    def _camera_view_binding(self) -> tuple[object | None, object | None]:
+        return self._camera_view_owner, self._camera_view_native_owner
+
+    def _camera_view_matches(self, binding: tuple[object | None, object | None]) -> bool:
+        return binding[0] is self._camera_view_owner and binding[1] is self._camera_view_native_owner
+
     @property
     def is_streaming(self) -> bool:
         if self._camera_view_owner is not None:
-            return self._camera_view_owner.active
+            return self._camera_view_is_active()
         attached = self._attached_session
         return (
             self._manager.active and self._transport.video_forwarding
@@ -687,13 +700,21 @@ class ComelitEntranceCamera(Camera):
         *,
         owner_kind: str,
     ) -> None:
+        native_owner = getattr(transport, "preview_owner", None) if owner_kind == "on_demand" else None
         try:
             await provider.async_acquire_consumer(_CAMERA_VIEW_LEASE_REASON)
         except BaseException:
             try:
-                await owner.async_release(reason=_CAMERA_VIEW_LEASE_REASON)
+                await self._async_release_view_lease(owner, native_owner)
             finally:
                 raise
+        if native_owner is not None and (transport.preview_owner is not native_owner or not owner.active):
+            try:
+                await provider.async_release_consumer(_CAMERA_VIEW_LEASE_REASON)
+            finally:
+                await self._async_release_view_lease(owner, native_owner)
+            raise HomeAssistantError("Comelit camera-view owner changed")
+        self._camera_view_native_owner = native_owner
         self._camera_view_owner = owner
         self._camera_view_transport = transport
         self._camera_view_provider = provider
@@ -706,12 +727,15 @@ class ComelitEntranceCamera(Camera):
             timeline.mark(T01_LEASE_ACQUIRE_BEGIN, asyncio.get_running_loop().time())
         async with self._camera_view_lock:
             if self._camera_view_owner is not None:
-                if self._camera_view_owner.active:
+                if self._camera_view_is_active():
                     return
-                self._camera_view_owner = None
-                self._camera_view_transport = None
-                self._camera_view_provider = None
-                self._camera_view_owner_kind = None
+                if self._camera_view_native_owner is not None:
+                    await self._async_release_camera_view_media_locked()
+                else:
+                    self._camera_view_owner = None
+                    self._camera_view_transport = None
+                    self._camera_view_provider = None
+                    self._camera_view_owner_kind = None
 
             attached_session = self._attached_session
             attached_transport = self._attached_transport
@@ -799,44 +823,55 @@ class ComelitEntranceCamera(Camera):
                 owner_kind="on_demand",
             )
 
+    @staticmethod
+    async def _async_release_view_lease(owner: Any, native_owner: Any) -> None:
+        scoped = getattr(owner, "async_release_preview_owner", None)
+        if native_owner is not None and callable(scoped):
+            await scoped(reason=_CAMERA_VIEW_LEASE_REASON, owner=native_owner)
+        else:
+            await owner.async_release(reason=_CAMERA_VIEW_LEASE_REASON)
+
     async def _async_release_camera_view_media(self) -> bool:
+        async with self._camera_view_lock:
+            return await self._async_release_camera_view_media_locked()
+
+    async def _async_release_camera_view_media_locked(self) -> bool:
         timeline = self._latency_timeline
         if timeline is not None and not timeline.emitted:
             self._emit_latency_log(timeline)
-        async with self._camera_view_lock:
-            owner = self._camera_view_owner
-            provider = self._camera_view_provider
-            self._camera_view_owner = None
-            self._camera_view_transport = None
-            self._camera_view_provider = None
-            self._camera_view_owner_kind = None
-            if owner is None:
-                return False
-
-            if provider is not None:
-                try:
-                    await provider.async_release_consumer(_CAMERA_VIEW_LEASE_REASON)
-                except Exception:
-                    _LOGGER.exception(
-                        "Failed to release Comelit camera-view stream consumer"
-                    )
+        owner = self._camera_view_owner
+        provider = self._camera_view_provider
+        native_owner = self._camera_view_native_owner
+        self._camera_view_owner = None
+        self._camera_view_transport = None
+        self._camera_view_provider = None
+        self._camera_view_owner_kind = None
+        self._camera_view_native_owner = None
+        if owner is None:
+            return False
+        if provider is not None:
             try:
-                await owner.async_release(reason=_CAMERA_VIEW_LEASE_REASON)
+                await provider.async_release_consumer(_CAMERA_VIEW_LEASE_REASON)
             except Exception:
-                _LOGGER.exception("Failed to release Comelit camera-view media lease")
-            return True
+                _LOGGER.exception("Failed to release Comelit camera-view stream consumer")
+        try:
+            await self._async_release_view_lease(owner, native_owner)
+        except Exception:
+            _LOGGER.exception("Failed to release Comelit camera-view media lease")
+        return True
 
     async def stream_source(self) -> str | None:
         """Return the local SDP for the camera-owned live-view lease."""
         owner = self._camera_view_owner
         transport = self._camera_view_transport
-        if owner is None or transport is None or not owner.active:
+        if owner is None or transport is None or not self._camera_view_is_active():
             return None
+        binding = self._camera_view_binding()
         path = transport.local_sdp_path
         ready = await self.hass.async_add_executor_job(
             lambda: transport.local_sdp_ready
         )
-        if not ready:
+        if not ready or not self._camera_view_matches(binding) or not self._camera_view_is_active():
             return None
         return str(path)
 
@@ -860,10 +895,20 @@ class ComelitEntranceCamera(Camera):
             self._create_stream_lock = asyncio.Lock()
 
         async with self._create_stream_lock:
-            if self.stream is not None and self._camera_view_owner is not None:
+            if self.stream is not None and self._camera_view_is_active():
                 return self.stream
-            if self.stream is not None:
+            if self._camera_view_native_owner is not None and not self._camera_view_is_active():
+                await self._async_end_camera_view("media_owner_inactive", expected=self._camera_view_binding())
+            elif self.stream is not None:
                 await self._async_reset_stream()
+            if self._camera_view_owner is None:
+                monitor = self._camera_view_monitor_task
+                if monitor is not None and not monitor.done():
+                    monitor.cancel()
+                    try:
+                        await monitor
+                    except asyncio.CancelledError:
+                        pass
 
             timeline = CameraRequestLatencyTimeline()
             timeline.mark(T00_CAMERA_REQUEST, asyncio.get_running_loop().time())
@@ -877,7 +922,7 @@ class ComelitEntranceCamera(Camera):
                         "Comelit live-view stream provider is unavailable"
                     )
                 stream = await provider.async_get_stream()
-                if stream is None:
+                if stream is None or (self._camera_view_native_owner is not None and not self._camera_view_is_active()):
                     raise HomeAssistantError(
                         "Comelit live-view media source did not become ready"
                     )
@@ -904,7 +949,7 @@ class ComelitEntranceCamera(Camera):
         """
         owner = self._camera_view_owner
         stream = self.stream
-        if owner is None or not owner.active or stream is None:
+        if owner is None or not self._camera_view_is_active() or stream is None:
             return None
         return await stream.async_get_image(width=width, height=height)
 
@@ -943,10 +988,10 @@ class ComelitEntranceCamera(Camera):
 
     def _handle_status_update(self) -> None:
         owner = self._camera_view_owner
-        if owner is not None and not owner.active and self.stream is not None:
+        if owner is not None and not self._camera_view_is_active() and self.stream is not None:
             if self._stream_reset_task is None or self._stream_reset_task.done():
                 self._stream_reset_task = self.hass.async_create_task(
-                    self._async_end_camera_view("media_owner_inactive"),
+                    self._async_end_camera_view("media_owner_inactive", expected=self._camera_view_binding()),
                     "end Comelit camera view after media owner stopped",
                 )
         hls_diagnostics = self._hls_runtime_diagnostics()
@@ -992,15 +1037,18 @@ class ComelitEntranceCamera(Camera):
         absolute_deadline = loop.time() + _CAMERA_VIEW_ABSOLUTE_LIMIT_SECONDS
         provider_seen = False
         reason = "provider_never_started"
+        binding = self._camera_view_binding()
 
         try:
             while True:
+                if not self._camera_view_matches(binding):
+                    return
                 owner = self._camera_view_owner
                 stream = self.stream
                 if owner is None or stream is None:
                     reason = "camera_view_missing"
                     break
-                if not owner.active:
+                if not self._camera_view_is_active():
                     reason = "media_owner_inactive"
                     break
                 if loop.time() >= absolute_deadline:
@@ -1037,17 +1085,20 @@ class ComelitEntranceCamera(Camera):
         except asyncio.CancelledError:
             raise
         else:
-            await self._async_end_camera_view(reason)
+            await self._async_end_camera_view(reason, expected=binding)
         finally:
             if self._camera_view_monitor_task is asyncio.current_task():
                 self._camera_view_monitor_task = None
 
-    async def _async_end_camera_view(self, reason: str) -> bool:
-        _LOGGER.debug("Ending Comelit camera live view: %s", reason)
-        self._camera_view_last_end_reason = reason
-        self._camera_view_last_end_at = datetime.now(UTC).isoformat()
-        await self._async_reset_stream()
-        return await self._async_release_camera_view_media()
+    async def _async_end_camera_view(self, reason: str, *, expected: tuple[object | None, object | None] | None = None) -> bool:
+        async with self._camera_view_lock:
+            if expected is not None and not self._camera_view_matches(expected):
+                return False
+            _LOGGER.debug("Ending Comelit camera live view: %s", reason)
+            self._camera_view_last_end_reason = reason
+            self._camera_view_last_end_at = datetime.now(UTC).isoformat()
+            await self._async_reset_stream()
+            return await self._async_release_camera_view_media_locked()
 
     async def _async_reset_stream(self) -> None:
         """Detach the camera entity without stopping a Ring-shared HA Stream.

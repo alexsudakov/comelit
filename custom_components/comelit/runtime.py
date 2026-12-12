@@ -802,6 +802,7 @@ class ComelitRingRuntime:
         self._offer_ready = asyncio.Event()
         self._listener_ready = asyncio.Event()
         self._preview_control_process: asyncio.subprocess.Process | None = None
+        self._preview_admission_proof: tuple[asyncio.subprocess.Process, str] | None = None
         self._preview_generation = 0
         self._preview_owner: NativeMediaReservation | None = None
         self._attached_owner: NativeMediaReservation | None = None
@@ -1952,16 +1953,76 @@ class ComelitRingRuntime:
             return False
         return True
 
+    @property
+    def preview_media_owner(self) -> NativeMediaReservation | None:
+        return self._preview_owner
+
+    def _preview_control_ready(self, process: asyncio.subprocess.Process) -> bool:
+        return (
+            process is self._process and process is self._preview_control_process
+            and self.listener_ready and not self._stopping
+            and not self._stop_unconfirmed and process.returncode is None
+            and process.stdin is not None and not process.stdin.is_closing()
+        )
+
+    def preview_local_recovery_confirmed(self, owner: NativeMediaReservation) -> bool:
+        """P135 admission proof, never a remote terminal or call-state verdict."""
+        process = self._process
+        if (
+            process is None or owner is not self._preview_owner or owner.released
+            or not owner.finished.is_set() or owner.process is process
+            or owner.process.returncode is None or not self._preview_control_ready(process)
+        ):
+            return False
+        proof = getattr(self, "_preview_admission_proof", None)
+        if proof is None or proof[0] is not process or proof[1] != "ready":
+            return False
+        # A new attributed attached owner is independent of the dead preview.
+        # It may be joined, but request_preview below will not compete with it.
+        attached = self.attached_media_owner
+        if self.attached_media_busy:
+            return (attached is not None and attached.process is process
+                    and not attached.released and not attached.finished.is_set())
+        return (attached is None or attached.released or
+                (attached.process is not process and attached.process.returncode is not None))
+
+    def _observe_preview_admission(self, process: asyncio.subprocess.Process, line: str) -> None:
+        """Consume only the existing ordered native startup evidence for this child."""
+        proof = getattr(self, "_preview_admission_proof", None)
+        stage = proof[1] if proof is not None and proof[0] is process else None
+        if line in {"P135_TRANSPORT_GUARD=BLOCKED", "P135_RESERVATION_RECOVERY=BLOCKED"}:
+            self._preview_admission_proof = (process, "blocked")
+            self._notify_status()
+        elif line == "P135_TRANSPORT_GUARD=PASS" and stage is None:
+            self._preview_admission_proof = (process, "guard")
+        elif line == "P128_CONTROL_READY=true" and stage == "guard":
+            self._preview_admission_proof = (process, "control")
+        elif (line in {"P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
+                      "P135_RESERVATION_RECOVERY=NO_STALE"} and stage == "control"):
+            self._preview_admission_proof = (process, "admitted")
+        elif line == "V4_RING_LISTENER_READY=true" and stage == "admitted":
+            self._preview_admission_proof = (process, "ready")
+        elif line in {"P128_CONTROL_READY=true", "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
+                      "P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true"} and stage != "ready":
+            # Missing/out-of-order evidence cannot be repaired by a repeat READY.
+            self._preview_admission_proof = (process, "blocked")
+
     def request_preview(self, progress: Callable[[str], None]) -> NativeMediaReservation:
         process = self._process
         if (
-            process is None or process is not self._preview_control_process
-            or not self.listener_ready or self._stopping
+            process is None or not self._preview_control_ready(process)
         ):
             raise ComelitRingRuntimeError("listener_preview_not_ready")
         current = self._preview_owner
-        if current is not None and current.process is process and not current.released:
-            raise ComelitRingRuntimeError("media_teardown_not_confirmed")
+        if current is not None and not current.released:
+            if not self.preview_local_recovery_confirmed(current):
+                raise ComelitRingRuntimeError("media_teardown_not_confirmed")
+        attached = self.attached_media_owner
+        if self.attached_media_busy or (
+            attached is not None and not attached.released
+            and (attached.process is process or attached.process.returncode is None)
+        ):
+            raise ComelitRingRuntimeError("attached_inbound_media_busy")
 
         self._preview_generation += 1
         owner = NativeMediaReservation(process, self._preview_generation, progress)
@@ -2011,6 +2072,7 @@ class ComelitRingRuntime:
     def _observe_media_control(self, process: asyncio.subprocess.Process, line: str) -> None:
         if process is not getattr(self, "_process", None):
             return
+        self._observe_preview_admission(process, line)
         if line == "P128_CONTROL_READY=true":
             self._preview_control_process = process
         if process is not getattr(self, "_preview_control_process", None):
@@ -2577,6 +2639,8 @@ class ComelitRingRuntime:
         finally:
             if getattr(self, "_preview_control_process", None) is process:
                 self._preview_control_process = None
+                self._preview_admission_proof = None
+                self._notify_status()
                 for owner in (self._preview_owner, self._attached_owner):
                     if owner is not None and owner.process is process and not owner.finished.is_set():
                         owner.finish(released=False)
@@ -2700,6 +2764,7 @@ class ComelitRingRuntime:
 
             if line == "V4_RING_LISTENER_READY=true":
                 self._listener_ready.set()
+                self._notify_status()
                 _LOGGER.info(
                     "Comelit ring listener READY for persistent 3300s cycle"
                 )
