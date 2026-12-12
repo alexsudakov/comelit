@@ -1,0 +1,218 @@
+{
+  "format": "p136-transfer-v1",
+  "base": "4933c98ab4f4ff5c0f176ccddc187680678b728f",
+  "candidate": "07bf3b97e4a78a67533d0500e8fba005f5e5f846",
+  "tree": "6573c7d4abebfc94d7cb7249e612fe979712dc23",
+  "files": [
+    {
+      "path": "custom_components/comelit/__init__.py",
+      "blob": "111c57bb9feb4ff53e6a134934ef6b23637bbfe2",
+      "bytes": 19364,
+      "sha256": "17248f302ec8a7b1f761f9362bb48e6304d15748d1ef6022010cdc2e22e2f07a",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/__init__.py.json"
+    },
+    {
+      "path": "custom_components/comelit/attached_media.py",
+      "blob": "d04808383dde8f181091618898f46942298ee57f",
+      "bytes": 23079,
+      "sha256": "af5ee58cf8821c323639818ac057ec0b0ae56d53e35a57fb5d7706a2221de678",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/attached_media.py.json"
+    },
+    {
+      "path": "custom_components/comelit/camera.py",
+      "blob": "02b7ff12b53a635f3edb4b0ebc7caedc2c4af523",
+      "bytes": 54116,
+      "sha256": "46b08e0c1635a76e4edb307160681d82ab4ad0902fb4b0c88d66f20ed2586cea",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/camera.py.json"
+    },
+    {
+      "path": "custom_components/comelit/media_session.py",
+      "blob": "592098f2b1752cbdfcf1bf0fdad3f841036a6a2f",
+      "bytes": 38110,
+      "sha256": "f20869c7f9591ad3bd564c3c2294d0a73974358b4020a526fdb9df835230ef58",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/media_session.py.json"
+    },
+    {
+      "path": "custom_components/comelit/media_transport.py",
+      "blob": "45c3922e7c47e55e52668a60fd44ab06c08f979d",
+      "bytes": 82251,
+      "sha256": "badef4052bfa7a40eb7191f5d1f79f6bee6f4ffa710a2a27cf8a4997a8e3555c",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/media_transport.py.json"
+    },
+    {
+      "path": "custom_components/comelit/runtime.py",
+      "blob": "ec22ff3555160b24659e0ded0b5e10ab0fc932ad",
+      "bytes": 114967,
+      "sha256": "32e7a61c9229c6dd43c1211770d54362ca7d595bbc2d9fbf35bdabc6afeb7f2d",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/runtime.py.json"
+    },
+    {
+      "path": "custom_components/comelit/miniapp/controller.py",
+      "blob": "f832b4e3deb51a6329c0c4aa07de095b9564844b",
+      "bytes": 54697,
+      "sha256": "edcb09b13a3e9520b7eeea6d3fe607fd105bfe5de47726034d7d4a8c7e6b9ffc",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/miniapp/controller.py.json"
+    },
+    {
+      "path": "custom_components/comelit/miniapp/views.py",
+      "blob": "a0509ed3086f4b8e75577696cfb6469ba2b9e82a",
+      "bytes": 69142,
+      "sha256": "4a035baeace9221c0d99254d346606a8e567718b9ae60e4ad968ab6d09d10419",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/miniapp/views.py.json"
+    },
+    {
+      "path": "custom_components/comelit/miniapp/webcodecs.py",
+      "blob": "1810b2eedb808acffc10a9cd1f150d5ef5a05047",
+      "bytes": 35449,
+      "sha256": "9c03174a0c7afaf82450c1f02d060e0d8164c784bbd588250a362e124742f4fd",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/miniapp/webcodecs.py.json"
+    },
+    {
+      "path": "custom_components/comelit/frontend/miniapp/webcodecs.js",
+      "blob": "29eb249f2066b87bcaa5a9eb8b5588e93979772c",
+      "bytes": 34015,
+      "sha256": "3da05067cd01ecd21305a478803153fd27b45cc577424725d25f3bfb3217501f",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/frontend/miniapp/webcodecs.js.json"
+    },
+    {
+      "path": "custom_components/comelit/manifest.json",
+      "blob": "e97f39d207b08bb0b4c6a82636bf89a6e0fa25c6",
+      "bytes": 428,
+      "sha256": "d9f1533484b2d3b15d3635256a1024c1774914b5a89f3bd416f2fd17eafcae42",
+      "record": "ops/p136-encrypted-source/custom_components/comelit/manifest.json.json"
+    },
+    {
+      "path": "safety-poc/research/media/v1/entrance_p128_preview.c",
+      "blob": "21b82b941009909411f786d6b50e48f96780b4a1",
+      "bytes": 51066,
+      "sha256": "a0e2bc4db4c3d128e2da8da875c376f172632a1ec56d6ab44c5fa18ca6bf6339",
+      "record": "ops/p136-encrypted-source/safety-poc/research/media/v1/entrance_p128_preview.c.json"
+    },
+    {
+      "path": "safety-poc/research/media/v1/entrance_p128_unified_transport_transform.py",
+      "blob": "e94210090e8f45efffcf8faeb018efe72babbdd7",
+      "bytes": 23314,
+      "sha256": "3c23e666fc278fdf4c242e55bc791cbb70bcc5172c1774874f99e0ecb9539279",
+      "record": "ops/p136-encrypted-source/safety-poc/research/media/v1/entrance_p128_unified_transport_transform.py.json"
+    },
+    {
+      "path": "safety-poc/tests/native/p128_unified_transport_harness.c",
+      "blob": "bb58ffa08ce4b4274c0829237932b4f0a4cc20af",
+      "bytes": 40233,
+      "sha256": "10bd919908de407bcdc7e34dbe7ae02e0ff737b93c1fb15224b292906a9b57b0",
+      "record": "ops/p136-encrypted-source/safety-poc/tests/native/p128_unified_transport_harness.c.json"
+    },
+    {
+      "path": "safety-poc/tests/native/whole_tu_stub_include/glib.h",
+      "blob": "2d2279c605559cdc8008aaaeccc1a18ff33fb122",
+      "bytes": 4158,
+      "sha256": "da24b85397793d4372c8022214566618105b547fde9ee56b41107879ad30eedd",
+      "record": "ops/p136-encrypted-source/safety-poc/tests/native/whole_tu_stub_include/glib.h.json"
+    },
+    {
+      "path": "safety-poc/tests/test_call_state_sensor.py",
+      "blob": "764bd752958ad830dd969be6e9614ac0e7f4e58e",
+      "bytes": 11408,
+      "sha256": "0dd11c7116d1a0d13b171f6bc73305edc47e6474f89ccd6c197a95964fa1ba15",
+      "record": "ops/p136-encrypted-source/safety-poc/tests/test_call_state_sensor.py.json"
+    },
+    {
+      "path": "safety-poc/tests/test_issue319_media_owner_call_adapter.py",
+      "blob": "48dadcdaede41556f1419b4bd5777a3f441ad77e",
+      "bytes": 17772,
+      "sha256": "30087c78189af074c33478a71347e6c50512f87c5ea4899611c7e4164b8533b9",
+      "record": "ops/p136-encrypted-source/safety-poc/tests/test_issue319_media_owner_call_adapter.py.json"
+    },
+    {
+      "path": "safety-poc/tests/test_p116_r60_post_call_fast_recovery.py",
+      "blob": "03edd79fd09db7b410ae908ef448be2d83e60573",
+      "bytes": 19179,
+      "sha256": "e3c89e5db6a8c2bbda03547228aa9a8fecebc1fa92de71b7aeab00e003f22a51",
+      "record": "ops/p136-encrypted-source/safety-poc/tests/test_p116_r60_post_call_fast_recovery.py.json"
+    },
+    {
+      "path": "safety-poc/tests/test_runtime_reliability_hardening.py",
+      "blob": "8db9444d794ab772a41eff4bede076e14352bb33",
+      "bytes": 5750,
+      "sha256": "e106b3e1b85dd86897fc1aabef2ad29dfd634d130f3544908005cdf2d895b5fb",
+      "record": "ops/p136-encrypted-source/safety-poc/tests/test_runtime_reliability_hardening.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_controller_runtime.py",
+      "blob": "90c7e48238debb676101808decdfee1c78aa60be",
+      "bytes": 214893,
+      "sha256": "be1dc87cb62a81a940f2abe922d334d4cb71495184513ba6d9a5bb2b3a8ba3da",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_controller_runtime.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_issue319_call_handoff_reason.py",
+      "blob": "23b564df800bd0925bccf0a97bfb3facfebb62da",
+      "bytes": 6524,
+      "sha256": "42ea0f9b87b8f75af35f6c716e47cf2caba4aa61139eafe4d7dd05c0e1325426",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_issue319_call_handoff_reason.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_issue319_media_owner_emit.py",
+      "blob": "5743be2b0a9d998bbf8faad75ecdafaceaca43b4",
+      "bytes": 9773,
+      "sha256": "27a553504db9d8b74f79c66784463c69f7c1805f24a8aa6730857bcc80ebbcc1",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_issue319_media_owner_emit.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_issue319_offline_qualification.py",
+      "blob": "e81604733f878f45a5c4e47ce6d27bf50d23042c",
+      "bytes": 5521,
+      "sha256": "94c050100480ddde4a3ac8b4cc0b567c2f3d468f5a871080cc83d75934be80ab",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_issue319_offline_qualification.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_issue360_webcodecs_cancel_runtime.py",
+      "blob": "99eec0195e85e434401534cd973d9578e344d13b",
+      "bytes": 17529,
+      "sha256": "a15114d01c39413736b2168374a8403f05d3f4324fa98a6286344016fcea2bf7",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_issue360_webcodecs_cancel_runtime.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_optionf_pr1a_shadow_containment.py",
+      "blob": "4471c9b0aec9c140b191302842ac01bad37128f8",
+      "bytes": 17946,
+      "sha256": "677165919bbfdf387cc901f9bed46c24f8fface1329d6558ede25cabec378a13",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_optionf_pr1a_shadow_containment.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_runtime_r67_observability.py",
+      "blob": "52264a04bb91cdc9c7f497bf2ed1d0d04f44fdce",
+      "bytes": 9537,
+      "sha256": "513e01f895e0cf979e33bb5603cc8dabcb81c188fcb5c1901221075f99765737",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_runtime_r67_observability.py.json"
+    },
+    {
+      "path": "tests/miniapp/test_webcodecs_source_lifecycle.py",
+      "blob": "964060cf6df0468cad608a9dd8dff5b099187639",
+      "bytes": 31402,
+      "sha256": "71dddb31fc048b3c96d464c4705acb8a98aedce2129e7121a67c5cb929a3740d",
+      "record": "ops/p136-encrypted-source/tests/miniapp/test_webcodecs_source_lifecycle.py.json"
+    },
+    {
+      "path": "docs/codex-completion/PROJECT_SPEC.md",
+      "blob": "59478c1774aab283181a76363acfaf54ed0979cf",
+      "bytes": 10219,
+      "sha256": "af8c1ae1f1f7c9c94026a1962b8b0b5ffddef6d3c32ef939e679d2bcf5af48df",
+      "record": "ops/p136-encrypted-source/docs/codex-completion/PROJECT_SPEC.md.json"
+    },
+    {
+      "path": "docs/codex-completion/ACCEPTANCE.md",
+      "blob": "b00a2f88d55d21aa79a0bd2b890bbbbe6768b6b6",
+      "bytes": 8708,
+      "sha256": "4d10dedeae16dcc8045209bea0756cc95680d0ef8f02149da2b341da0223fc69",
+      "record": "ops/p136-encrypted-source/docs/codex-completion/ACCEPTANCE.md.json"
+    },
+    {
+      "path": ".github/workflows/comelit-candidate-package.yml",
+      "blob": "9030608cecdb0425115cecca27f19122176d17b9",
+      "bytes": 3689,
+      "sha256": "0d9aabf9be8fcc6b7fefacb5e5e374781fcbdafe9662a631a3b3876980c2ac22",
+      "record": "ops/p136-encrypted-source/.github/workflows/comelit-candidate-package.yml.json"
+    }
+  ]
+}
