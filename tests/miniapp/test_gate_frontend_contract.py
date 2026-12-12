@@ -89,7 +89,7 @@ def test_reopen_waits_for_the_media_manager_to_confirm_the_release():
     # The openable state is the predicate's own "idle", never "not busy".
     busy = card.split("_intercomChannelBusy(model) {", 1)[1].split("\n  }", 1)[0]
     assert 'this._intercomViewerMode !== "ended" && this._intercomViewerOpen' in busy
-    assert 'return camera.channelState !== "idle" && !ownsViewer;' in busy
+    assert 'return !["idle", "attached"].includes(camera.channelState) && !ownsViewer;' in busy
 
     # No fixed delay and no blind retry: re-arming comes from state updates.
     assert "setTimeout" not in card
@@ -118,6 +118,10 @@ const src =
 const card = new globalThis.__Card();
 const cases = JSON.parse(process.argv[3]);
 const model = (attributes) => ({
+  callState: {
+    state: Object.hasOwn(attributes, "_call") ? attributes._call :
+      {state: "idle", attributes: {media_attached: false}},
+  },
   entranceCamera: {
     entry: { entity_id: "camera.comelit_entrance" },
     state: { state: "idle", attributes },
@@ -211,6 +215,32 @@ def test_channel_gate_is_fail_closed_on_unconfirmed_state(tmp_path):
     for index in (8, 9, 10):
         assert result[index]["state"] == "unknown", (index, result[index])
         assert result[index]["closedBusy"] is True, (index, result[index])
+
+
+def test_channel_gate_distinguishes_live_attached_join_from_preview(tmp_path):
+    base = {"media_phase": "inactive", "media_active": False}
+    def call(state, attached, panel="entrance", event_id="ring-1"):
+        return {"state": state, "attributes": {
+            "panel": panel, "event_id": event_id, "media_attached": attached,
+        }}
+    cases = [
+        dict(base, _call=call("ringing", True)),
+        dict(base, _call=call("ringing", False)),
+        dict(base, _call=call("ringing", True, "gate")),
+        dict(base, _call=call("ringing", True, event_id="")),
+        dict(base, _call=call("error", True)),
+        dict(base, _call=None),
+        dict(base, _call=call("idle", True)),
+        dict(base, media_phase="error", _call=call("ringing", True)),
+    ]
+    rows = _channel_gate(cases, tmp_path)
+    assert rows[0] == {
+        "state": "attached", "closedBusy": False,
+        "closedLabel": None, "openBusy": False,
+    }
+    assert rows[1]["state"] == "waiting"
+    assert all(row["closedBusy"] for row in rows[1:])
+    assert all(not row["openBusy"] for row in rows)
 
 
 def test_reopen_click_is_refused_while_the_channel_is_still_released():

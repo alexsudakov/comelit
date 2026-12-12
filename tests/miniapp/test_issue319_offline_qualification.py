@@ -81,7 +81,7 @@ def test_issue319_real_watchdog_hook_marks_unresolved_boundary() -> None:
     assert decision["production_effect"] is False
 
 
-def test_issue319_runtime_timeout_wires_shadow_boundary_before_failure() -> None:
+def test_issue319_runtime_timeout_wires_diagnostic_shadow_boundary_only() -> None:
     source = (ROOT / "custom_components/comelit/runtime.py").read_text(
         encoding="utf-8"
     )
@@ -90,10 +90,14 @@ def test_issue319_runtime_timeout_wires_shadow_boundary_before_failure() -> None
     method = source[start:end]
 
     boundary = "shadow_hook.note_watchdog_boundary_crossed()"
-    failure = 'self._call_state_tracker().fail_active("call_state_timeout")'
     assert method.count(boundary) == 1
-    assert method.count(failure) == 1
-    assert method.index(boundary) < method.index(failure)
+    # The boundary belongs to the diagnostic shadow model, not to the
+    # production call/media lifecycle. Behavioral assertions are exercised
+    # by the Ring dispatch test and the call-state watchdog regression.
+    assert "fail_active(" not in method
+    assert "remote_release(" not in method
+    assert "_attached_call_handoff" not in method
+    assert "_notify_status(" not in method
 
 
 def test_issue319_continuity_probe_is_bounded_and_production_inert() -> None:

@@ -75,7 +75,9 @@ SAFE_STATE_ATTRIBUTES = frozenset(
 # App card path reports «Состояние канала неизвестно» and the camera cannot be
 # opened at all.  Scope is the entrance camera's registry identity
 # (platform == comelit AND unique_id): no other camera gains them.
-ENTRANCE_MEDIA_STATE_ATTRIBUTES = frozenset({"media_phase", "media_active"})
+ENTRANCE_MEDIA_STATE_ATTRIBUTES = frozenset({
+    "media_phase", "media_active", "media_recovery_admitted",
+})
 DOOR_UNIQUE_IDS = {
     DOOR_ENTRANCE: MAIN_ENTRANCE_UNIQUE_ID,
     DOOR_GATE: MAIN_GATE_UNIQUE_ID,
@@ -145,12 +147,31 @@ class MiniAppWebCodecsTarget:
     camera: Any | None = None
 
 
+async def _release_preview_lease(manager: Any, reason: str, owner: Any) -> None:
+    scoped = getattr(manager, "async_release_preview_owner", None)
+    if owner is not None and callable(scoped):
+        await scoped(reason=reason, owner=owner)
+    else:
+        await manager.async_release(reason=reason)
+
+
 @dataclass(slots=True)
 class MiniAppWebCodecsEntranceLease:
     manager: Any
     transport: Any
     reason: str
     released: bool = False
+    native_owner: Any = None
+
+    def __post_init__(self) -> None:
+        if self.native_owner is None:
+            self.native_owner = getattr(self.transport, "preview_owner", None)
+
+    @property
+    def call_handoff(self) -> bool:
+        if self.native_owner is not None:
+            return bool(self.native_owner.call_handoff)
+        return bool(getattr(self.transport, "ring_observed", False))
 
     @property
     def local_sdp_path(self) -> Path:
@@ -160,7 +181,7 @@ class MiniAppWebCodecsEntranceLease:
         if self.released:
             return
         self.released = True
-        await self.manager.async_release(reason=self.reason)
+        await _release_preview_lease(self.manager, self.reason, self.native_owner)
 
 
 @dataclass(slots=True)
@@ -168,6 +189,13 @@ class MiniAppAttachedWebCodecsEntranceLease:
     controller: "ComelitMiniAppController"
     local_sdp_path: Path
     released: bool = False
+    native_owner: Any = None
+
+    @property
+    def call_handoff(self) -> bool:
+        if self.native_owner is not None:
+            return bool(self.native_owner.call_handoff)
+        return self.controller.attached_call_handoff_for_current_session()
 
     async def release(self) -> None:
         if self.released:
@@ -238,6 +266,7 @@ class ComelitMiniAppController:
         self._webcodecs_entrance_lock = asyncio.Lock()
         self._webcodecs_entrance_park_task: asyncio.Task[None] | None = None
         self._webcodecs_entrance_park_manager: Any | None = None
+        self._webcodecs_entrance_park_owner: Any = None
         self._webcodecs_entrance_park_held = False
         self._attached_viewer_lock = asyncio.Lock()
         self._attached_viewers: dict[tuple[str, str], _AttachedViewerLease] = {}
@@ -622,6 +651,7 @@ class ComelitMiniAppController:
             return MiniAppAttachedWebCodecsEntranceLease(
                 controller=self,
                 local_sdp_path=source_path,
+                native_owner=getattr(session, "owner", None),
             )
 
     async def _request_attached_ring_stop(
@@ -666,28 +696,19 @@ class ComelitMiniAppController:
         except asyncio.CancelledError:
             raise
 
-        request_stop = False
         async with self._attached_viewer_lock:
             key = (token, viewer_id)
             lease = self._attached_viewers.get(key)
             if lease is None or lease.expires_at != expires_at:
                 return
             self._attached_viewers.pop(key, None)
-            request_stop = not self._attached_viewers
             viewer_count = len(self._attached_viewers)
-            resource = self._miniapp_attached_resource
             await self._release_miniapp_attached_resource_locked()
 
         _LOGGER.info(
             "Comelit attached_viewer_expired viewer_count=%s",
             viewer_count,
         )
-        if request_stop:
-            await self._request_attached_ring_stop(
-                "viewer_lease_expired",
-                viewer_count=viewer_count,
-                event_id=resource.ring_event_id if resource is not None else None,
-            )
 
     def _create_attached_viewer_expiry_task(
         self,
@@ -738,9 +759,7 @@ class ComelitMiniAppController:
             loop_now + session_remaining,
             loop_now + ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS,
         )
-        request_stop = False
         viewer_count = 0
-        resource = None
 
         async with self._attached_viewer_lock:
             if action in {"open", "heartbeat"}:
@@ -750,6 +769,10 @@ class ComelitMiniAppController:
                 ):
                     raise MiniAppOperationError("attached_media_not_active")
             existing = self._attached_viewers.pop(key, None)
+            # A delayed heartbeat must not resurrect a closed/expired viewer.
+            # Only an explicit OPEN may create a new viewer lease.
+            if action == "heartbeat" and existing is None:
+                raise MiniAppOperationError("attached_viewer_not_open")
             heartbeat_logged = bool(existing.heartbeat_logged) if existing else False
             if existing is not None:
                 existing.task.cancel()
@@ -777,9 +800,7 @@ class ComelitMiniAppController:
                 viewer_count = len(self._attached_viewers)
             else:
                 viewer_count = len(self._attached_viewers)
-                request_stop = existing is not None and viewer_count == 0
                 if existing is not None:
-                    resource = self._miniapp_attached_resource
                     await self._release_miniapp_attached_resource_locked()
 
         if action == "open":
@@ -790,13 +811,6 @@ class ComelitMiniAppController:
             _LOGGER.info(
                 "Comelit attached_viewer_heartbeat viewer_count=%s",
                 viewer_count,
-            )
-
-        if request_stop:
-            await self._request_attached_ring_stop(
-                "viewer_closed",
-                viewer_count=viewer_count,
-                event_id=resource.ring_event_id if resource is not None else None,
             )
 
         return {
@@ -992,7 +1006,7 @@ class ComelitMiniAppController:
         except asyncio.CancelledError:
             pass
 
-    async def _expire_webcodecs_entrance_park(self, manager: Any) -> None:
+    async def _expire_webcodecs_entrance_park(self, manager: Any, owner: Any) -> None:
         try:
             await asyncio.sleep(_WEBCODECS_ENTRANCE_PARK_SECONDS)
         except asyncio.CancelledError:
@@ -1002,13 +1016,15 @@ class ComelitMiniAppController:
             if (
                 not self._webcodecs_entrance_park_held
                 or self._webcodecs_entrance_park_manager is not manager
+                or self._webcodecs_entrance_park_owner is not owner
             ):
                 return
             self._webcodecs_entrance_park_task = None
             self._webcodecs_entrance_park_manager = None
+            self._webcodecs_entrance_park_owner = None
             self._webcodecs_entrance_park_held = False
             try:
-                await manager.async_release(reason=_WEBCODECS_ENTRANCE_PARK_REASON)
+                await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_PARK_REASON, owner)
             except Exception:
                 _LOGGER.exception(
                     "Comelit Mini App Entrance warm park release failed"
@@ -1035,18 +1051,21 @@ class ComelitMiniAppController:
             if (
                 self._webcodecs_entrance_park_held
                 and self._webcodecs_entrance_park_manager is manager
+                and self._webcodecs_entrance_park_owner is getattr(transport, "preview_owner", None)
             ):
                 await self._cancel_webcodecs_entrance_park_timer_locked()
             else:
                 if self._webcodecs_entrance_park_held:
                     stale_manager = self._webcodecs_entrance_park_manager
+                    stale_owner = self._webcodecs_entrance_park_owner
                     await self._cancel_webcodecs_entrance_park_timer_locked()
                     self._webcodecs_entrance_park_manager = None
+                    self._webcodecs_entrance_park_owner = None
                     self._webcodecs_entrance_park_held = False
                     if stale_manager is not None:
                         try:
-                            await stale_manager.async_release(
-                                reason=_WEBCODECS_ENTRANCE_PARK_REASON
+                            await _release_preview_lease(
+                                stale_manager, _WEBCODECS_ENTRANCE_PARK_REASON, stale_owner
                             )
                         except Exception:
                             _LOGGER.exception(
@@ -1060,10 +1079,11 @@ class ComelitMiniAppController:
                 except Exception as exc:
                     raise MiniAppOperationError("intercom_media_busy") from exc
                 self._webcodecs_entrance_park_manager = manager
+                self._webcodecs_entrance_park_owner = getattr(transport, "preview_owner", None)
                 self._webcodecs_entrance_park_held = True
 
             self._webcodecs_entrance_park_task = self.hass.async_create_task(
-                self._expire_webcodecs_entrance_park(manager)
+                self._expire_webcodecs_entrance_park(manager, self._webcodecs_entrance_park_owner)
             )
             return {
                 "parked": True,
@@ -1086,6 +1106,7 @@ class ComelitMiniAppController:
             if (
                 self._webcodecs_entrance_park_held
                 and self._webcodecs_entrance_park_manager is manager
+                and self._webcodecs_entrance_park_owner is getattr(transport, "preview_owner", None)
                 and getattr(manager, "phase", None) == "active"
                 and getattr(manager, "active", False)
                 and getattr(transport, "active", False)
@@ -1099,25 +1120,28 @@ class ComelitMiniAppController:
                 except Exception as exc:
                     raise MiniAppOperationError("intercom_media_busy") from exc
 
+                park_owner = self._webcodecs_entrance_park_owner
+                viewer_owner = getattr(transport, "preview_owner", None)
                 await self._cancel_webcodecs_entrance_park_timer_locked()
                 self._webcodecs_entrance_park_manager = None
+                self._webcodecs_entrance_park_owner = None
                 self._webcodecs_entrance_park_held = False
                 try:
-                    await manager.async_release(
-                        reason=_WEBCODECS_ENTRANCE_PARK_REASON
-                    )
+                    await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_PARK_REASON, park_owner)
                 except Exception as exc:
                     # Avoid leaking a fresh viewer lease if the ownership
                     # hand-off cannot be completed coherently.
-                    await manager.async_release(
-                        reason=_WEBCODECS_ENTRANCE_VIEWER_REASON
-                    )
+                    await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_VIEWER_REASON, viewer_owner)
                     raise MiniAppOperationError("intercom_media_busy") from exc
 
+                if viewer_owner is not None and (getattr(transport, "preview_owner", None) is not viewer_owner or not manager.active):
+                    await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_VIEWER_REASON, viewer_owner)
+                    raise MiniAppOperationError("intercom_media_busy")
                 return MiniAppWebCodecsEntranceLease(
                     manager=manager,
                     transport=transport,
                     reason=_WEBCODECS_ENTRANCE_VIEWER_REASON,
+                    native_owner=viewer_owner,
                 )
 
             if self._webcodecs_entrance_park_held:
@@ -1126,6 +1150,7 @@ class ComelitMiniAppController:
                 # the manager is the source of truth for its own lease table.
                 await self._cancel_webcodecs_entrance_park_timer_locked()
                 self._webcodecs_entrance_park_manager = None
+                self._webcodecs_entrance_park_owner = None
                 self._webcodecs_entrance_park_held = False
 
             try:

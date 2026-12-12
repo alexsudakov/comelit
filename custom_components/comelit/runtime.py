@@ -141,6 +141,13 @@ _NATIVE_MARKER_PREFIXES = (
     "RTP_",
     "CTPP_TRACE_",
 )
+_P134_SCOPED_MARKERS = frozenset({
+    "P128_ATTACHED_OWNER", "P128_ATTACHED_ACTIVE", "P128_ATTACHED_STOPPING",
+    "P128_ATTACHED_TERMINAL", "P128_CALL_RELEASED", "P128_RING_ADOPTED",
+    "P134_PREVIEW_HANDOFF", "P134_ATTACHED_CALL_ENDED",
+    "P134_ATTACHED_STOP_FLUSHED", "P134_ATTACHED_STOP_ACK",
+    "P134_ATTACHED_CLOSE_CONFIRMED", "P134_ATTACHED_RELEASE_ACK_FLUSHED",
+})
 _NATIVE_MARKER_TAIL_LIMIT = 20
 _NATIVE_PUBLIC_FAILURE_MARKER_LIMIT = 20
 _NATIVE_MARKER_PROTECTED_LIMIT = 40
@@ -383,7 +390,7 @@ _R67_ATTACHED_REFRESH_REASONS = frozenset(
     }
 )
 _R67_ATTACHED_REFRESH_OPCODES = frozenset({"0x0011"})
-_R67_ATTACHED_REFRESH_FRAMES = frozenset({"MEDIAREQ26_OPEN"})
+_R67_ATTACHED_REFRESH_FRAMES = frozenset({"MEDIAREQ26_OPEN", "EMPTY_DATA"})
 _R67_ATTACHED_REFRESH_MARKERS = frozenset(
     {
         "R67_ATTACHED_REFRESH_SESSION_RESET",
@@ -473,6 +480,7 @@ _CALL_ADOPTION_FAILURE_STAGES = frozenset(
     }
 )
 _CANARY_OBSERVABILITY_MARKERS = {
+    **{key: key for key in _P134_SCOPED_MARKERS},
     "R42_CALL_GENERATION": "CALL_INIT_SEEN",
     "R54_CALL_ADOPTION_STARTED": "CALL_ADOPTION_STARTED",
     "R54_INVITE_ACK_SENT": "INVITE_ACK_SENT",
@@ -710,7 +718,8 @@ def _native_gate() -> None:
         raise ComelitRingRuntimeError("native_binary_missing")
     # The previous packaged helper autonomously opens RTPC without the P128
     # reservation file. Refuse to spawn it against this ownership contract.
-    if b"P128_CALL_RELEASED=%u" not in _NATIVE_BINARY.read_bytes():
+    native = _NATIVE_BINARY.read_bytes()
+    if b"P128_CALL_RELEASED=%u" not in native or b"P135_RESERVATION_RECOVERY=%s" not in native:
         raise ComelitRingRuntimeError("unified_native_build_required")
     if not _NATIVE_LIB.is_dir():
         raise ComelitRingRuntimeError("native_library_dir_missing")
@@ -733,12 +742,15 @@ class NativeMediaReservation:
         self.process = process
         self.generation = generation
         self.progress = progress
+        self.terminal_notify: Callable[[], None] | None = None
         self.opened = asyncio.Event()
         self.finished = asyncio.Event()
         self.inactive = asyncio.Event()
         self.ready = False
         self.stopping = False
         self.released = False
+        # Diagnostic provenance for this reservation, never admission proof.
+        self.call_handoff = False
 
     def revoke_readiness(self) -> None:
         self.stopping = True
@@ -751,6 +763,9 @@ class NativeMediaReservation:
         self.released = released
         self.progress = None
         self.finished.set()
+        notify, self.terminal_notify = self.terminal_notify, None
+        if notify is not None:
+            notify()
 
 
 class ComelitRingRuntime:
@@ -787,6 +802,7 @@ class ComelitRingRuntime:
         self._offer_ready = asyncio.Event()
         self._listener_ready = asyncio.Event()
         self._preview_control_process: asyncio.subprocess.Process | None = None
+        self._preview_admission_proof: tuple[asyncio.subprocess.Process, str] | None = None
         self._preview_generation = 0
         self._preview_owner: NativeMediaReservation | None = None
         self._attached_owner: NativeMediaReservation | None = None
@@ -834,6 +850,9 @@ class ComelitRingRuntime:
         self._media_diagnostics = MediaCallDiagnostics()
         self._status_listeners: set[Callable[[], None]] = set()
         self._call_state = ComelitCallStateTracker()
+        # Exact child that emitted the unresolved attributed call. Retain
+        # through reconnect/stop; never infer a remote terminal from exit.
+        self._call_transport_process: asyncio.subprocess.Process | None = None
         self._call_state_timeout_task: asyncio.Task[None] | None = None
         self._shadow_hook = RingShadowHook(ring_shadow, SHADOW_OWNER_LISTENER)
         self._ring_probe_disclosure = RingProbeDisclosure(RING_PROBE_OWNER_LISTENER)
@@ -911,22 +930,21 @@ class ComelitRingRuntime:
         current = asyncio.current_task()
         try:
             await asyncio.sleep(_CALL_STATE_TIMEOUT_SECONDS)
-            snapshot = self._call_state_tracker().snapshot()
-            if snapshot.event_id != event_id:
+            tracker = self._call_state_tracker()
+            snapshot = tracker.snapshot()
+            if snapshot.event_id != event_id or not tracker.active:
                 return
-            # Feed the actual 120-second boundary to the bounded shadow model.
-            # This has no production effect: the shadow emit gate is hard-off.
+            # A local observation deadline is neither a call terminal nor
+            # evidence of transport failure. Keep the active call and media
+            # ownership unchanged until an attributed lifecycle event.
             shadow_hook = getattr(self, "_shadow_hook", None)
             if shadow_hook is not None:
                 shadow_hook.note_watchdog_boundary_crossed()
-            if self._call_state_tracker().fail_active("call_state_timeout"):
-                self._attached_call_handoff = False
-                _LOGGER.warning(
-                    "Comelit call-state watchdog expired after %ss; "
-                    "remote release was not observed",
-                    int(_CALL_STATE_TIMEOUT_SECONDS),
-                )
-                self._notify_status()
+            _LOGGER.warning(
+                "Comelit call-state watchdog reached %ss; "
+                "remote release was not observed; call state unchanged",
+                int(_CALL_STATE_TIMEOUT_SECONDS),
+            )
         except asyncio.CancelledError:
             return
         finally:
@@ -1134,7 +1152,10 @@ class ComelitRingRuntime:
         key, value = line.split("=", 1)
         if not _NATIVE_MARKER_KEY_RE.fullmatch(key):
             return
-        if not key.startswith(_NATIVE_MARKER_PREFIXES):
+        if key in _P134_SCOPED_MARKERS:
+            if not (value.isascii() and value.isdecimal() and 0 < len(value) <= 20):
+                return
+        elif not key.startswith(_NATIVE_MARKER_PREFIXES):
             return
         if key.startswith("R67_") and key not in _R67_ATTACHED_REFRESH_MARKERS:
             return
@@ -1145,7 +1166,9 @@ class ComelitRingRuntime:
             return
 
         vocabulary = _P116_MARKER_VOCABULARIES.get(key)
-        if vocabulary is not None:
+        if key in _P134_SCOPED_MARKERS:
+            safe_value = value
+        elif vocabulary is not None:
             safe_value = value if value in vocabulary else "<redacted>"
         elif key in _RING_PROBE_MARKER_KEYS:
             # Owner-authorized bounded disclosure of the two probe scalars.
@@ -1273,6 +1296,10 @@ class ComelitRingRuntime:
         self._native_marker_ctpp_trace_tail = flattened
 
     def _safe_native_marker_value(self, key: str, value: str) -> str | None:
+        if key in _P134_SCOPED_MARKERS:
+            return value if (
+                value.isascii() and value.isdecimal() and 0 < len(value) <= 20
+            ) else None
         if key.startswith("R67_") and key not in _R67_ATTACHED_REFRESH_MARKERS:
             return None
         if (
@@ -1434,7 +1461,11 @@ class ComelitRingRuntime:
                 safe_value,
             )
             return
-        if key in _R67_VALUE_AWARE_DEDUP_KEYS:
+        if key in _P134_SCOPED_MARKERS:
+            if value_emissions.get(key, 0) >= _OBSERVABILITY_CANARY_EVENT_LIMIT_PER_KEY:
+                return
+            dedup_key = f"{criterion}={safe_value}"
+        elif key in _R67_VALUE_AWARE_DEDUP_KEYS:
             if (
                 value_emissions.get(key, 0)
                 >= _R67_VALUE_AWARE_DEDUP_LIMIT_PER_GENERATION
@@ -1450,7 +1481,7 @@ class ComelitRingRuntime:
         if dedup_key in seen:
             return
         seen.add(dedup_key)
-        if key in _R67_VALUE_AWARE_DEDUP_KEYS:
+        if key in _R67_VALUE_AWARE_DEDUP_KEYS or key in _P134_SCOPED_MARKERS:
             value_emissions[key] = value_emissions.get(key, 0) + 1
 
         _LOGGER.info(
@@ -1813,7 +1844,7 @@ class ComelitRingRuntime:
         self._last_error = None
         self._media_diagnostics.reset()
         self._cancel_call_state_timeout()
-        self._call_state_tracker().reset()
+        self._call_state_tracker().fail_active("listener_stopped_during_call")
         self._notify_status()
         self._shadow_hook.note_state("listener_start")
         self._task = self._entry.async_create_background_task(
@@ -1925,16 +1956,124 @@ class ComelitRingRuntime:
             return False
         return True
 
+    @property
+    def preview_media_owner(self) -> NativeMediaReservation | None:
+        return self._preview_owner
+
+    def _preview_control_ready(self, process: asyncio.subprocess.Process) -> bool:
+        return (
+            process is self._process and process is self._preview_control_process
+            and self.listener_ready and not self._stopping
+            and not self._stop_unconfirmed and process.returncode is None
+            and process.stdin is not None and not process.stdin.is_closing()
+        )
+
+    def preview_local_recovery_confirmed(self, owner: NativeMediaReservation) -> bool:
+        """P135 admission proof, never a remote terminal or call-state verdict."""
+        process = self._process
+        if (
+            process is None or owner is not self._preview_owner or owner.released
+            or not owner.finished.is_set() or owner.process is process
+            or owner.process.returncode is None or not self._preview_control_ready(process)
+        ):
+            return False
+        proof = getattr(self, "_preview_admission_proof", None)
+        if proof is None or proof[0] is not process or proof[1] != "ready":
+            return False
+        # A new attributed attached owner is independent of the dead preview.
+        # It may be joined, but request_preview below will not compete with it.
+        attached = self.attached_media_owner
+        if self.attached_media_busy:
+            return (attached is not None and attached.process is process
+                    and not attached.released and not attached.finished.is_set())
+        return (attached is None or attached.released or
+                (attached.process is not process and attached.process.returncode is not None))
+
+    def _observe_preview_admission(self, process: asyncio.subprocess.Process, line: str) -> None:
+        """Consume only the existing ordered native startup evidence for this child."""
+        proof = getattr(self, "_preview_admission_proof", None)
+        stage = proof[1] if proof is not None and proof[0] is process else None
+        if line in {"P135_TRANSPORT_GUARD=BLOCKED", "P135_RESERVATION_RECOVERY=BLOCKED"}:
+            self._preview_admission_proof = (process, "blocked")
+            self._notify_status()
+        elif line == "P135_TRANSPORT_GUARD=PASS" and stage is None:
+            self._preview_admission_proof = (process, "guard")
+        elif line == "P128_CONTROL_READY=true" and stage == "guard":
+            self._preview_admission_proof = (process, "control")
+        elif (line in {"P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
+                      "P135_RESERVATION_RECOVERY=NO_STALE"} and stage == "control"):
+            self._preview_admission_proof = (process, "admitted")
+        elif line == "V4_RING_LISTENER_READY=true" and stage == "admitted":
+            self._preview_admission_proof = (process, "ready")
+        elif line in {"P128_CONTROL_READY=true", "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
+                      "P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true"} and stage != "ready":
+            # Missing/out-of-order evidence cannot be repaired by a repeat READY.
+            self._preview_admission_proof = (process, "blocked")
+
+    @property
+    def call_recovery_required(self) -> bool:
+        return self._call_state_tracker().state == "error"
+
+    @property
+    def call_recovery_admission_confirmed(self) -> bool:
+        """Local admission after an unresolved call's exact transport died."""
+        if not self.call_recovery_required:
+            return False
+        old = getattr(self, "_call_transport_process", None)
+        process = self._process
+        if (
+            old is None or process is None or old is process
+            or getattr(old, "returncode", None) is None
+            or not self._preview_control_ready(process)
+        ):
+            return False
+        proof = getattr(self, "_preview_admission_proof", None)
+        if proof is None or proof[0] is not process or proof[1] != "ready":
+            return False
+        attached = self.attached_media_owner
+        if self.attached_media_busy or (
+            attached is not None and not attached.released and (
+                attached.process is process or attached.process.returncode is None
+                or not attached.finished.is_set()
+            )
+        ):
+            return False
+        preview = self._preview_owner
+        return (
+            preview is None or preview.released
+            or self.preview_local_recovery_confirmed(preview)
+        )
+
+    @property
+    def call_active(self) -> bool:
+        return self._call_state_tracker().active
+
+    @property
+    def ordinary_preview_blocked(self) -> bool:
+        # A fresh attributed Ring revokes ordinary OPEN. Existing attached
+        # consumers use their join-only path, not this new native reservation.
+        return self.call_active or (
+            self.call_recovery_required and not self.call_recovery_admission_confirmed
+        )
+
     def request_preview(self, progress: Callable[[str], None]) -> NativeMediaReservation:
         process = self._process
         if (
-            process is None or process is not self._preview_control_process
-            or not self.listener_ready or self._stopping
+            process is None or not self._preview_control_ready(process)
         ):
             raise ComelitRingRuntimeError("listener_preview_not_ready")
+        if self.ordinary_preview_blocked:
+            raise ComelitRingRuntimeError("call_preview_admission_blocked")
         current = self._preview_owner
-        if current is not None and current.process is process and not current.released:
-            raise ComelitRingRuntimeError("media_teardown_not_confirmed")
+        if current is not None and not current.released:
+            if not self.preview_local_recovery_confirmed(current):
+                raise ComelitRingRuntimeError("media_teardown_not_confirmed")
+        attached = self.attached_media_owner
+        if self.attached_media_busy or (
+            attached is not None and not attached.released
+            and (attached.process is process or attached.process.returncode is None)
+        ):
+            raise ComelitRingRuntimeError("attached_inbound_media_busy")
 
         self._preview_generation += 1
         owner = NativeMediaReservation(process, self._preview_generation, progress)
@@ -1984,6 +2123,7 @@ class ComelitRingRuntime:
     def _observe_media_control(self, process: asyncio.subprocess.Process, line: str) -> None:
         if process is not getattr(self, "_process", None):
             return
+        self._observe_preview_admission(process, line)
         if line == "P128_CONTROL_READY=true":
             self._preview_control_process = process
         if process is not getattr(self, "_preview_control_process", None):
@@ -2007,6 +2147,16 @@ class ComelitRingRuntime:
                 owner.revoke_readiness()
             elif state in {"released", "rejected", "uncertain"}:
                 owner.finish(released=state != "uncertain")
+        elif key in {"P134_PREVIEW_HANDOFF", "P134_ATTACHED_CALL_ENDED"}:
+            owner = (
+                self._preview_owner if key == "P134_PREVIEW_HANDOFF"
+                else self._attached_owner
+            )
+            if (
+                owner is not None and owner.process is process
+                and value == str(owner.generation) and not owner.finished.is_set()
+            ):
+                owner.call_handoff = True
         elif key == "P130_PREVIEW_RELEASE_DIAG":
             fields = value.split()
             owner = self._preview_owner
@@ -2025,6 +2175,44 @@ class ComelitRingRuntime:
                     "Comelit preview control ACK (seen=%s, rejected=%s, "
                     "queued=%s, flushed=%s)",
                     *fields[1:],
+                )
+        elif key == "P131_PREVIEW_REFRESH":
+            fields = value.split()
+            owner = self._preview_owner
+            if (
+                owner is not None
+                and owner.process is process
+                and not owner.finished.is_set()
+                and len(fields) == 4
+                and fields[0] == str(owner.generation)
+                and all(
+                    field.isascii() and field.isdecimal() and len(field) <= 10
+                    for field in fields[1:3]
+                )
+                and fields[3] in {"0", "1"}
+            ):
+                _LOGGER.warning(
+                    "Comelit preview refresh summary (sent=%s, acknowledged=%s, "
+                    "pending_at_stop=%s)",
+                    *fields[1:],
+                )
+        elif key == "P131_PREVIEW_CONTROL_REJECT":
+            fields = value.split()
+            owner = self._preview_owner
+            masks = {"0", "1", "2", "3", "4", "5", "6", "7"}
+            if (
+                owner is not None
+                and owner.process is process
+                and not owner.finished.is_set()
+                and len(fields) == 3
+                and fields[0] == str(owner.generation)
+                and fields[1] in masks
+                and fields[2] in masks
+            ):
+                _LOGGER.warning(
+                    "Comelit preview control rejection categories "
+                    "(before_release=%s, during_release=%s)",
+                    fields[1], fields[2],
                 )
         elif key == "P128_PREVIEW_RELEASE_TIMEOUT":
             generation, _, flags = value.partition(" ")
@@ -2081,7 +2269,10 @@ class ComelitRingRuntime:
                 owner.progress(line)
 
     async def async_stop(self) -> None:
+        recovery_was_admitted = self.call_recovery_admission_confirmed
         self._stopping = True
+        if recovery_was_admitted:
+            self._notify_status()
         self._shadow_hook.note_state("listener_stop")
         self._cancel_call_state_timeout()
         process = self._process
@@ -2123,7 +2314,7 @@ class ComelitRingRuntime:
         self._attached_media_open.clear()
         self._attached_call_handoff = False
         self._attached_media_closed.clear()
-        self._call_state_tracker().reset()
+        self._call_state_tracker().fail_active("listener_stopped_during_call")
         self._notify_status()
         await self._hass.async_add_executor_job(_remove_door_target)
         await self._hass.async_add_executor_job(_remove_helper_secret)
@@ -2366,8 +2557,7 @@ class ComelitRingRuntime:
         finally:
             self._cancel_call_state_timeout()
             if (
-                not self._stopping
-                and self._last_error is None
+                self._last_error is None
                 and self._call_state_tracker().fail_active("listener_stopped_during_call")
             ):
                 self._notify_status()
@@ -2502,6 +2692,8 @@ class ComelitRingRuntime:
         finally:
             if getattr(self, "_preview_control_process", None) is process:
                 self._preview_control_process = None
+                self._preview_admission_proof = None
+                self._notify_status()
                 for owner in (self._preview_owner, self._attached_owner):
                     if owner is not None and owner.process is process and not owner.finished.is_set():
                         owner.finish(released=False)
@@ -2575,11 +2767,14 @@ class ComelitRingRuntime:
             self._record_post_call_transport_marker(line)
             if (
                 scoped_ring and dispatched_generation
+                and current_process is process
+                and getattr(self, "_call_transport_process", None) is process
                 and line == f"P128_CALL_RELEASED={dispatched_generation}"
             ):
                 pending_ring = None
                 self._cancel_call_state_timeout()
                 if self._call_state_tracker().remote_release():
+                    self._call_transport_process = None
                     self._attached_call_handoff = True
                     self._notify_status()
             elif (
@@ -2599,8 +2794,33 @@ class ComelitRingRuntime:
                 self._offer_ready.set()
                 continue
 
+            if line in {
+                "P135_TRANSPORT_GUARD=PASS",
+                "P135_RESERVATION_RECOVERY=NO_STALE",
+                "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
+            }:
+                _LOGGER.info("Comelit native admission: %s", line)
+                continue
+            if line in {
+                "P135_TRANSPORT_GUARD=BLOCKED",
+                "P135_RESERVATION_RECOVERY=BLOCKED",
+            }:
+                _LOGGER.warning("Comelit native admission: %s", line)
+                continue
+
+            if line in {
+                "P136_LISTENER_ROTATION=DEFERRED",
+                "P136_LISTENER_ROTATION=DRAINED",
+            }:
+                _LOGGER.info("Comelit native listener: %s", line)
+                continue
+            if line == "P136_LISTENER_ROTATION=BOUND_EXPIRED":
+                _LOGGER.warning("Comelit native listener: %s", line)
+                continue
+
             if line == "V4_RING_LISTENER_READY=true":
                 self._listener_ready.set()
+                self._notify_status()
                 _LOGGER.info(
                     "Comelit ring listener READY for persistent 3300s cycle"
                 )
@@ -2750,6 +2970,11 @@ class ComelitRingRuntime:
             if ring is None or (scoped_ring and ring_generation <= dispatched_generation):
                 continue
             event = ring.as_dict()
+            # Record actual child identity before publishing the call state.
+            # Unscoped/unknown ownership is deliberately not recovery proof.
+            self._call_transport_process = (
+                process if scoped_ring and current_process is process else None
+            )
             emitted = await self._async_emit_ring_event(event)
             if scoped_ring:
                 dispatched_generation = ring_generation

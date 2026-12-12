@@ -405,9 +405,20 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             unloaded = False
             _LOGGER.exception("Failed to %s during Comelit unload", label)
 
-    # Tear down every independently owned media surface even when an earlier
-    # one fails. Do not remove objects from hass.data until the whole teardown
-    # and platform unload have succeeded.
+    # Keep the unified listener and its process-bound evidence available
+    # until both media owners report terminal shutdown.
+    if media_manager is not None:
+        await attempt("shut down on-demand media", media_manager.async_shutdown())
+    elif media_transport is not None:
+        await attempt("stop on-demand media transport", media_transport.async_stop())
+
+    if not unloaded:
+        return False
+    if attached_session is not None:
+        await attempt("shut down attached media", attached_session.async_shutdown())
+    if not unloaded:
+        return False
+
     if ring_media is not None:
         await attempt("shut down Ring media", ring_media.async_shutdown())
     if synthetic_ring_media is not None:
@@ -415,12 +426,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "shut down synthetic Ring media",
             synthetic_ring_media.async_shutdown(),
         )
-    if attached_session is not None:
-        await attempt("shut down attached media", attached_session.async_shutdown())
-    if media_manager is not None:
-        await attempt("shut down on-demand media", media_manager.async_shutdown())
-    elif media_transport is not None:
-        await attempt("stop on-demand media transport", media_transport.async_stop())
+    if not unloaded:
+        return False
 
     for label, provider in (
         ("dispose on-demand HA Stream", media_provider),
@@ -431,6 +438,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             dispose = getattr(provider, "async_dispose", None)
             if callable(dispose):
                 await attempt(label, dispose())
+
+    if not unloaded:
+        return False
 
     if supervisor is not None:
         await attempt("stop runtime supervisor", supervisor.async_stop())

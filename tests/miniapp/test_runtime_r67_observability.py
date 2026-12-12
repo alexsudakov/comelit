@@ -195,3 +195,47 @@ def test_existing_native_marker_safety_and_dedup_still_hold(caplog):
     assert sum("marker=R58_STOP_PHASE" in message for message in messages) == 2
     assert any("value=REQUESTED" in message for message in messages)
     assert any("value=CLOSED" in message for message in messages)
+
+
+def test_p134_markers_are_generation_scoped_and_secret_free(caplog):
+    instance = _runtime_instance()
+    with caplog.at_level(logging.INFO, logger=runtime.__name__):
+        for value in ("1", "2", "2", "token=secret"):
+            line = f"P134_ATTACHED_STOP_ACK={value}"
+            instance._remember_native_marker(line)
+            instance._observe_canary_log_marker(line)
+        instance._remember_native_marker("P134_UNKNOWN=123")
+        instance._observe_canary_log_marker("P134_UNKNOWN=123")
+        instance._remember_native_marker("R67_ATTACHED_REFRESH_FRAME=EMPTY_DATA")
+        instance._observe_canary_log_marker("R67_ATTACHED_REFRESH_FRAME=EMPTY_DATA")
+    assert instance._native_marker_tail == [
+        "P134_ATTACHED_STOP_ACK=1", "P134_ATTACHED_STOP_ACK=2",
+        "P134_ATTACHED_STOP_ACK=2", "R67_ATTACHED_REFRESH_FRAME=EMPTY_DATA",
+    ]
+    logs = "\n".join(record.message for record in caplog.records)
+    assert logs.count("marker=P134_ATTACHED_STOP_ACK value=1") == 1
+    assert logs.count("marker=P134_ATTACHED_STOP_ACK value=2") == 1
+    assert "secret" not in logs and "P134_UNKNOWN" not in logs
+    assert "marker=R67_ATTACHED_REFRESH_FRAME value=EMPTY_DATA" in logs
+
+
+def test_p134_handoff_only_marks_exact_owner():
+    instance = _runtime_instance()
+    process = object()
+    instance._process = process
+    instance._preview_control_process = process
+    old = runtime.NativeMediaReservation(process, 1)
+    new = runtime.NativeMediaReservation(process, 2)
+    instance._preview_owner = old
+    instance._attached_owner = new
+    instance._observe_media_control(object(), "P134_PREVIEW_HANDOFF=1")
+    instance._observe_media_control(process, "P134_PREVIEW_HANDOFF=2")
+    assert not old.call_handoff and not new.call_handoff
+    instance._observe_media_control(process, "P134_PREVIEW_HANDOFF=1")
+    assert old.call_handoff and not new.call_handoff
+    instance._observe_media_control(process, "P134_ATTACHED_CALL_ENDED=1")
+    assert not new.call_handoff
+    instance._observe_media_control(process, "P134_ATTACHED_CALL_ENDED=2")
+    assert new.call_handoff
+    assert not old.finished.is_set() and not new.finished.is_set()
+    assert not old.released and not new.released

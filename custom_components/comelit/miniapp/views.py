@@ -583,7 +583,6 @@ class MiniAppCameraMSEView(_MiniAppView):
                 )
             )
 
-        lease = None
         upstream = None
         pump_task: asyncio.Task[None] | None = None
         state_tasks: list[asyncio.Task[None]] = []
@@ -659,6 +658,7 @@ class MiniAppCameraMSEView(_MiniAppView):
                 if message.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                     await close_with_error("mse_ws_closed")
                     break
+        lease = None
 
         try:
             try:
@@ -781,6 +781,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         request: web.Request,
         entity_id: str,
     ) -> web.StreamResponse:
+        lease = None
         _token, session = self._require_session(request)
         if not entity_id.startswith("camera."):
             raise web.HTTPNotFound
@@ -808,6 +809,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         first_source_logged = False
         first_binary_logged = False
         source_task: asyncio.Task[None] | None = None
+        source_owner_finished: asyncio.Future[None] | None = None
         client_watch_task: asyncio.Task[None] | None = None
         entrance_lease = None
         attached_webcodecs = False
@@ -889,6 +891,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             errors += 1
             if code in {
                 "session_limit",
+                "session_cleanup_timeout",
                 "attached_webcodecs_session_limit",
                 "attached_webcodecs_bootstrap_not_ready",
                 "attached_webcodecs_source_failed",
@@ -947,17 +950,36 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 target.kind == "entrance"
                 and await self.controller.attached_webcodecs_entrance_ready()
             )
+
+            async def notify_session_closing() -> None:
+                if not await send_json({"type": "session_closing"}):
+                    raise webcodecs_mod.WebCodecsSourceError(
+                        "session_cleanup_timeout"
+                    )
+
             try:
-                lease = await webcodecs_mod.SESSION_REGISTRY.acquire(entity_id)
-            except webcodecs_mod.WebCodecsSourceError:
-                log_event("session_limit")
-                await close_with_error(
-                    "attached_webcodecs_session_limit"
-                    if attached_webcodecs_candidate
-                    else "session_limit"
+                lease = await webcodecs_mod.SESSION_REGISTRY.acquire(
+                    entity_id,
+                    on_wait=notify_session_closing,
                 )
+            except webcodecs_mod.WebCodecsSourceError as exc:
+                if exc.code == "session_cleanup_timeout":
+                    log_event("session_cleanup_timeout")
+                    await close_with_error(exc.code)
+                else:
+                    log_event("session_limit")
+                    await close_with_error(
+                        "attached_webcodecs_session_limit"
+                        if attached_webcodecs_candidate
+                        else "session_limit"
+                    )
                 return websocket
 
+            lease.defer_release()
+            attached_webcodecs_candidate = (
+                target.kind == "entrance"
+                and await self.controller.attached_webcodecs_entrance_ready()
+            )
             async with lease:
                 log_event("session_open")
                 source_kind = "ordinary_rtsp"
@@ -1043,13 +1065,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 log_event("source_resolved")
 
                 async def produce_units() -> None:
-                    nonlocal queued_bytes, queued_units
+                    nonlocal queued_bytes, queued_units, source_owner_finished
                     unit_source: webcodecs_mod.H264AccessUnitSource | None = None
                     send_source_eof = True
                     first_source_packet_queued = False
                     source_open_queued = False
                     try:
                         unit_source = await source_opener(source)
+                        source_owner_finished = getattr(unit_source, "owner_finished", None)
                         source_open_queued = True
                         await queue.put(
                             ("source_open", webcodecs_mod.monotonic_ms(started))
@@ -1093,6 +1116,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     except webcodecs_mod.WebCodecsSourceError as exc:
                         send_source_eof = False
                         code = exc.code
+                        if source_open_queued and entrance_lease is not None and (
+                            webcodecs_mod.is_expected_pyav_handoff_exit(
+                                exc, handoff=entrance_lease.call_handoff
+                            )
+                        ):
+                            await queue.put(("handoff_exit", code))
+                            return
                         if attached_webcodecs:
                             code = (
                                 "attached_webcodecs_transport_closed"
@@ -1111,25 +1141,25 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         # blocked read when the upstream transport closes.
                         # It is a normal source terminal, not a camera fault.
                         handoff = (
-                            self.controller.attached_call_handoff_for_current_session()
-                            if attached_webcodecs
-                            else self.controller.entrance_ring_handoff_for_current_session()
-                        ) if target.kind == "entrance" else False
-                        if webcodecs_mod.is_expected_pyav_handoff_exit(
+                            entrance_lease is not None and entrance_lease.call_handoff
+                        )
+                        if source_open_queued and webcodecs_mod.is_expected_pyav_handoff_exit(
                             exc, handoff=handoff
                         ):
                             _LOGGER.info(
                                 "Comelit WebCodecs source terminal "
                                 "terminal_cause=source_transport_closed"
                             )
+                            await queue.put(("handoff_exit", "source_open_failed"))
+                            return
                         else:
                             _LOGGER.warning(
-                                "Comelit WebCodecs source failed unexpectedly",
-                                exc_info=True,
+                                "Comelit WebCodecs source failed unexpectedly: %s",
+                                type(exc).__name__,
                             )
                         await queue.put(
                             (
-                                "error",
+                                "unexpected_error",
                                 "attached_webcodecs_transport_closed"
                                 if attached_webcodecs
                                 and source_open_queued
@@ -1186,15 +1216,16 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 if kind == "client_close":
                                     reason = "client_close"
                                     break
-                                if kind == "error":
-                                    if error_is_call_handoff(
-                                        str(code),
+                                if kind in {"error", "handoff_exit", "unexpected_error"}:
+                                    if kind != "unexpected_error" and error_is_call_handoff(
+                                        "attached_webcodecs_transport_closed"
+                                        if attached_webcodecs else str(code),
                                         kind="attached"
                                         if attached_webcodecs
                                         else target.kind,
                                         delivered_units=units,
-                                        ring_handoff=self.controller.entrance_ring_handoff_for_current_session(),
-                                        attached_handoff=self.controller.attached_call_handoff_for_current_session(),
+                                        ring_handoff=bool(entrance_lease and entrance_lease.call_handoff),
+                                        attached_handoff=bool(entrance_lease and entrance_lease.call_handoff),
                                     ):
                                         log_event("source_eof")
                                         _LOGGER.info(
@@ -1204,6 +1235,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                         )
                                         await send_eos("call_handoff")
                                         break
+                                    if kind == "handoff_exit" and attached_webcodecs:
+                                        code = "attached_webcodecs_transport_closed"
                                     if code == "unit_too_large":
                                         log_event("unit_too_large")
                                     elif code == "backlog_exceeded":
@@ -1220,10 +1253,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                             kind="attached"
                                             if attached_webcodecs
                                             else target.kind,
-                                            ring_handoff=(
-                                                self.controller.attached_call_handoff_for_current_session()
-                                                if attached_webcodecs
-                                                else self.controller.entrance_ring_handoff_for_current_session()
+                                            ring_handoff=bool(
+                                                entrance_lease and entrance_lease.call_handoff
                                             ),
                                         )
                                     )
@@ -1314,6 +1345,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             # One teardown body, one cancellation handler: whatever await is
             # interrupted, both child tasks are signalled synchronously before
             # this task unwinds, and the detached release keeps running.
+            if lease is not None:
+                await lease.mark_closing()
             teardown_children = [
                 task
                 for task in (client_watch_task, source_task)
@@ -1321,6 +1354,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             ]
             release_task: asyncio.Task[object] | None = None
             try:
+                # Request producer cancellation while the old upstream can
+                # still deliver packets. Its PyAV owner remains the only
+                # thread that may close the container. Do not wait for the
+                # source before scheduling the independent lease release.
+                if source_task is not None and not source_task.done():
+                    source_task.cancel()
+                    log_event("source_cancel_requested")
                 if entrance_lease is not None:
                     # Release first and never await it directly: `asyncio.wait`
                     # bounds the handler's wait without cancelling the release.
@@ -1335,6 +1375,9 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     if release_task in done:
                         try:
                             release_task.result()
+                            # Local coroutine return is not remote terminal
+                            # proof; the manager retains ownership authority.
+                            log_event("media_release_returned")
                         except asyncio.CancelledError:
                             pass
                         except Exception:
@@ -1366,12 +1409,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         )
                         client_watch_task.add_done_callback(_consume_task_result)
                 if source_task is not None:
-                    source_task.cancel()
+                    # Cancellation was already requested before release.
+                    # A second cancel can interrupt the producer's aclose().
                     done, _pending = await asyncio.wait(
                         {source_task},
                         timeout=webcodecs_mod.WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT,
                     )
                     if source_task in done:
+                        log_event("source_task_joined")
                         try:
                             source_task.result()
                         except asyncio.CancelledError:
@@ -1403,7 +1448,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     release_task.add_done_callback(_consume_task_result)
                 for task in teardown_children:
                     task.add_done_callback(_consume_task_result)
-                    task.cancel()
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
                 if teardown_children:
                     with contextlib.suppress(asyncio.CancelledError):
                         await asyncio.wait(
@@ -1417,6 +1463,19 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 )
                 raise
             finally:
+                async def _release_registry_after_owners_finish():
+                    owners = [
+                        owner
+                        for owner in (source_task, release_task, source_owner_finished)
+                        if owner is not None
+                    ]
+                    if owners:
+                        await asyncio.gather(*owners, return_exceptions=True)
+                    if lease is not None:
+                        await lease.release()
+
+                registry_retirement = asyncio.create_task(_release_registry_after_owners_finish())
+                registry_retirement.add_done_callback(_consume_task_result)
                 # Cancellation of the handler used to skip session_close and
                 # WEBCODECS_SUMMARY. Emit both synchronously, exactly once,
                 # even if the release or child join was interrupted.

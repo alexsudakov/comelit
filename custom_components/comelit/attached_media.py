@@ -406,6 +406,10 @@ class ComelitAttachedRingMediaSession:
         return self._transport.active
 
     @property
+    def owner(self) -> NativeMediaReservation | None:
+        return self._transport.owner
+
+    @property
     def claimed(self) -> bool:
         """Return whether this inbound call media lifecycle already has an owner.
 

@@ -513,6 +513,10 @@ class ComelitEntranceMediaTransport:
         self._runtime = runtime
         self._preview_owner: NativeMediaReservation | None = None
         self._preview_sdp_write: asyncio.Future[None] | None = None
+        self._preview_sdp_cleanup: asyncio.Future[None] | None = None
+        self._preview_cleanup_complete = True
+        self._preview_completed_owner: NativeMediaReservation | None = None
+        self._preview_runtime_unsubscribe: Callable[[], None] | None = None
         self._hass = hass
         self._entry = entry
         self._session = session
@@ -862,9 +866,19 @@ class ComelitEntranceMediaTransport:
     def async_add_status_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Register a bounded diagnostics status listener and return its remover."""
         self._status_listeners.add(callback)
+        runtime = getattr(self, "_runtime", None)
+        subscribe = getattr(runtime, "async_add_status_listener", None)
+        if callable(subscribe) and self._preview_runtime_unsubscribe is None:
+            self._preview_runtime_unsubscribe = subscribe(self._notify_status_bounded)
 
         def remove() -> None:
             self._status_listeners.discard(callback)
+            if not self._status_listeners:
+                unsubscribe = getattr(self, "_preview_runtime_unsubscribe", None)
+                if unsubscribe is not None:
+                    unsubscribe()
+                    self._preview_runtime_unsubscribe = None
+                self._cancel_status_notify()
 
         return remove
 
@@ -1063,6 +1077,10 @@ class ComelitEntranceMediaTransport:
         )
 
     @property
+    def preview_owner(self) -> NativeMediaReservation | None:
+        return getattr(self, "_preview_owner", None)
+
+    @property
     def ring_observed(self) -> bool:
         """Whether the current session saw a confirmed Ring.
 
@@ -1070,6 +1088,9 @@ class ComelitEntranceMediaTransport:
         that is running now.  It is used only to explain that session's end;
         it is not call identity and never starts a media session.
         """
+        if getattr(self, "_runtime", None) is not None:
+            owner = self.preview_owner
+            return owner is not None and owner.call_handoff
         if not getattr(self, "_ring_observed", False):
             return False
         observed_at = getattr(self, "_ring_observed_at", None)
@@ -1087,9 +1108,37 @@ class ComelitEntranceMediaTransport:
             self._notify_status_bounded()
         self._observe_latency_marker(line)
 
+    @property
+    def call_active(self) -> bool:
+        return getattr(getattr(self, "_runtime", None), "call_active", False) is True
+
+    @property
+    def call_recovery_required(self) -> bool:
+        return getattr(getattr(self, "_runtime", None), "call_recovery_required", False) is True
+
+    @property
+    def call_recovery_admission_confirmed(self) -> bool:
+        return (
+            self.call_recovery_required and self._preview_cleanup_confirmed
+            and self._runtime.call_recovery_admission_confirmed
+        )
+
     async def _async_start_preview(self) -> None:
+        if self._stop_calls_in_flight:
+            raise ComelitMediaTransportError(_MEDIA_TEARDOWN_UNCONFIRMED_REASON)
         if self.active:
             return
+        if not self._preview_cleanup_complete or (
+            self._preview_owner is not None and not self._preview_owner.released
+            and not self.preview_local_recovery_confirmed
+        ):
+            raise ComelitMediaTransportError(_MEDIA_TEARDOWN_UNCONFIRMED_REASON)
+        if getattr(self._runtime, "ordinary_preview_blocked", False) is True or (
+            self.call_recovery_required and not self.call_recovery_admission_confirmed
+        ):
+            raise ComelitMediaTransportError("call_preview_admission_blocked")
+        self._preview_cleanup_complete = False
+        self._preview_completed_owner = None
         self._last_error = None
         self._progress.reset()
         self._video_forwarding.clear()
@@ -1105,8 +1154,24 @@ class ComelitEntranceMediaTransport:
         await asyncio.shield(write)
 
         assert self._runtime is not None
-        owner = self._runtime.request_preview(self._observe_preview_progress)
+        previous = self._runtime.preview_media_owner
+        try:
+            owner = self._runtime.request_preview(self._observe_preview_progress)
+        except Exception:
+            # A failed stdin write can already have allocated a reservation.
+            # Keep that exact identity; do not recover using an older owner.
+            attempted = self._runtime.preview_media_owner
+            if attempted is not previous:
+                self._preview_owner = attempted
+            raise
         self._preview_owner = owner
+        loop = asyncio.get_running_loop()
+
+        def notify_terminal() -> None:
+            if self._preview_owner is owner:
+                self._notify_status_bounded()
+
+        owner.terminal_notify = lambda: loop.call_soon(notify_terminal)
         try:
             await asyncio.wait_for(owner.opened.wait(), timeout=_MEDIA_STARTUP_WINDOW_SECONDS)
         except TimeoutError as exc:
@@ -1117,21 +1182,36 @@ class ComelitEntranceMediaTransport:
             raise ComelitMediaTransportError(self._last_error)
 
     @property
-    def preview_teardown_confirmed(self) -> bool:
-        owner = self._preview_owner
+    def _preview_cleanup_confirmed(self) -> bool:
         return (
-            owner is not None and owner.released
-            and self._video_recovery_shim is None and self._preview_sdp_write is None
+            getattr(self, "_preview_cleanup_complete", False)
+            and not self._stop_calls_in_flight and self._video_recovery_shim is None
+            and self._preview_sdp_write is None and self._preview_sdp_cleanup is None
         )
+
+    @property
+    def preview_teardown_confirmed(self) -> bool:
+        # A completed detached stop may have cleared the active pointer.
+        # Only the actual released reservation counts as remote terminal.
+        owner = self._preview_owner or self._preview_completed_owner
+        return (owner is not None and owner.released and self._preview_cleanup_confirmed
+                and self._runtime is not None and self._runtime.preview_media_owner is owner)
+
+    @property
+    def preview_local_recovery_confirmed(self) -> bool:
+        owner = self._preview_owner
+        return (owner is not None and self._preview_cleanup_confirmed
+                and self._runtime is not None
+                and self._runtime.preview_local_recovery_confirmed(owner))
 
     async def _async_stop_preview(self) -> None:
         assert self._runtime is not None
         owner = self._preview_owner
+        self._preview_cleanup_complete = False
         try:
             if owner is not None and not await self._runtime.async_stop_preview(owner):
                 self._last_error = _MEDIA_TEARDOWN_UNCONFIRMED_REASON
                 raise ComelitMediaTransportError(self._last_error)
-            self._preview_owner = None
         finally:
             self._cancel_status_notify()
             self._video_forwarding.clear()
@@ -1143,8 +1223,19 @@ class ComelitEntranceMediaTransport:
                     await asyncio.shield(write)
                 finally:
                     if write.done():
-                        await self._hass.async_add_executor_job(_remove_local_sdp)
+                        cleanup = self._preview_sdp_cleanup
+                        if cleanup is None:
+                            cleanup = self._hass.async_add_executor_job(_remove_local_sdp)
+                            self._preview_sdp_cleanup = cleanup
+                        await asyncio.shield(cleanup)
                         self._preview_sdp_write = None
+                        self._preview_sdp_cleanup = None
+            self._preview_cleanup_complete = True
+        # Never discard an uncertain reservation. A released owner is retained
+        # separately for a manager waiting on a timed-out cleanup.
+        if owner is not None:
+            self._preview_completed_owner = owner
+        self._preview_owner = None
 
     async def async_start(self, panel: str) -> None:
         if panel != "entrance":
@@ -1277,7 +1368,12 @@ class ComelitEntranceMediaTransport:
     async def async_stop(self) -> None:
         """Revoke readiness and join teardown for the current transport."""
         if getattr(self, "_runtime", None) is not None:
-            await self._async_stop_preview()
+            self._stop_calls_in_flight += 1
+            try:
+                await self._async_stop_preview()
+            finally:
+                self._stop_calls_in_flight -= 1
+                self._notify_status_bounded()
             return
 
         self._stop_calls_in_flight = getattr(self, "_stop_calls_in_flight", 0) + 1

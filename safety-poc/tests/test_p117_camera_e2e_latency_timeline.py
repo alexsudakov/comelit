@@ -648,6 +648,35 @@ class MediaTransportEndToEndBootstrapLatencyTests(
         )
         self.tmpdir.cleanup()
 
+    async def _wait_for_native_process(self, scenario, start_task):
+        async def wait_for_spawn():
+            while scenario.current_process is None:
+                if start_task.done():
+                    # Propagate startup errors instead of waiting forever.
+                    await start_task
+                    self.fail("transport start returned without spawning native process")
+                await asyncio.sleep(0.01)
+            return scenario.current_process
+
+        try:
+            return await asyncio.wait_for(wait_for_spawn(), timeout=1)
+        except BaseException:
+            start_task.cancel()
+            await asyncio.gather(start_task, return_exceptions=True)
+            raise
+
+    async def test_native_spawn_wait_propagates_startup_failure(self) -> None:
+        scenario = transport_fixture.NativeScenario()
+
+        async def failed_start():
+            raise RuntimeError("native startup failed")
+
+        start_task = asyncio.create_task(failed_start())
+        with self.assertRaisesRegex(RuntimeError, "native startup failed"):
+            await self._wait_for_native_process(scenario, start_task)
+        self.assertIsNone(scenario.current_process)
+        self.assertTrue(start_task.done())
+
     async def test_cold_bootstrap_stamps_boundaries_in_order(self) -> None:
         scenario = transport_fixture.NativeScenario()
         transport_fixture.media_transport.asyncio.create_subprocess_exec = (
@@ -665,9 +694,7 @@ class MediaTransportEndToEndBootstrapLatencyTests(
 
         # Wait until the native offer is observed (ICE_GATHER=PASS), then
         # feed the remaining upstream markers before releasing MEDIA_ACTIVE.
-        while scenario.current_process is None:
-            await asyncio.sleep(0)
-        process = scenario.current_process
+        process = await self._wait_for_native_process(scenario, start_task)
         await asyncio.wait_for(asyncio.sleep(0.01), timeout=1)
         process.feed_line("ICE_CONNECTED=PASS")
         process.feed_line("ICE_READY=PASS")
@@ -834,7 +861,16 @@ class CameraLatencyWiringStructuralTests(unittest.TestCase):
         release = _function_source(
             self.tree, self.camera, "_async_release_camera_view_media"
         )
-        self.assertIn("_emit_latency_log", release)
+        locked = _function_source(
+            self.tree, self.camera, "_async_release_camera_view_media_locked"
+        )
+        end = _function_source(self.tree, self.camera, "_async_end_camera_view")
+        self.assertIn("async with self._camera_view_lock", release)
+        self.assertIn("await self._async_release_camera_view_media_locked()", release)
+        self.assertIn("async with self._camera_view_lock", end)
+        self.assertIn("await self._async_release_camera_view_media_locked()", end)
+        self.assertIn("_emit_latency_log", locked)
+        self.assertIn("not timeline.emitted", locked)
 
     def test_log_marker_is_stable_and_greppable(self) -> None:
         self.assertIn("COMELIT_CAMERA_E2E_LATENCY", latency_timeline.LOG_MARKER)

@@ -253,6 +253,7 @@ class ComelitMediaSessionManager:
         self._last_error: str | None = None
         self._last_start_failure: _MediaStartFailure | None = None
         self._teardown_unconfirmed = False
+        self._shutdown_requested = False
         self._stop_task: asyncio.Task[Any] | None = None
         self._resume_task: asyncio.Task[None] | None = None
         self._status_listeners: set[Callable[[], None]] = set()
@@ -262,7 +263,35 @@ class ComelitMediaSessionManager:
 
     @property
     def phase(self) -> str:
-        return self._phase
+        # An admissible local recovery is an inactive local media lane, not a
+        # claim that the old remote resource was released. Recheck on acquire.
+        return MEDIA_PHASE_INACTIVE if self.preview_recovery_confirmed else self._phase
+
+    @property
+    def preview_recovery_confirmed(self) -> bool:
+        return (
+            self._phase == MEDIA_PHASE_ERROR and self._teardown_unconfirmed
+            and not self._requires_listener_pause and not self._shutdown_requested
+            and self._stop_task is None and not self._transport.active
+            and all(task is None or task.done() for task in (
+                self._expiry_task, self._watchdog_task, self._resume_task))
+            and (getattr(self._transport, "preview_teardown_confirmed", False)
+                 or getattr(self._transport, "preview_local_recovery_confirmed", False))
+        )
+
+    @property
+    def call_recovery_admission_confirmed(self) -> bool:
+        """Projected permit for a new explicit OPEN, not call termination."""
+        return (
+            not self._requires_listener_pause and not self._shutdown_requested
+            and self.phase == MEDIA_PHASE_INACTIVE and not self._transport.active
+            and self._stop_task is None
+            and not getattr(self._listener, "attached_media_busy", False)
+            and all(task is None or task.done() for task in (
+                self._expiry_task, self._watchdog_task, self._resume_task))
+            and (not self._leases or self.preview_recovery_confirmed)
+            and getattr(self._transport, "call_recovery_admission_confirmed", False) is True
+        )
 
     @property
     def panel(self) -> str | None:
@@ -296,14 +325,15 @@ class ComelitMediaSessionManager:
         return max(0, math.ceil(remaining))
 
     def status(self) -> dict[str, object]:
+        recovered = self.preview_recovery_confirmed
         return {
-            "panel": self._panel,
-            "phase": self._phase,
+            "panel": None if recovered else self._panel,
+            "phase": MEDIA_PHASE_INACTIVE if recovered else self._phase,
             "active": self.active,
-            "started_at": self._started_at.isoformat() if self._started_at else None,
-            "expires_at": self._expires_at.isoformat() if self._expires_at else None,
+            "started_at": self._started_at.isoformat() if self._started_at and not recovered else None,
+            "expires_at": self._expires_at.isoformat() if self._expires_at and not recovered else None,
             "remaining_seconds": self.remaining_seconds,
-            "leases": dict(self._leases),
+            "leases": {} if recovered else dict(self._leases),
             "last_error": self._last_error,
             "last_start_failure": self.last_start_failure,
             "listener_paused": self._listener.media_paused,
@@ -366,16 +396,27 @@ class ComelitMediaSessionManager:
             await cancel_recovery()
 
         async with self._lock:
+            if self._shutdown_requested:
+                raise ComelitMediaSessionError("media_shutdown_in_progress")
             if getattr(self._listener, "attached_media_busy", False):
                 raise ComelitMediaSessionError("attached_inbound_media_busy")
+            if (
+                not self._requires_listener_pause and self._phase != MEDIA_PHASE_ACTIVE
+                and getattr(self._transport, "call_active", False) is True
+            ):
+                # Preserve the existing HA camera attached-claim race path:
+                # no fresh preview may compete with the newly attributed Ring.
+                raise ComelitMediaSessionError("attached_inbound_media_busy")
+            if (
+                not self._requires_listener_pause and self._phase != MEDIA_PHASE_ACTIVE
+                and getattr(self._transport, "call_recovery_required", False) is True
+                and not self.call_recovery_admission_confirmed
+            ):
+                raise ComelitMediaSessionError("call_preview_admission_blocked")
             if self._teardown_unconfirmed:
-                if (
-                    self._requires_listener_pause
-                    or self._stop_task is not None
-                    or not getattr(self._transport, "preview_teardown_confirmed", False)
-                ):
+                if not self.preview_recovery_confirmed:
                     raise ComelitMediaSessionError("media_teardown_unconfirmed")
-                self._teardown_unconfirmed = False
+                self._reset_inactive()
             if self._resume_task is not None and not self._resume_task.done():
                 # A timed-out listener resume is still running; starting media
                 # now would let it resume the listener next to an active
@@ -487,11 +528,23 @@ class ComelitMediaSessionManager:
                 self._async_watch_transport(),
                 "comelit media transport watchdog",
             )
+            for task in (self._expiry_task, self._watchdog_task):
+                task.add_done_callback(self._preview_background_done)
             return self.status()
 
-    async def async_release(self, *, reason: str) -> dict[str, object]:
+    def _preview_background_done(self, task: asyncio.Task[Any]) -> None:
+        if (not self._requires_listener_pause and self._phase == MEDIA_PHASE_ERROR
+                and task in (self._expiry_task, self._watchdog_task)):
+            self._notify_status()
+
+    async def async_release_preview_owner(self, *, reason: str, owner: object) -> dict[str, object]:
+        return await self.async_release(reason=reason, expected_owner=owner)
+
+    async def async_release(self, *, reason: str, expected_owner: object | None = None) -> dict[str, object]:
         self._shadow_hook.note_state("media_session_stop")
         async with self._lock:
+            if expected_owner is not None and getattr(self._transport, "preview_owner", None) is not expected_owner:
+                return self.status()
             count = self._leases.get(reason, 0)
             if count <= 1:
                 self._leases.pop(reason, None)
@@ -514,11 +567,21 @@ class ComelitMediaSessionManager:
 
     async def async_shutdown(self) -> None:
         """Tear media down for config-entry unload without restarting listener."""
+        self._shutdown_requested = True
+        try:
+            await self._async_shutdown()
+        except BaseException:
+            self._shutdown_requested = False
+            self._notify_status()
+            raise
+
+    async def _async_shutdown(self) -> None:
         self._shadow_hook.note_stop_reason("shutdown")
         prepare_listener_shutdown = getattr(
             self._listener, "async_prepare_for_shutdown", None
         )
-        if callable(prepare_listener_shutdown):
+        # Unified preview needs its existing helper to receive RELEASE/CLOSE.
+        if self._requires_listener_pause and callable(prepare_listener_shutdown):
             # This must happen before taking the media lock.  A concurrent
             # release may own that lock while awaiting bounded listener
             # recovery; publishing shutdown first makes it stop admitting new
@@ -691,6 +754,12 @@ class ComelitMediaSessionManager:
                 # older one must not clear it.
                 return
             self._stop_task = None
+            if not self._requires_listener_pause:
+                # In unified preview, project the exact transport proof even
+                # if the original start recovery already timed out.
+                if self._phase == MEDIA_PHASE_ERROR:
+                    self._notify_status()
+                return
             if task.cancelled() or task.exception() is not None:
                 return
             if not self._transport.active:
@@ -861,6 +930,11 @@ class ComelitMediaSessionManager:
             await self._transport.async_stop()
             if self._transport.active:
                 raise ComelitMediaSessionError("media_stop_not_confirmed")
+        except asyncio.CancelledError:
+            self._teardown_unconfirmed = True
+            self._last_error = "teardown_cancelled"
+            self._set_phase(MEDIA_PHASE_ERROR)
+            raise
         except Exception as exc:
             # Fail closed: if upstream media teardown is not confirmed, do not
             # restart the persistent listener and create two concurrent Comelit

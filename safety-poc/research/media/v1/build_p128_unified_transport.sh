@@ -91,5 +91,8 @@ if [[ $# == 1 ]]; then
             mkdir normal-close
             cd normal-close
             /build/p128-harness normal-close
+            mkdir ../rotation
+            cd ../rotation
+            /build/p128-harness rotation
         '
 fi
