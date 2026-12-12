@@ -538,7 +538,9 @@ def test_async_stop_drains_final_intentional_pause_line_and_real_failure_remains
         instance._hass = _FakeHass()
         instance._shadow_hook = _FakeShadowHook()
         instance._cancel_call_state_timeout = lambda: None
-        instance._call_state_tracker = lambda: types.SimpleNamespace(reset=lambda: None)
+        tracker = instance._call_state_tracker()
+        initial_call = tracker.snapshot()
+        assert initial_call.state == "idle"
         instance._notify_status = lambda: None
         instance._media_diagnostics = types.SimpleNamespace(observe_line=lambda _line: None)
         instance._listener_ready = _FakeEvent()
@@ -549,6 +551,8 @@ def test_async_stop_drains_final_intentional_pause_line_and_real_failure_remains
         instance._task = asyncio.create_task(instance._async_read_output(instance._process))
 
         await instance.async_stop()
+        assert tracker.snapshot() == initial_call
+        assert instance._call_state_tracker() is tracker
         return instance
 
     monkeypatch.setattr(runtime, "_touch_stop", lambda: None)
