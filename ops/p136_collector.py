@@ -338,8 +338,15 @@ def main():
     out=dst/'report.json'; out.write_text(json.dumps(report,indent=2,ensure_ascii=True,allow_nan=False)+'\n')
     timeline=dst/'timeline.jsonl'; timeline.write_text(''.join(json.dumps(r,separators=(',',':'))+'\n' for r in rows))
     manifest={p.name:{'bytes':p.stat().st_size,'sha256':sha(p)} for p in (out,timeline)}; (dst/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+    summarize(report,out,manifest)
+
+
+def summarize(report,out,manifest):
+    rows=[r for w in report['docker_logs'] for r in w.get('data',{}).get('rows',[])]
+    counts=Counter(r['marker'] for r in rows)
     print('=== P136 READ ONLY ==='); print('IDENTITY='+json.dumps(report['identity']))
-    print('LOCAL='+json.dumps({k:({'status':v['status'],'data':{a:b for a,b in v.get('data',{}).items() if a!='rows'}} if k not in ('inventory','close_hook_index') else {'status':v['status']}) for k,v in report['ha_local'].get('data',{}).items()}))
+    local=report['ha_local']; local_data=local.get('data',{})
+    print('LOCAL='+json.dumps({'transport':local['status'],'code':local.get('code'),'utc':local_data.get('utc'),'sections':{k:{**{a:b for a,b in v.items() if a!='data'},**({'data':{a:b for a,b in v.get('data',{}).items() if a!='rows'}} if k not in ('inventory','close_hook_index') else {})} for k,v in local_data.items() if isinstance(v,dict)}}))
     print('TOKEN_ACCESS='+report['token_access'])
     for e,x in report['ha_api'].items():
         d=x.get('data',{}); h=d.get('history',{}); print('HA '+e+' '+json.dumps({'transport':x['status'],'current':d.get('current'),'history_status':h.get('status'),'transitions':h.get('data',{}).get('transitions'),'limited':h.get('data',{}).get('limited')}))
@@ -353,6 +360,29 @@ def main():
     for k,v in report['safety'].items(): print(f'{k}={v}')
     print('REPORT='+str(out)); print('MANIFEST='+json.dumps(manifest)); print('=== END P136 READ ONLY ===')
 
+
+def read_latest_report():
+    paths=[p for p in Path('/root').glob('comelit-p136-evidence-*/report.json') if p.is_file() and not p.is_symlink() and not p.parent.is_symlink()]
+    if not paths: raise RuntimeError('REPORT_MISSING')
+    out=max(paths,key=lambda p:p.stat().st_mtime_ns)
+    manifest_path=out.parent/'manifest.json'
+    manifest=json.loads(manifest_path.read_text())
+    for name in ('report.json','timeline.jsonl'):
+        p=out.parent/name
+        entry=manifest[name]
+        if p.is_symlink() or not p.is_file() or entry['bytes']!=p.stat().st_size or entry['sha256']!=sha(p): raise RuntimeError('REPORT_INTEGRITY_FAILED')
+    report=json.loads(out.read_text())
+    if report.get('b44')!=B44 or report.get('window')!=[START,END]: raise RuntimeError('REPORT_IDENTITY_MISMATCH')
+    print('EXISTING_REPORT_INTEGRITY=PASS')
+    print('COLLECTION_REPEATED=NO')
+    summarize(report,out,manifest)
+
 if __name__=='__main__':
-    try: main()
-    except Exception as e: print('COLLECTOR_ERROR='+type(e).__name__); sys.exit(1)
+    try:
+        if sys.argv[1:]==['--latest-report']: read_latest_report()
+        elif not sys.argv[1:]: main()
+        else: raise RuntimeError('INVALID_ARGUMENTS')
+    except Exception as e:
+        print('COLLECTOR_ERROR='+type(e).__name__)
+        if isinstance(e,RuntimeError) and str(e) in ('REPORT_MISSING','REPORT_INTEGRITY_FAILED','REPORT_IDENTITY_MISMATCH','INVALID_ARGUMENTS'): print('COLLECTOR_CODE='+str(e))
+        sys.exit(1)
