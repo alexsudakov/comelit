@@ -330,11 +330,54 @@ p128_allocate_channel(void)
     return 0;
 }
 
+/* P136 D2: explicit application exit, scoped to the current attached
+ * media owner. Never infer intent from a media stop or a lost client. */
+typedef enum {
+    P136_EXIT_NONE, P136_EXIT_REQUESTED, P136_EXIT_WRITING,
+    P136_EXIT_SENT, P136_EXIT_ACKED, P136_EXIT_ABORTED, P136_EXIT_FAILED
+} P136ExitPhase;
+static P136ExitPhase p136_exit_phase;
+static unsigned p136_exit_generation;
+static guint8 p136_exit_ack;
+static gint64 p136_exit_deadline;
+static gboolean p136_exit_wait_reported;
+
+static void
+p136_exit_reset(void)
+{
+    p136_exit_phase = P136_EXIT_NONE;
+    p136_exit_generation = 0;
+    p136_exit_ack = 0;
+    p136_exit_deadline = 0;
+    p136_exit_wait_reported = FALSE;
+}
+
+static gboolean
+p136_local_release_confirmed(unsigned generation)
+{
+    return generation && p136_exit_generation == generation &&
+        p136_exit_phase == P136_EXIT_ACKED;
+}
+
+static gboolean
+p136_exit_wire_started(void)
+{
+    return p128_attached_generation &&
+        p136_exit_generation == p128_attached_generation &&
+        (p136_exit_phase == P136_EXIT_WRITING ||
+         p136_exit_phase == P136_EXIT_SENT ||
+         p136_exit_phase == P136_EXIT_ACKED ||
+         p136_exit_phase == P136_EXIT_FAILED);
+}
+
 static void
 p128_attached_terminal(void)
 {
     gboolean terminal = p128_attached_generation && p128_attached_release &&
-        p128_attached_close && p128_release_reservation_checked(&p137_release_diag.cleanup);
+        p128_attached_close &&
+        (!p136_exit_wire_started() || (p134_attached_stop_ack &&
+         p128_attached_stop_flushed == p128_attached_generation)) &&
+        p128_release_reservation_checked(&p137_release_diag.cleanup);
     if (p128_attached_generation) {
         /* Duplicate ACKs can revisit this check while waiting for CLOSE. */
         guint report = terminal ? 4u : p137_release_diag.cleanup ? 2u : 1u;
@@ -1101,13 +1144,23 @@ p128_drive_attached_stop(void)
          r42_media_stage != R42_MEDIAREQ_OPEN_TX))
         return;
 
+    /* A flushed RELEASE without scoped remote proof is not terminal.
+     * Do not issue a later CTP write that could alias its acknowledgement. */
+    if (p136_exit_wire_started() && !p128_attached_release)
+        return;
+
     guint8 body[R35_MEDIAREQ26_BODY_LEN], packet[R35_CALL_BOUND_PACKET_LEN];
     r42_media_stage = R42_MEDIAREQ_STOP_TX;
     if (!r35_serialize_mediareq26_stop(body, R35_FORM_TUNNEL, p128_attached_channel) ||
         !r35_build_call_bound_packet(packet, p128_attached_connection,
             p128_attached_sequence, p128_attached_ack, body,
-            p128_attached_source, p128_attached_dest) ||
-        !p12_queue_vip_frame(v4_ctpp_channel_id, packet, sizeof(packet),
+            p128_attached_source, p128_attached_dest)) {
+        r42_media_stage = R42_MEDIA_FAILED;
+        return;
+    }
+    if (p136_exit_wire_started())
+        packet[0] = R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN;
+    if (!p12_queue_vip_frame(v4_ctpp_channel_id, packet, sizeof(packet),
             P12_TX_R35_MEDIA_STOP)) {
         r42_media_stage = R42_MEDIA_FAILED;
         return;
@@ -1275,6 +1328,111 @@ p134_ack_completed(void)
     }
 }
 
+/* A local RELEASE consumes one sequence only after the existing P12
+ * writer completes. A replacement INVITE must not update the new call. */
+static void
+p136_exit_tx_completed(void)
+{
+    if (!p136_exit_wire_started() || p136_exit_phase != P136_EXIT_WRITING)
+        return;
+    p128_attached_sequence = p136_exit_ack;
+    if (g_r35_session.call_generation == p136_exit_generation)
+        g_r35_session.call_sequence = p136_exit_ack;
+    p136_exit_phase = P136_EXIT_SENT;
+    p136_exit_deadline = g_get_monotonic_time() +
+        P12_STEP_TIMEOUT_SECONDS * (gint64)G_USEC_PER_SEC;
+    printf("P136_ATTACHED_EXIT_SENT=%u\n", p136_exit_generation);
+    fflush(stdout);
+}
+
+static void
+p136_exit_request(guint64 generation)
+{
+    if (!p128_control_open || !p128_attached_generation ||
+        generation != p128_attached_generation ||
+        generation != g_r35_session.call_generation ||
+        p136_exit_phase != P136_EXIT_NONE || p128_attached_stopping ||
+        p128_call_ambiguous || p128_attached_release_ambiguous ||
+        !r35_call_ready(&g_r35_session) || r42_media_stage != R42_MEDIA_ACTIVE)
+        return;
+    p136_exit_generation = p128_attached_generation;
+    p136_exit_phase = P136_EXIT_REQUESTED;
+    p136_exit_deadline = g_get_monotonic_time() +
+        P12_STEP_TIMEOUT_SECONDS * (gint64)G_USEC_PER_SEC;
+}
+
+static void
+p136_exit_drive(void)
+{
+    gint64 now = g_get_monotonic_time();
+    if (p136_exit_phase == P136_EXIT_SENT && p136_exit_wire_started() &&
+        !p128_attached_release && now >= p136_exit_deadline &&
+        !p136_exit_wait_reported) {
+        p136_exit_wait_reported = TRUE;
+        printf("P136_ATTACHED_EXIT_UNCONFIRMED=%u\n", p136_exit_generation);
+        fflush(stdout);
+    }
+    if (p136_exit_phase != P136_EXIT_REQUESTED)
+        return;
+    if (p136_exit_generation != p128_attached_generation ||
+        p136_exit_generation != g_r35_session.call_generation ||
+        p128_attached_stopping || p128_call_ambiguous ||
+        p128_attached_release_ambiguous || !r35_call_ready(&g_r35_session) ||
+        r42_media_stage != R42_MEDIA_ACTIVE || !pseudotcp_open ||
+        pseudotcp_graceful_stop_started || now >= p136_exit_deadline) {
+        p136_exit_phase = P136_EXIT_ABORTED;
+        return;
+    }
+    P134CallRx *rx = p134_current_rx();
+    if (p12_tx_pending || rx->pending_count || rx->empty_pending ||
+        p128_attached_refresh_deadline || g_r54_tx_state != R54_TX_STATE_IDLE ||
+        v4_door_stage != V4_DOOR_IDLE || v4_door_signal_pending)
+        return;
+    /* Existing STOP admission disarms RTP and cancels maintenance, but the
+     * media STOP write remains behind the separate RELEASE evidence gate. */
+    p128_attached_stop(p136_exit_generation);
+    const guint8 body[3] = {0, R37_OP_RELEASE, 0};
+    guint8 packet[R45_PACKET_MAX_LEN];
+    unsigned length;
+    p136_exit_ack = (guint8)(p128_attached_sequence + 1u);
+    p136_exit_phase = P136_EXIT_WRITING;
+    if (!r45_build_packet(packet, &length, R35_CTP_FLAG_DATA,
+            p128_attached_connection, p128_attached_sequence,
+            p128_attached_ack, body, sizeof(body),
+            p128_attached_source, p128_attached_dest) ||
+        !p12_queue_vip_frame(v4_ctpp_channel_id, packet, length,
+            P12_TX_P136_CALL_RELEASE)) {
+        p136_exit_phase = P136_EXIT_FAILED;
+        return;
+    }
+    (void)p12_flush_tx();
+}
+
+static gboolean
+p136_exit_receive_ack(P134CallRx *rx, gboolean current,
+    const R35CtpEnvelopeView *view)
+{
+    if (!p136_exit_wire_started() || p136_exit_phase != P136_EXIT_SENT ||
+        rx->generation != p136_exit_generation ||
+        p128_attached_release_ambiguous ||
+        view->acknowledgement != p136_exit_ack)
+        return FALSE;
+    p136_exit_phase = P136_EXIT_ACKED;
+    /* If a peer RELEASE crossed ours, its own ACK must still flush. */
+    if (!rx->release_seen)
+        p128_attached_release = TRUE;
+    printf("P136_ATTACHED_EXIT_ACK=%u\n", rx->generation);
+    if (current && !rx->release_seen) {
+        r35_teardown_call(&g_r35_session);
+        r54_tx_clear_wait_deadline();
+        g_r54_tx_state = R54_TX_STATE_IDLE;
+        printf("P128_CALL_RELEASED=%u\n", rx->generation);
+    }
+    fflush(stdout);
+    p128_attached_terminal();
+    return TRUE;
+}
+
 /* Before CTPP parsing, recognize only the RELEASE opcode at its nominal
  * offset. A malformed envelope may still carry that signature. */
 static gboolean
@@ -1335,7 +1493,8 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
     if (g_r35_session.call_generation &&
         (r35_call_ready(&g_r35_session) ||
          (p134_current.generation == g_r35_session.call_generation &&
-          p134_current.release_seen)) &&
+          p134_current.release_seen) ||
+         p136_local_release_confirmed(g_r35_session.call_generation)) &&
         view.connection == (g_r35_session.call_ctp_connection ^ 0x8000u) &&
         memcmp(view.source_raw, g_r35_session.dest_logical, 10) == 0 &&
         memcmp(view.dest_raw, g_r35_session.source_logical, 10) == 0) {
@@ -1394,6 +1553,8 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
             view.sequence == (guint8)(rx->cursor - 1u);
         if (!cursor_ok)
             return FALSE; /* Other independent ACK consumers still scope their own messages. */
+        if (p136_exit_receive_ack(rx, current, &view))
+            return TRUE;
         if (rx->generation == p128_attached_generation &&
             p128_attached_refresh_deadline &&
             g_get_monotonic_time() < p128_attached_refresh_deadline &&
@@ -1409,6 +1570,8 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
             if (!p134_attached_stop_ack) {
                 p134_attached_stop_ack = TRUE;
                 printf("P134_ATTACHED_STOP_ACK=%u\n", rx->generation);
+                if (p136_exit_wire_started())
+                    p128_attached_terminal();
             }
             return TRUE;
         }
@@ -1416,7 +1579,8 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
     }
 
     if (view.flags == R35_CTP_FLAG_DATA && n == 0) {
-        if (!rx->release_seen && view.sequence == rx->cursor) {
+        if (!rx->release_seen && !p136_local_release_confirmed(rx->generation) &&
+            view.sequence == rx->cursor) {
             p134_queue_ack(rx, rx->cursor, TRUE);
             p134_drive_ack();
         }
@@ -1437,6 +1601,8 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
             p137_release_diag.reject = "SHAPE";
         }
     }
+    if (p136_local_release_confirmed(rx->generation) && !release)
+        return TRUE;
     if (!release && !connect && !short_req && !caps)
         return op == R37_OP_RELEASE; /* malformed RELEASE cannot fall through */
 
@@ -1485,6 +1651,9 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
     if (release) {
         rx->release_seen = TRUE;
         rx->release_ack = rx->cursor;
+        if (rx->generation == p128_attached_generation &&
+            p136_local_release_confirmed(rx->generation))
+            p128_attached_release = FALSE; /* The crossed peer ACK must flush. */
         if (attached_candidate) {
             p137_release_diag.accepted = TRUE;
             p137_summary("ACCEPTED");
@@ -1498,7 +1667,8 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
             r54_tx_clear_wait_deadline();
             g_r54_tx_state = R54_TX_STATE_IDLE;
             printf("R37_REMOTE_RELEASE_OBSERVED=true\n");
-            printf("P128_CALL_RELEASED=%u\n", rx->generation);
+            if (!p136_local_release_confirmed(rx->generation))
+                printf("P128_CALL_RELEASED=%u\n", rx->generation);
             fflush(stdout);
         }
     } else if (caps && !(inner[4] & R36_CAP_VIDEO_REQUEST_BIT) && current) {
@@ -1535,6 +1705,8 @@ p128_command(const char *line)
         preview_stop();
     else if (length == 13 && memcmp(line, "attached-stop", 13) == 0)
         p128_attached_stop(generation);
+    else if (length == 13 && memcmp(line, "attached-exit", 13) == 0)
+        p136_exit_request(generation);
 }
 
 /* Read the process's own command pipe on the existing listener tick. Each
@@ -1581,6 +1753,7 @@ p128_control_init(void)
         p128_marker = path;
         p128_control_open = TRUE;
         printf("P128_CONTROL_READY=true\n");
+        printf("P136_APP_EXIT_READY=true\n");
         fflush(stdout);
     }
 }
@@ -1599,7 +1772,8 @@ p136_rotation_busy(void)
      * tracker for an adopted generation is conservatively nonterminal. */
     gboolean call_unreleased = g_r35_session.call_generation &&
         (p134_current.generation != g_r35_session.call_generation ||
-         !p134_current.release_seen);
+         (!p134_current.release_seen &&
+          !p136_local_release_confirmed(g_r35_session.call_generation)));
     return call_unreleased || r35_call_ready(&g_r35_session) ||
         p128_reserved || p128_attached_generation ||
         preview.stage != PREVIEW_IDLE || p12_tx_pending ||
@@ -1673,6 +1847,7 @@ p128_tick(void)
     if (g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY && !p128_reserved)
         (void)r54_tx_drive();
     p134_drive_ack();
+    p136_exit_drive();
     p128_drive_attached_stop();
     preview_drive();
     (void)p136_rotation_poll();
