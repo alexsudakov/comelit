@@ -942,8 +942,23 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         WSMsgType.ERROR,
                     }:
                         break
-                    # Any post-start command is an explicit client
-                    # termination request: no additional commands.
+                    # Only this exact action, on an admitted Mini App
+                    # entrance WSS, may request call-ending authority.
+                    # All existing close/error/EOF paths remain viewer-only.
+                    if (
+                        expires_at is not None and target.kind == "entrance"
+                        and lease is not None and not lease.closing and not lease.released
+                        and entrance_lease is not None
+                        and message.type == WSMsgType.TEXT
+                        and isinstance(message.data, str) and len(message.data) <= 64
+                    ):
+                        try:
+                            action = json.loads(message.data)
+                        except (ValueError, TypeError):
+                            action = None
+                        if action == {"type": "app_exit"}:
+                            await queue.put(("app_exit", "app_exit"))
+                            return
                     break
             except _WEBSOCKET_SEND_ERRORS:
                 pass
@@ -1229,6 +1244,45 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     ):
                                         break
                                     continue
+                                if kind == "app_exit":
+                                    confirmed = False
+                                    if (
+                                        expires_at is not None
+                                        and client_current()
+                                        and lease is not None
+                                        and not lease.closing and not lease.released
+                                        and entrance_lease is not None
+                                    ):
+                                        try:
+                                            # Revalidate the authenticated session
+                                            # before sending a semantic action.
+                                            self._require_session(request)
+                                            if attached_webcodecs:
+                                                confirmed = await self.controller.async_exit_attached_call(
+                                                    event_id, entrance_lease
+                                                )
+                                            else:
+                                                # Ordinary preview uses its existing
+                                                # owner-scoped lease release. Do not
+                                                # force-stop other HA consumers.
+                                                native_owner = entrance_lease.native_owner
+                                                await entrance_lease.release()
+                                                if native_owner is not None:
+                                                    await asyncio.wait_for(
+                                                        native_owner.finished.wait(), timeout=16.0
+                                                    )
+                                                    confirmed = native_owner.released
+                                        except Exception as exc:
+                                            _LOGGER.info(
+                                                "Comelit explicit app exit unconfirmed type=%s",
+                                                type(exc).__name__,
+                                            )
+                                    await send_json({
+                                        "type": "app_exit_result",
+                                        "released": bool(confirmed),
+                                    })
+                                    await send_eos("client_close")
+                                    break
                                 if kind == "client_close":
                                     reason = "client_close"
                                     break
