@@ -115,6 +115,23 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
             return owner
         return None
 
+    async def async_exit_attached_call(
+        self, event_id: str, lease: MiniAppAttachedWebCodecsEntranceLease,
+    ) -> bool:
+        # The authenticated WSS handler holds this lease. Check both the
+        # application event and the actual native owner, not a client-supplied
+        # generation or event name in the post-start exit command.
+        owner = lease.native_owner
+        if (
+            lease.released or owner is None
+            or self.attached_webcodecs_owner(event_id, check_sdp=False) is not owner
+        ):
+            return False
+        session, runtime, _ = self._miniapp_attached_runtime()
+        if session is not lease.session or runtime is None:
+            return False
+        return await runtime.async_exit_attached_call(owner)
+
     async def acquire_attached_webcodecs_entrance(
         self,
         target: MiniAppWebCodecsTarget,

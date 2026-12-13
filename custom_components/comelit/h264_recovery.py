@@ -229,6 +229,41 @@ def _sei_recovery_point_status(nal_payload_after_header: bytes) -> tuple[bool, b
     return False, False
 
 
+def is_h264_random_access_unit(nals: Sequence[bytes]) -> bool:
+    """Recognize the first slice of a qualified H.264 random-access AU.
+
+    The caller supplies one demuxed access unit in NAL order. A container
+    keyframe flag alone is insufficient. Require in-band parameter sets
+    before the first VCL, and for a non-IDR I picture require the existing
+    R24 immediate recovery-point SEI. Do not rewrite slice types.
+    """
+    sps = pps = recovery = False
+    for nal in nals:
+        if not nal or nal[0] & 0x80:
+            return False
+        nal_type = nal[0] & 0x1F
+        if nal_type == 7:
+            sps = len(nal) >= 4
+        elif nal_type == 8:
+            pps = len(nal) >= 2
+        elif nal_type == 6:
+            immediate, malformed = _sei_recovery_point_status(nal[1:])
+            if malformed:
+                return False
+            recovery = recovery or immediate
+        elif 1 <= nal_type <= 5:
+            if not (sps and pps) or nal_type not in (1, 5):
+                return False
+            header = _parse_slice_header(nal[1:])
+            return (
+                header is not None
+                and header[0] == 0
+                and header[1] in (2, 7)
+                and (nal_type == 5 or recovery)
+            )
+    return False
+
+
 def build_recovery_point_sei_nal() -> bytes:
     payload = _BitWriter()
     payload.write_ue(0)
@@ -375,6 +410,8 @@ class _H264BootstrapCache:
         self._last_idr_completed_at: float | None = None
         self._open_units: dict[tuple[int, int], _BootstrapAccessUnit] = {}
         self._last_key_by_ssrc: dict[int, tuple[int, int]] = {}
+        self._live_tail: tuple[int, int, int] | None = None
+        self._tail_ordered = False
 
     def snapshot(self) -> tuple[bytes, ...]:
         packets: list[bytes] = []
@@ -385,6 +422,41 @@ class _H264BootstrapCache:
             packets.append(packet)
             seen.add(packet)
         return tuple(packets)
+
+    def activation_snapshot(self) -> tuple[bytes, ...]:
+        """Replay only a contiguous suffix reaching the current live RTP tail.
+
+        Cached parameter sets and the startup IDR may be separated from
+        current pictures by many missing reference frames. Do not splice
+        such a historical prefix into the late consumer's RTP stream.
+        With no safe suffix, join live and let the access-unit gate await
+        the next random-access point.
+        """
+        packets = self.snapshot()
+        previous = None
+        for packet in packets:
+            rtp = _parse_rtp(packet)
+            if rtp is None or rtp.payload_type != H264_PAYLOAD_TYPE:
+                return ()
+            if previous is not None and (
+                previous.ssrc != rtp.ssrc
+                or ((previous.sequence + 1) & 0xFFFF) != rtp.sequence
+            ):
+                return ()
+            # A marker on an unfinished FU-A cannot complete an IDR.
+            if rtp.marker and (rtp.payload[0] & 0x1F) == 28 and (
+                len(rtp.payload) < 2 or not (rtp.payload[1] & 0x40)
+            ):
+                return ()
+            previous = rtp
+        if (
+            previous is None
+            or not self._tail_ordered
+            or self._live_tail
+            != (previous.ssrc, previous.sequence, previous.timestamp)
+        ):
+            return ()
+        return packets
 
     def _cached_packets(self) -> tuple[bytes, ...]:
         return self.snapshot()
@@ -438,7 +510,18 @@ class _H264BootstrapCache:
     def observe_packet(self, packet: bytes) -> None:
         rtp = _parse_rtp(packet)
         if rtp is None or rtp.payload_type != H264_PAYLOAD_TYPE:
+            self._tail_ordered = False
             return
+        tail = self._live_tail
+        # Late duplicates/reordering must not move the live tail backwards
+        # and make an old cached IDR eligible for replay again.
+        if tail is not None and tail[0] == rtp.ssrc:
+            advance = (rtp.sequence - tail[1]) & 0xFFFF
+            if advance == 0 or advance >= 0x8000:
+                self._tail_ordered = False
+                return
+        self._live_tail = (rtp.ssrc, rtp.sequence, rtp.timestamp)
+        self._tail_ordered = True
         nal_types, usable = _h264_payload_nal_types(rtp.payload)
         if not usable:
             return
@@ -1015,7 +1098,7 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
                     activation_result="already_active",
                 )
                 return True
-            bootstrap = self._bootstrap_cache.snapshot()
+            bootstrap = self._bootstrap_cache.activation_snapshot()
             bootstrap_diagnostics = self._bootstrap_diagnostics_safe()
             self._activation_queues[port] = []
             sent_packets = 0
@@ -1024,7 +1107,11 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
                 port=port,
                 diagnostics=bootstrap_diagnostics,
                 queued_live_packets=0,
-                activation_result="activated",
+                activation_result=(
+                    "activated_live_only"
+                    if bootstrap_diagnostics.snapshot_packet_count and not bootstrap
+                    else "activated"
+                ),
             )
             try:
                 for packet in bootstrap:

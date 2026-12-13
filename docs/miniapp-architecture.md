@@ -97,8 +97,8 @@ gate and CSP cannot be bypassed through an alternate static URL.
 The view inserts the static prefix registered at setup into every local asset
 URL. Lovelace receives the same card URL and the card resolves its lazy
 WebCodecs import relative to that URL. The integration manifest supplies the
-version for both UIs. For the b44 candidate, the index links to assets under
-`/api/comelit/frontend/1.7.32b44/` and keeps its public index URL at
+version for both UIs. For the b45 candidate, the index links to assets under
+`/api/comelit/frontend/1.7.32b45/` and keeps its public index URL at
 `/api/comelit/miniapp`.
 
 After an integration update and Home Assistant restart, reload open dashboard

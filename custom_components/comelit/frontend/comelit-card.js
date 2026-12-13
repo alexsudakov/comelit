@@ -1440,6 +1440,13 @@ class ComelitCard extends HTMLElement {
     }
   }
 
+  requestMiniAppExit() {
+    // This is intentionally not called from tab switch, visibility handlers,
+    // component disconnect or the ordinary viewer close control.
+    if (!this._hass?.comelitMiniApp) return null;
+    return this._intercomViewerElement?.requestAppExit?.() ?? null;
+  }
+
   endEntranceViewing(message) {
     this._intercomViewerGeneration += 1;
     this._entranceResumeGeneration += 1;

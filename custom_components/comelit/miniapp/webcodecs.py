@@ -415,6 +415,13 @@ def has_idr(annexb: bytes) -> bool:
     return any((nal[0] & 0x1F) == 5 for nal in _annexb_nals(annexb))
 
 
+def is_attached_random_access_unit(annexb: bytes) -> bool:
+    """Attached WebCodecs start uses bitstream evidence, not a demux hint."""
+    from ..h264_recovery import is_h264_random_access_unit
+
+    return is_h264_random_access_unit(_annexb_nals(annexb))
+
+
 def prepend_parameter_sets(annexb: bytes, sps: list[bytes], pps: list[bytes]) -> bytes:
     if not has_idr(annexb):
         return annexb
