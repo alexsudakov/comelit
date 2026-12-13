@@ -773,6 +773,8 @@ class NativeMediaReservation:
         self.released = False
         # Diagnostic provenance for this reservation, never admission proof.
         self.call_handoff = False
+        # A distinct, explicit user operation; never retry an uncertain write.
+        self.app_exit_requested = False
 
     def revoke_readiness(self) -> None:
         self.stopping = True
@@ -2131,6 +2133,25 @@ class ComelitRingRuntime:
                 return False
         return owner.released
 
+    async def async_exit_attached_call(self, owner: NativeMediaReservation) -> bool:
+        """End only the current incoming call owned by this admitted viewer.
+
+        Delivery to stdin is not remote proof. The native helper independently
+        scopes the operation and owns completion even if this waiter is lost.
+        """
+        process = owner.process
+        if (
+            owner is not self._attached_owner or owner.finished.is_set()
+            or owner.stopping or not owner.ready or owner.app_exit_requested
+            or getattr(self, "_attached_exit_control_process", None) is not process
+            or not self._preview_control_ready(process) or not self.call_active
+        ):
+            return False
+        owner.app_exit_requested = True
+        if not self._send_media_command(owner, "attached-exit"):
+            return False
+        return await self._async_wait_media_terminal(owner, timeout=16.0)
+
     async def async_stop_attached_media(
         self, timeout: float = 10.0, *, owner: NativeMediaReservation | None = None,
     ) -> bool:
@@ -2159,6 +2180,9 @@ class ComelitRingRuntime:
         if process is not getattr(self, "_preview_control_process", None):
             return
 
+        if line == "P136_APP_EXIT_READY=true":
+            self._attached_exit_control_process = process
+            return
         key, _, value = line.partition("=")
         if key == "P128_PREVIEW":
             generation, _, state = value.partition(" ")
