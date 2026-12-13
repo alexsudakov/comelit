@@ -2130,6 +2130,63 @@ def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeyp
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 
+@pytest.mark.parametrize("message,expected", [
+    ({"type": "app_exit"}, True),
+    ({"type": "close"}, False),
+    ({"type": "app_exit", "generation": 1}, False),
+])
+def test_attached_app_exit_requires_exact_explicit_command(monkeypatch, message, expected):
+    controller, hass = _controller(surveillance_label="Outside")
+    _install_webcodecs_entrance_runtime(hass)
+    coordinator = _install_attached_ring_coordinator(hass)
+    token, _session = controller.sessions.create(424242, 12345678)
+    runtime = hass.data[controller_mod.DOMAIN][controller_mod.DATA_RUNTIMES]["entry-1"]
+    sent = []
+    opened = asyncio.Event()
+
+    async def end_call(owner):
+        assert owner is runtime.attached_media_owner
+        sent.append(owner)
+        return True
+
+    runtime.async_exit_attached_call = end_call
+
+    class _WaitingSource(_AsyncUnitSource):
+        async def __anext__(self):
+            opened.set()
+            await asyncio.Event().wait()
+
+    async def open_sdp(_source):
+        return _WaitingSource([])
+
+    original_next = _CaptureWebSocket.__anext__
+    async def next_after_admission(socket):
+        await opened.wait()
+        return await original_next(socket)
+
+    async def run():
+        await coordinator.attached_session.async_acquire(
+            panel="entrance", reason="camera_view",
+        )
+        with _MSEWebSocketPatch(
+            monkeypatch, _attached_command(),
+            messages=(_FakeWSMessage(views_mod.WSMsgType.TEXT, json.dumps(message)),),
+        ):
+            monkeypatch.setattr(_CaptureWebSocket, "__anext__", next_after_admission)
+            monkeypatch.setattr(
+                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
+            )
+            view = views_mod.MiniAppCameraWebCodecsView(controller)
+            await view.get(_mse_request(controller, token), "camera.comelit_entrance")
+
+    asyncio.run(run())
+    assert len(sent) == int(expected)
+    results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
+               if r["type"] == "app_exit_result"]
+    assert results == ([{"type": "app_exit_result", "released": True}] if expected else [])
+    assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
+
+
 def test_attached_webcodecs_close_preserves_camera_view_until_final_owner(monkeypatch):
     controller, hass = _controller(surveillance_label="Outside")
     _install_webcodecs_entrance_runtime(hass)
