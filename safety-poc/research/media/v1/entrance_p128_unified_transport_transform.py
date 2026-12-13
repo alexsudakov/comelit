@@ -26,11 +26,12 @@ def transform(source: str) -> str:
         ("#include <errno.h>", "#include <errno.h>\n#include <fcntl.h>"),
         ('#define RUN_DIR     "/run/comelit-p2p"',
          '#ifndef RUN_DIR\n#define RUN_DIR     "/run/comelit-p2p"\n#endif'),
-        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_R54_INVITE_ACK,"),
+        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_P136_CALL_RELEASE,\n    P12_TX_R54_INVITE_ACK,"),
         ("static unsigned r42_attempted_call_generation = 0;",
          """static unsigned r42_attempted_call_generation = 0;
 static gboolean p128_reserve(void);
 static void p137_reset_release_diag(void);
+static void p136_exit_reset(void);
 static void p128_attached_stop(guint64 generation);
 static gboolean p128_ignore_invite(const guint8 *body, guint len);
 static gboolean p128_reserved;
@@ -78,6 +79,7 @@ r42_media_profile(guint16 channel)
          """    r42_media_channel_id = channel_id;
     p128_attached_generation = g_r35_session.call_generation;
     p137_reset_release_diag();
+    p136_exit_reset();
     p128_attached_connection = g_r35_session.call_ctp_connection;
     p128_attached_channel = channel_id;
     memcpy(p128_attached_source, g_r35_session.source_logical, 10);
@@ -163,6 +165,10 @@ r42_media_profile(guint16 channel)
 
         case P12_TX_P134_CALL_ACK:
             p134_ack_completed();
+            break;
+
+        case P12_TX_P136_CALL_RELEASE:
+            p136_exit_tx_completed();
             break;
 
         case P12_TX_R54_INVITE_ACK:
