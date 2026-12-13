@@ -460,9 +460,9 @@ frontend using `add_extra_js_url`. It reads `<version>` from its loaded
 /api/comelit/frontend/<version>/comelit-card.js
 ```
 
-For the b44 candidate, the module URL is
-`/api/comelit/frontend/1.7.32b44/comelit-card.js`. Home Assistant registers
-only the loaded manifest version's static prefix at startup, so a b44 startup
+For the b45 candidate, the module URL is
+`/api/comelit/frontend/1.7.32b45/comelit-card.js`. Home Assistant registers
+only the loaded manifest version's static prefix at startup, so a b45 startup
 does not serve assets at the previous version's URL.
 
 The JS bundle contains no secrets.

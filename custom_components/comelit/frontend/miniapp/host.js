@@ -5,6 +5,9 @@
   const card = document.getElementById("comelitCard");
   const startupStatus = document.getElementById("startupStatus");
   const fatalError = document.getElementById("fatalError");
+  const exitButton = document.getElementById("exitMiniApp");
+  let exitInFlight = false;
+  let exitAttempted = false;
   const webcodecsDebug =
     new URLSearchParams(window.location.search).get("webcodecs_debug") === "1";
 
@@ -1851,6 +1854,7 @@
   }
 
   function applyState(result) {
+    if (exitInFlight || exitAttempted) return;
     if (hass) {
       hass.states = result.states || {};
       card.hass = hass;
@@ -1893,6 +1897,45 @@
     }, 2000);
   }
 
+  async function closeMiniApp() {
+    if (exitInFlight) return;
+    if (exitAttempted) {
+      card?.endEntranceViewing?.();
+      telegram.close();
+      return;
+    }
+    exitInFlight = true;
+    if (exitButton) exitButton.disabled = true;
+    if (card) card.inert = true;
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+    startupStatus.classList.remove("ready");
+    startupStatus.textContent = "Завершение сеанса…";
+    try {
+      const result = card?.requestMiniAppExit?.();
+      if (result === null || result === undefined || await result === true) {
+        card?.endEntranceViewing?.();
+        telegram.close();
+        return;
+      }
+    } catch (_) {
+      // Delivery or terminal proof is unknown. Never resend the command.
+    } finally {
+      exitAttempted = true;
+      exitInFlight = false;
+    }
+    card?.endEntranceViewing?.();
+    startupStatus.textContent = "Завершение домофона не подтверждено. Можно закрыть окно.";
+    if (exitButton) {
+      exitButton.textContent = "Закрыть окно";
+      exitButton.disabled = false;
+    }
+  }
+
+  exitButton?.addEventListener("click", closeMiniApp);
+
   async function start() {
     await authenticate();
     await refreshBootstrap();
@@ -1914,6 +1957,7 @@
 
     startupStatus.textContent = "Подключено";
     startupStatus.classList.add("ready");
+    if (exitButton && typeof telegram?.close === "function") exitButton.hidden = false;
     scheduleRefresh();
   }
 

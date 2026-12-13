@@ -20,8 +20,8 @@ until reload. An older Lovelace card can still open Entrance over HLS through
 the public Home Assistant camera stream during that window.
 
 Comelit registers the Lovelace module automatically at
-`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For the b44
-candidate this is `/api/comelit/frontend/1.7.32b44/comelit-card.js`. Remove any
+`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For the b45
+candidate this is `/api/comelit/frontend/1.7.32b45/comelit-card.js`. Remove any
 manually configured Comelit card resource, including unversioned paths and
 previously versioned URLs, from Lovelace Resources or YAML resources before
 reloading clients.

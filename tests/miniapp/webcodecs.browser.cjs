@@ -1009,6 +1009,32 @@ async function main() {
     await page.waitForFunction(base => window.__webcodecs.sockets[base + 1].readyState === WebSocket.CLOSED, beforeRing);
     console.log("P136_RING_EXPLICIT_REOPEN_BROWSER=PASS");
 
+    // Ordinary close is viewer-only. Only the dedicated Mini App action
+    // sends app_exit, and duplicate clicks share one result.
+    assert.equal(await page.evaluate(() => {
+      const card = document.getElementById("card");
+      return card.requestMiniAppExit() === null;
+    }), true);
+    await page.evaluate(() => document.getElementById("card").shadowRoot
+      .querySelector("[data-intercom-camera-toggle]").click());
+    await page.waitForFunction(base => window.__webcodecs.sockets.length === base + 3, beforeRing);
+    await page.waitForFunction(base => window.__webcodecs.sockets[base + 2].sent.length === 1, beforeRing);
+    const exitResult = await page.evaluate(async base => {
+      const card = document.getElementById("card");
+      const socket = window.__webcodecs.sockets[base + 2];
+      socket.readyState = WebSocket.CLOSED;
+      const disconnected = await card.requestMiniAppExit();
+      socket.readyState = WebSocket.OPEN;
+      const first = card.requestMiniAppExit();
+      const second = card.requestMiniAppExit();
+      const same = first === second;
+      socket.emitText({type: "app_exit_result", released: true});
+      return {disconnected, same, released: await first,
+        sent: socket.sent.filter(raw => JSON.parse(raw).type === "app_exit").length};
+    }, beforeRing);
+    assert.deepEqual(exitResult, {disconnected: false, same: true, released: true, sent: 1});
+    console.log("P136_EXPLICIT_EXIT_BROWSER_MOCK=PASS");
+
     console.log("webcodecs mock canary: PASS");
   } finally {
     await browser.close();

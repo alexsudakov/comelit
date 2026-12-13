@@ -807,6 +807,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         source_owner_finished: asyncio.Future[None] | None = None
         client_watch_task: asyncio.Task[None] | None = None
         entrance_lease = None
+        release_task: asyncio.Task[object] | None = None
         attached_watch_task: asyncio.Task[None] | None = None
         attached_webcodecs = False
         queued_bytes = 0
@@ -930,6 +931,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         await websocket.close()
 
         async def watch_webcodecs_client_close() -> None:
+            exit_queued = False
             try:
                 async for message in websocket:
                     if server_closing:
@@ -942,8 +944,27 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         WSMsgType.ERROR,
                     }:
                         break
-                    # Any post-start command is an explicit client
-                    # termination request: no additional commands.
+                    # Only this exact action, on an admitted Mini App
+                    # entrance WSS, may request call-ending authority.
+                    # All existing close/error/EOF paths remain viewer-only.
+                    if (
+                        expires_at is not None and target.kind == "entrance"
+                        and lease is not None and not lease.closing and not lease.released
+                        and entrance_lease is not None
+                        and message.type == WSMsgType.TEXT
+                        and isinstance(message.data, str) and len(message.data) <= 64
+                    ):
+                        try:
+                            action = json.loads(message.data)
+                        except (ValueError, TypeError):
+                            action = None
+                        if action == {"type": "app_exit"}:
+                            if not exit_queued:
+                                exit_queued = True
+                                await queue.put(("app_exit", "app_exit"))
+                            # Keep observing disconnect until the queued action
+                            # is admitted; duplicate commands have no effect.
+                            continue
                     break
             except _WEBSOCKET_SEND_ERRORS:
                 pass
@@ -1229,6 +1250,49 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     ):
                                         break
                                     continue
+                                if kind == "app_exit":
+                                    confirmed = False
+                                    if (
+                                        expires_at is not None
+                                        and client_current()
+                                        and lease is not None
+                                        and not lease.closing and not lease.released
+                                        and entrance_lease is not None
+                                    ):
+                                        try:
+                                            # Revalidate the authenticated session
+                                            # before sending a semantic action.
+                                            self._require_session(request)
+                                            if attached_webcodecs:
+                                                confirmed = await self.controller.async_exit_attached_call(
+                                                    event_id, entrance_lease
+                                                )
+                                            else:
+                                                # Ordinary preview uses its existing
+                                                # owner-scoped lease release. Do not
+                                                # force-stop other HA consumers.
+                                                native_owner = entrance_lease.native_owner
+                                                release_task = asyncio.ensure_future(
+                                                    entrance_lease.release()
+                                                )
+                                                # Keep the release alive if the confirmation
+                                                # deadline or the handler cancels this wait.
+                                                async with asyncio.timeout(16.0):
+                                                    await asyncio.shield(release_task)
+                                                    if native_owner is not None:
+                                                        await native_owner.finished.wait()
+                                                        confirmed = native_owner.released
+                                        except Exception as exc:
+                                            _LOGGER.info(
+                                                "Comelit explicit app exit unconfirmed type=%s",
+                                                type(exc).__name__,
+                                            )
+                                    await send_json({
+                                        "type": "app_exit_result",
+                                        "released": bool(confirmed),
+                                    })
+                                    await send_eos("client_close")
+                                    break
                                 if kind == "client_close":
                                     reason = "client_close"
                                     break
@@ -1285,6 +1349,19 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 log_event("first_source_packet")
                             if item.codec:
                                 codec = item.codec
+                            keyframe = item.keyframe
+                            if attached_webcodecs:
+                                # WebCodecs requires a random-access first chunk.
+                                # A late RTP consumer may initially demux only
+                                # dependent pictures. Wait within the existing
+                                # session/consumer lifetime, without a new OPEN,
+                                # reclassifying arbitrary I pictures or disturbing
+                                # the recording and other leases.
+                                keyframe = webcodecs_mod.is_attached_random_access_unit(
+                                    item.payload
+                                )
+                                if sequence == 0 and not keyframe:
+                                    continue
                             if codec is None:
                                 sps, _pps = webcodecs_mod.split_sps_pps(item.payload)
                                 codec = webcodecs_mod.derive_avc1_codec_from_sps(
@@ -1326,7 +1403,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 sequence=sequence,
                                 media_pts_us=item.media_pts_us or 0,
                                 pts_valid=item.media_pts_us is not None,
-                                keyframe=item.keyframe,
+                                keyframe=keyframe,
                                 payload=item.payload,
                                 source_elapsed_us=item.source_elapsed_us,
                                 send_elapsed_us=send_elapsed_us,
@@ -1337,7 +1414,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 break
                             units += 1
                             bytes_sent += len(item.payload)
-                            if item.keyframe:
+                            if keyframe:
                                 keyframes += 1
                             if not first_binary_logged:
                                 first_binary_logged = True
@@ -1370,7 +1447,6 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 for task in (client_watch_task, source_task, attached_watch_task)
                 if task is not None
             ]
-            release_task: asyncio.Task[object] | None = None
             try:
                 # Request producer cancellation while the old upstream can
                 # still deliver packets. Its PyAV owner remains the only
@@ -1379,13 +1455,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 if source_task is not None and not source_task.done():
                     source_task.cancel()
                     log_event("source_cancel_requested")
-                if entrance_lease is not None:
+                if release_task is None and entrance_lease is not None:
+                    release_task = asyncio.ensure_future(entrance_lease.release())
+                if release_task is not None:
                     # Release first and never await it directly: `asyncio.wait`
                     # bounds the handler's wait without cancelling the release.
                     # An unfinished release keeps the manager in its own
                     # non-idle phase, which is what still refuses a second
                     # owner.
-                    release_task = asyncio.ensure_future(entrance_lease.release())
                     done, _pending = await asyncio.wait(
                         {release_task},
                         timeout=webcodecs_mod.WEBCODECS_RELEASE_JOIN_SECONDS,

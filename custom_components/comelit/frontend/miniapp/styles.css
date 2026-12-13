@@ -59,3 +59,19 @@ ha-card {
 .fatal-error {
   color: var(--error-color);
 }
+
+.miniapp-exit {
+  width: 100%;
+  margin-top: 10px;
+  min-height: 40px;
+  border: 1px solid var(--divider-color);
+  border-radius: 10px;
+  color: var(--primary-text-color);
+  background: var(--card-background-color);
+  font: inherit;
+  cursor: pointer;
+}
+
+.miniapp-exit:disabled {
+  opacity: 0.5;
+}

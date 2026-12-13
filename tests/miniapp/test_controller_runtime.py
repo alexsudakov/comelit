@@ -2082,6 +2082,69 @@ def test_attached_webcodecs_active_ring_selects_miniapp_sdp_without_second_media
     assert events == ["activate_miniapp_output", "pyav_open:attached-miniapp-rtp.sdp"]
 
 
+
+@pytest.mark.parametrize("start_kind", ["idr", "recovery", "none"])
+def test_attached_webcodecs_waits_for_proven_random_access(monkeypatch, start_kind):
+    controller, hass = _controller(surveillance_label="Outside")
+    manager, _ = _install_webcodecs_entrance_runtime(hass)
+    coordinator = _install_attached_ring_coordinator(hass)
+    token, _ = controller.sessions.create(424242, 12345678)
+    h264 = _h264_recovery_mod()
+    start = b"\x00\x00\x00\x01"
+    parameter_sets = start + b"\x67\x64\x00\x29" + start + b"\x68\xee"
+    delta = start + b"\x41\xc0"
+    bare_i = parameter_sets + start + b"\x41\xb8"
+    payload = parameter_sets + (
+        start + b"\x65\x88" if start_kind == "idr" else
+        start + h264.build_recovery_point_sei_nal() + start + b"\x41\xb8"
+    )
+
+    def au(data, keyframe, pts):
+        return webcodecs_mod.H264AccessUnit(
+            payload=data, keyframe=keyframe, media_pts_us=pts,
+            codec="avc1.640029",
+        )
+
+    # Both the initial delta and a non-IDR I picture without recovery SEI
+    # carry deliberately misleading demux key hints.
+    units = [au(delta, True, 0), au(bare_i, True, 40000)]
+    if start_kind != "none":
+        units.append(au(payload, False, 80000))
+    units.append(au(delta, False, 120000))
+
+    async def open_sdp(_source):
+        return _AsyncUnitSource(units)
+
+    async def run():
+        await coordinator.attached_session.async_acquire(
+            panel="entrance", reason="camera_view",
+        )
+        with _MSEWebSocketPatch(
+            monkeypatch, _attached_command(), messages=("wait_forever",),
+        ):
+            monkeypatch.setattr(
+                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp,
+            )
+            view = views_mod.MiniAppCameraWebCodecsView(controller)
+            await view.get(_mse_request(controller, token), "camera.comelit_entrance")
+
+    asyncio.run(run())
+    socket = _CaptureWebSocket.instances[-1]
+    frames = [webcodecs_mod.decode_webcodecs_frame(raw) for raw in socket.binaries]
+    texts = _json_texts(socket)
+    if start_kind == "none":
+        assert frames == []
+        assert all(row["type"] != "hello" for row in texts)
+    else:
+        assert [f.payload for f in frames] == [payload, delta]
+        assert [f.sequence for f in frames] == [1, 2]
+        assert [f.keyframe for f in frames] == [True, False]
+        assert sum(row["type"] == "hello" for row in texts) == 1
+    assert manager.acquire_calls == []
+    assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
+    assert coordinator.attached_transport.stop_calls == 0
+
+
 @pytest.mark.parametrize("change_call", [False, True])
 def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeypatch, change_call):
     controller, hass = _controller(surveillance_label="Outside")
@@ -2127,6 +2190,71 @@ def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeyp
     assert manager.acquire_calls == []
     assert coordinator.attached_transport.start_calls == 0
     assert coordinator.attached_transport.activate_miniapp_output_calls == 0
+    assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
+
+
+@pytest.mark.parametrize("message,followup,expected", [
+    ({"type": "app_exit"}, "wait", True),
+    ({"type": "app_exit"}, "duplicate", True),
+    ({"type": "app_exit"}, "disconnect", False),
+    ({"type": "close"}, "wait", False),
+    ({"type": "app_exit", "generation": 1}, "wait", False),
+])
+def test_attached_app_exit_requires_exact_explicit_command(monkeypatch, message, followup, expected):
+    controller, hass = _controller(surveillance_label="Outside")
+    _install_webcodecs_entrance_runtime(hass)
+    coordinator = _install_attached_ring_coordinator(hass)
+    token, _session = controller.sessions.create(424242, 12345678)
+    runtime = hass.data[controller_mod.DOMAIN][controller_mod.DATA_RUNTIMES]["entry-1"]
+    sent = []
+    opened = asyncio.Event()
+
+    async def end_call(owner):
+        assert owner is runtime.attached_media_owner
+        sent.append(owner)
+        return True
+
+    runtime.async_exit_attached_call = end_call
+
+    class _WaitingSource(_AsyncUnitSource):
+        async def __anext__(self):
+            opened.set()
+            await asyncio.Event().wait()
+
+    async def open_sdp(_source):
+        return _WaitingSource([])
+
+    original_next = _CaptureWebSocket.__anext__
+    async def next_after_admission(socket):
+        await opened.wait()
+        return await original_next(socket)
+
+    async def run():
+        await coordinator.attached_session.async_acquire(
+            panel="entrance", reason="camera_view",
+        )
+        messages = [_FakeWSMessage(views_mod.WSMsgType.TEXT, json.dumps(message))]
+        if followup == "duplicate":
+            messages.append(_FakeWSMessage(views_mod.WSMsgType.TEXT, json.dumps(message)))
+        if followup == "disconnect":
+            messages.append(_FakeWSMessage(views_mod.WSMsgType.CLOSE))
+        else:
+            messages.append("wait_forever")
+        with _MSEWebSocketPatch(
+            monkeypatch, _attached_command(), messages=messages,
+        ):
+            monkeypatch.setattr(_CaptureWebSocket, "__anext__", next_after_admission)
+            monkeypatch.setattr(
+                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
+            )
+            view = views_mod.MiniAppCameraWebCodecsView(controller)
+            await view.get(_mse_request(controller, token), "camera.comelit_entrance")
+
+    asyncio.run(run())
+    assert len(sent) == int(expected)
+    results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
+               if r["type"] == "app_exit_result"]
+    assert results == ([{"type": "app_exit_result", "released": True}] if expected else [])
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 
@@ -5045,8 +5173,9 @@ def test_webcodecs_client_close_drives_real_manager_teardown_and_listener_resume
     assert manager.active is False
 
 
+@pytest.mark.parametrize("explicit_exit", [False, True])
 def test_webcodecs_handler_cancellation_still_releases_the_lease(
-    monkeypatch, caplog
+    monkeypatch, caplog, explicit_exit
 ):
     """Cancelling the request must not skip the lease hand-back."""
 
@@ -5096,6 +5225,14 @@ def test_webcodecs_handler_cancellation_still_releases_the_lease(
         await asyncio.wait_for(finished.wait(), timeout=2.0)
         return leftover, closed_at_cancel
 
+    if explicit_exit:
+        client_messages = (
+            _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"app_exit"}'),
+            "wait_forever",
+        )
+    else:
+        client_messages = (_FakeWSMessage(views_mod.WSMsgType.CLOSE),)
+
     with caplog.at_level(
         logging.INFO, logger="custom_components.comelit.miniapp.views"
     ):
@@ -5104,7 +5241,7 @@ def test_webcodecs_handler_cancellation_still_releases_the_lease(
             _FakeWSMessage(
                 views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'
             ),
-            messages=(_FakeWSMessage(views_mod.WSMsgType.CLOSE),),
+            messages=client_messages,
         ):
             leftover, closed_at_cancel = asyncio.run(run())
 
@@ -5117,9 +5254,10 @@ def test_webcodecs_handler_cancellation_still_releases_the_lease(
     # owner got its queued close instead of holding the source forever.
     assert source.closed is True
     messages = [record.getMessage() for record in caplog.records]
+    expected_phase = "cancelled" if explicit_exit else "handler_cancelled"
     assert any(
         "COMELIT_MINIAPP_WEBCODECS_CLOSE_TEARDOWN" in message
-        and "phase=handler_cancelled" in message
+        and f"phase={expected_phase}" in message
         for message in messages
     )
 
