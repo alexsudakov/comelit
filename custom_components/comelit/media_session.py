@@ -375,7 +375,9 @@ class ComelitMediaSessionManager:
         self._phase = phase
         self._notify_status()
 
-    async def async_acquire(self, *, panel: str, reason: str) -> dict[str, object]:
+    async def async_acquire(
+        self, *, panel: str, reason: str, expected_owner: object | None = None
+    ) -> dict[str, object]:
         self._shadow_hook.note_state("media_session_start")
         if panel != "entrance":
             raise ComelitMediaSessionError("unsupported_media_panel")
@@ -396,6 +398,11 @@ class ComelitMediaSessionManager:
             await cancel_recovery()
 
         async with self._lock:
+            if expected_owner is not None and (
+                self._phase != MEDIA_PHASE_ACTIVE
+                or getattr(self._transport, "preview_owner", None) is not expected_owner
+            ):
+                raise ComelitMediaSessionError("media_session_state_mismatch")
             if self._shutdown_requested:
                 raise ComelitMediaSessionError("media_shutdown_in_progress")
             if getattr(self._listener, "attached_media_busy", False):

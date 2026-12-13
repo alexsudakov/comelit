@@ -118,4 +118,4 @@ jobs:
         run: |
           test ! -e miniapp
           test ! -e custom_components/comelit/frontend/miniapp/comelit-card.js
-          grep -F '/api/comelit/frontend/comelit-card.js' custom_components/comelit/miniapp/index.html
+          grep -F '__COMELIT_FRONTEND_URL__/comelit-card.js' custom_components/comelit/miniapp/index.html

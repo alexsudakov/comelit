@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 import logging
+import re
 import queue
 import struct
 import threading
@@ -223,21 +224,26 @@ def is_rtsp_source(source: object) -> bool:
     return scheme in {"rtsp", "rtsps"}
 
 
-def validate_webcodecs_command(data: str) -> bool:
+def parse_webcodecs_command(data: str) -> dict[str, str] | None:
     if len(data.encode("utf-8", "ignore")) > WEBCODECS_MAX_COMMAND_BYTES:
-        return False
+        return None
     try:
         import json
 
         payload = json.loads(data)
     except (TypeError, ValueError):
-        return False
-    return (
-        isinstance(payload, dict)
-        and set(payload) == {"type", "value"}
-        and payload.get("type") == "webcodecs"
-        and payload.get("value") == "h264"
-    )
+        return None
+    if not isinstance(payload, dict) or set(payload) not in (
+        {"type", "value"}, {"type", "value", "event_id"}
+    ):
+        return None
+    if payload["type"] != "webcodecs" or payload["value"] != "h264":
+        return None
+    if "event_id" in payload:
+        event_id = payload["event_id"]
+        if not isinstance(event_id, str) or re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", event_id) is None:
+            return None
+    return payload
 
 
 def encode_webcodecs_frame(frame: WebCodecsFrame) -> bytes:

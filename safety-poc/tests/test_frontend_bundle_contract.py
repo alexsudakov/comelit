@@ -68,14 +68,18 @@ class FrontendBundleContractTest(unittest.TestCase):
             source,
         )
 
-    def test_intercom_camera_view_is_explicit_and_uses_standard_ha_viewer(self) -> None:
+    def test_intercom_camera_view_is_explicit_and_uses_webcodecs(self) -> None:
         source = CARD.read_text(encoding="utf-8")
 
         self.assertIn("data-intercom-camera-toggle", source)
         self.assertIn('id="intercom-viewer"', source)
         self.assertIn("this._intercomViewerOpen", source)
         self.assertIn("async _mountIntercomViewer()", source)
-        self.assertIn('camera_view: "live"', source)
+        entrance = source.split("async _mountIntercomViewer()", 1)[1].split(
+            "async _mountViewer(entityId)", 1
+        )[0]
+        self.assertIn('document.createElement("miniapp-webcodecs-viewer")', entrance)
+        self.assertNotIn('camera_view: "live"', entrance)
 
     def test_intercom_viewer_parks_and_disconnects_across_tab_switches(self) -> None:
         source = CARD.read_text(encoding="utf-8")
@@ -83,17 +87,10 @@ class FrontendBundleContractTest(unittest.TestCase):
         self.assertIn('data-tab-panel="intercom"', source)
         self.assertIn('data-tab-panel="surveillance"', source)
         self.assertIn("panel.hidden = panel.dataset.tabPanel !== nextTab", source)
-        self.assertIn("async _parkAndDisconnectIntercomViewer()", source)
-        self.assertIn("await viewer.parkEntrance()", source)
-        self.assertIn(
-            'const target = this.shadowRoot.querySelector("#intercom-viewer")',
-            source,
-        )
-        self.assertIn("target.replaceChildren()", source)
-        self.assertNotIn(
-            'if (nextTab === "surveillance") {\n          this._intercomViewerOpen = false;',
-            source,
-        )
+        self.assertIn("viewer.parkEntrance()", source)
+        self.assertIn("viewer.blockPresentation(true)", source)
+        self.assertIn("target?.replaceChildren()", source)
+        self.assertIn("intent.eventId || !viewer?.liveSocket", source)
 
     def test_surveillance_viewer_is_released_when_leaving_surveillance(self) -> None:
         source = CARD.read_text(encoding="utf-8")
@@ -188,6 +185,8 @@ class FrontendBundleContractTest(unittest.TestCase):
 
         self.assertIn("async_register_static_paths", init_source)
         self.assertIn("/api/comelit/frontend", init_source)
+        self.assertIn("add_extra_js_url(hass,", init_source)
+        self.assertIn("frontend", manifest["dependencies"])
         self.assertIn("http", manifest["dependencies"])
         self.assertTrue(is_valid_release_version(manifest["version"]))
 

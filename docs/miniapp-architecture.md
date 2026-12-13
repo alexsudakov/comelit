@@ -85,15 +85,26 @@ Home Assistant access token.
 All state, Door and camera endpoints enforce the integration-owned Mini App
 session.
 
-Only JavaScript/CSS assets use the existing Comelit static prefix:
+Only frontend assets use the versioned Comelit static prefix:
 
 ```text
-/api/comelit/frontend/...
+/api/comelit/frontend/<version>/...
 ```
 
 The Mini App HTML itself is deliberately stored outside that static tree and is
 served only by the dynamic `/api/comelit/miniapp` view, so the enable/configuration
 gate and CSP cannot be bypassed through an alternate static URL.
+The view inserts the static prefix registered at setup into every local asset
+URL. Lovelace receives the same card URL and the card resolves its lazy
+WebCodecs import relative to that URL. The integration manifest supplies the
+version for both UIs. For the b44 candidate, the index links to assets under
+`/api/comelit/frontend/1.7.32b44/` and keeps its public index URL at
+`/api/comelit/miniapp`.
+
+After an integration update and Home Assistant restart, reload open dashboard
+clients and close and reopen the Mini App before using Entrance. An already
+loaded old module continues to run until reload. Follow the
+[frontend update steps](custom-card-architecture.md#updating-the-frontend).
 
 ## 4. Telegram authentication without a bot token
 
@@ -155,51 +166,27 @@ entity_registry
 label_registry
 hass.services
 camera async_request_stream for ordinary surveillance cameras
-internal attached Mini App HA Stream for real inbound Entrance media
+direct PyAV reader for Entrance SDP
 ```
 
-There is no HA Long-Lived Access Token.
-
-The browser receives only the filtered states and registry metadata required by
-the Comelit card.
-
-For the intercom Entrance during a real inbound Ring, the Mini App does not use
-`async_request_stream(hass, "camera.comelit_entrance", HLS_PROVIDER)`. Home
-Assistant HLS has no per-browser ownership identity: an HLS URL identifies the
-HA `Stream`, not an individual viewer. The Mini App therefore owns a separate
-internal attached media resource:
+The browser receives filtered state and registry metadata. Telegram uses its
+Mini App session cookie. The HA card uses Home Assistant authentication and
+camera read permission, with a short-lived native signed WSS handshake.
+Both enter the same WebCodecs handler and session registry. Neither receives
+the SDP, an upstream URL, camera credentials or a HA long-lived token.
 
 ```text
 one native attached inbound RTP transport
   -> one H264 recovery/rewrite state
-  -> local RTP fan-out
-       -> camera/ring SDP: attached-local-rtp.sdp, video 17999 + audio 17808
-       -> Mini App SDP: attached-miniapp-rtp.sdp, video 18099 only
-  -> separate HA Stream objects
-       -> camera.comelit_entrance / ring snapshot-recording provider
-       -> Mini App session-bound HLS proxy provider
+  -> HA camera/ring SDP, video 17999 + audio 17808, for HA Stream
+  -> Entrance WebCodecs SDP, video 18099, for the direct PyAV reader
 ```
 
-The upstream Comelit call/media transaction remains single. Mini App viewers
-refcount only the internal Mini App stream and the
-`miniapp_attached_view` attached-session lease. Closing or expiring the last Mini
-App viewer releases only Mini App ownership and requests ring-media convergence;
-an ordinary HA frontend viewer keeps its independent `camera_view` lease until
-the camera Stream lifecycle releases it. The browser still receives only an
-opaque `/api/comelit/miniapp/media/{media_id}/...` URL, never the local SDP path
-or raw HA HLS source.
-
-The Mini App attached RTP output is registered inactive when the attached media
-bridge starts. The single H264 recovery/rewrite state continues feeding the
-camera/ring SDP immediately, while the Mini App video port receives no live
-fan-out traffic until the Mini App attached HA Stream exists and its UDP port is
-proven bound during the bounded readiness wait. Only after that proof does the
-bridge snapshot a bounded decodable bootstrap and send it exactly once to the
-Mini App RTP sink before marking that sink live. The bootstrap consists of the
-last usable SPS, the last usable PPS, and the complete last finished IDR access
-unit in rewritten RTP order. FU-A fragmented IDR access units are grouped by
-SSRC and RTP timestamp until the marker packet closes the access unit; incomplete
-or oversized access units are evicted instead of cached.
+The bridge keeps the WebCodecs RTP output inactive until PyAV binds port
+18099. It then sends the cached SPS, PPS and complete IDR before enabling live
+RTP to that sink. The existing bounded readiness check prevents activation
+when the port cannot be confirmed. Incomplete or oversized access units are
+excluded from the bootstrap.
 
 The real-UDP late-subscriber harness is kept out of normal pytest collection:
 
@@ -281,29 +268,12 @@ A successful software call never asserts the physical Door effect.
 
 ## 9. Camera lifecycle
 
-The entrance camera and ordinary surveillance cameras have deliberately
-separate media lifecycles.
-
-For the Comelit entrance camera, after validating the requested camera against
-the embedded allowlist, the integration calls Home Assistant's normal camera
-stream API:
-
-```text
-async_request_stream(hass, entity_id, HLS_PROVIDER)
-```
-
-For `camera.comelit_entrance`, this enters the existing
-`ComelitEntranceCamera.async_create_stream()` lifecycle:
-
-```text
-explicit Mini App viewer
--> HA camera stream request
--> attached Ring reuse when present
-   otherwise bounded on-demand Comelit media
--> HA Stream / HLS
--> viewer removed or HLS becomes idle
--> existing camera-view cleanup
-```
+The shared Entrance card uses WebCodecs exclusively in both clients. The
+Mini App stream grant, MSE and WebRTC endpoints accept only eligible
+surveillance paths. A failed Entrance decoder, startup or source leaves the
+card without video because delayed HLS playback is worse for this use case.
+Recording, snapshots and public Home Assistant camera APIs retain their normal
+paths, including the HA camera's independent `async_create_stream()` lease.
 
 ### 9.1 Do not expose the HA HLS capability to the WebView
 
@@ -526,88 +496,31 @@ must preserve the connected embedded WebCodecs node. Selecting another camera,
 leaving the surveillance tab, explicit card reconfiguration, or terminal
 fallback may replace it.
 
-The Comelit entrance camera continues to use its separately validated
-manager-owned WebCodecs lifecycle. Its 600-second media-manager ceiling remains
-authoritative and does not trigger an automatic HLS restart.
+### Entrance preview and incoming calls
 
-### Entrance warm tab park
+An ordinary Entrance preview opens through the manager's existing admission
+and 600-second lifetime. Explicit navigation from the intercom tab can park
+the current preview owner for 60 seconds. The canvas stops showing frames
+during navigation. Once park settles, the browser detaches the viewer. A new
+click can join a live park before releasing its lease. After expiry a new
+click can make a cold open under normal admission. Attached viewers never park.
 
-When an explicitly opened Entrance WebCodecs viewer switches from
-`Домофон` to `Видеонаблюдение`, the Mini App does not keep the hidden
-browser viewer alive. Before disconnecting that viewer it acquires one bounded
-manager lease:
+A new Ring focuses the intercom tab once and closes the previous viewing
+intent. An explicit click while Entrance is ringing with attached media
+creates an intent bound to the call event ID and camera entity. A terminal
+call or viewer, changed call identity or panel, revoked readiness, navigation,
+disconnect or reload closes the WSS and clears its canvas. In the background,
+the canvas stays blank. A fresh state read after resume must confirm the same
+call, viewer and socket before frames can be shown again.
 
-```text
-miniapp_webcodecs_park
-```
+The WSS command with an event ID can only join that active call. The handler
+rechecks the call and the same native owner after registry waits and during
+acquire and RTP activation. Cleanup is scoped to the captured owner. Each
+viewer releases its own refcount and sink. The independent camera and Ring
+recording leases retain ownership of their work. The specialised attached HLS
+viewer, heartbeat and HA Stream provider have been removed.
 
-The browser-side Entrance resources are then released before ordinary
-surveillance starts:
-
-```text
-Entrance canvas / VideoDecoder
--> PyAV reader
--> Entrance WebSocket
--> disconnected
-```
-
-The park lease keeps the already-established Comelit on-demand media transport
-alive for **60 seconds**. Returning to `Домофон` within that bound acquires a
-new `miniapp_webcodecs` viewer lease first and only then releases
-`miniapp_webcodecs_park`. The manager therefore never reaches zero leases
-during the hand-off and does not repeat the cold P2P/PseudoTCP/CTPP bootstrap.
-
-If the user does not return within 60 seconds, the park lease expires. With no
-other media lease, the existing `ComelitMediaSessionManager` performs its
-normal full teardown and restores the persistent listener. The existing
-600-second absolute manager deadline remains authoritative and can terminate a
-park earlier.
-
-This is deliberately **not** a newly invented proprietary RTPC pause/resume
-operation. During the bounded park, the WebView receives and decodes no
-Entrance video, but the existing Comelit upstream media transport in Home
-Assistant remains active. A future protocol-level
-`stop RTP -> keep CTPP -> reopen RTP` optimization requires separate live
-evidence before production use.
-
-Explicit camera close, Mini App close, terminal Entrance WebCodecs failure, and
-Entrance HLS fallback do not request the warm park and retain their normal
-teardown/fallback semantics.
-
-### Entrance attached Ring viewer lease
-
-During real inbound Ring media, the Mini App Entrance viewer is the HLS/HA
-Stream path, not the on-demand Entrance WebCodecs path. The WebCodecs request is
-allowed to fail closed with `intercom_media_busy` while the already-attached
-inbound transport feeds Home Assistant Stream and HLS.
-
-That HLS viewer is represented by a session-bound server lease:
-
-```text
-POST /api/comelit/miniapp/attached-viewer
-  action=open | heartbeat | close
-  viewer_id=<browser-generated opaque id>
-```
-
-The endpoint uses the existing Mini App session cookie and marker header. It
-does not accept an entity id, source URL, SDP, event id, or any transport stop
-primitive from the browser. `close` is idempotent. Multiple viewer ids in the
-same Mini App session refcount independently; attached Ring teardown is
-requested only when the last relevant Entrance viewer is gone.
-
-For the Mini App attached HLS path, the controller adds the HLS provider and
-starts the internal HA Stream before activating the Mini App RTP sink. This lets
-the HA Stream worker bind the Mini App RTP port before the recovery bridge sends
-the bounded bootstrap. The readiness check is the Mini App RTP port appearing
-in `/proc/net/udp` or `/proc/net/udp6`, which is the point where the HA Stream
-worker has opened the SDP and bound the UDP socket. The wait is bounded and
-fail-closed: if the port is not observed before the deadline, or procfs cannot
-prove readiness, the Mini App sink is not activated and no bootstrap packet is
-sent. The request is rejected with the bounded internal reason
-`miniapp_attached_consumer_not_ready`; the internal Mini App HA Stream,
-provider consumer, and `miniapp_attached_view` lease are released. The ordinary
-HA camera/ring sink is untouched, and the upstream attached transport remains
-governed only by any leases still present.
+### Historical attached HLS evidence
 
 TEST1 on release 1.7.32b1 proved why that ordering matters. A real inbound Ring
 created exactly one upstream Comelit media transport and the main attached HA
@@ -619,75 +532,6 @@ HA Stream bound its port, leaving only undecodable P-fragments for that sink.
 The recovery cache therefore stores a bounded per-sink bootstrap and closes
 fragmented H.264 access units on the RTP marker bit, not on a single FU-A
 packet.
-
-The browser sends heartbeat about every 5 seconds. The server expires a lease
-after about 15 seconds without heartbeat, so WebView loss is bounded even if
-`pagehide` or disconnect cleanup is not delivered. Explicit close remains
-best-effort: `pagehide` and element disconnect use fetch `keepalive`, but
-`sendBeacon` is not used because the close endpoint must retain the Mini App
-marker header and session gate. `visibilitychange=hidden` is not terminal
-because short system overlays and tab switches must not close media.
-
-When the last lease is released or expires, the controller asks
-`RingMediaCoordinator.async_request_stop(viewer_closed|viewer_lease_expired)`.
-The HTTP view never calls attached-media `async_force_stop` or native transport
-cleanup directly. The coordinator owns the ordered cleanup: bounded recording
-stop/cancel, release of the `ring_media` lease and stream consumer, and release
-of the Mini App's own `miniapp_attached_view` lease and internal HA Stream. It
-does not release `camera_view`; the normal camera Stream lifecycle remains the
-only owner of that lease. The final attached-session lease release drives the
-existing attached-media R58/SIGUSR2 stop path.
-
-Ending the last Mini App viewer also deactivates the Mini App RTP sink. If the
-attached media session remains alive for another lease holder, a later Mini App
-viewer starts inactive again and receives a fresh bootstrap before live fan-out.
-The same recovery applies after a fail-closed readiness timeout: a later Mini
-App request can succeed once the UDP consumer is actually bound.
-
-Home Assistant HLS idle cleanup (`OUTPUT_IDLE_TIMEOUT`, HA Core ref 2026.9.2)
-does not fit the Mini App's 15-second viewer-loss bound by itself, so Mini App
-close/expiry releases the explicit Mini App resource instead of trying to infer
-ordinary HA viewers.
-
-### HA HLS viewer identity and Mini App isolation
-
-The Mini App attached-viewer lease is visible to the integration. Ordinary Home
-Assistant frontend/dashboard HLS viewers are not. HA Core tracks one HLS output
-per `Stream` and per format in
-`homeassistant/components/stream/__init__.py` with
-`_outputs: dict[str, StreamOutput]`; `outputs()` returns those format outputs,
-and `add_provider()` reuses `self._outputs[fmt]` for an existing output.
-
-HLS idle is shared per track/provider and refreshed by any HLS client through
-`homeassistant/components/stream/hls.py` `track.idle_timer.awake()`.
-`homeassistant/components/stream/core.py` owns the `IdleTimer`, and
-`homeassistant/components/stream/const.py` sets `OUTPUT_IDLE_TIMEOUT = 30`.
-This timer is not ownership evidence and cannot be used as a per-viewer signal.
-
-The `/api/hls/<token>/...` URL identifies the `Stream` by its `access_token`,
-not an individual client. `homeassistant/components/stream/__init__.py`
-constructs `endpoint_url()` from that token, and
-`homeassistant/components/stream/core.py` resolves the stream by token.
-
-The ordinary camera path is intentionally separate from Mini App attached HLS.
-In
-`homeassistant/components/camera/__init__.py`, Home Assistant documents that
-there is at most one stream, meaning one decode worker, per camera.
-`async_request_stream(hass, entity_id, fmt)` calls `stream.add_provider(fmt)`
-and then `stream.endpoint_url(fmt)`. The Mini App therefore does not use that
-API for real inbound attached Entrance media; it creates an internal HA Stream
-from `attached-miniapp-rtp.sdp` instead.
-
-HA 2026.9.2 exposes per-session identity for WebRTC through
-`camera/__init__.py` `async_handle_web_rtc_offer(..., session_id)` and
-`close_webrtc_session(session_id)`. HLS and the attached path do not provide an
-equivalent client identity.
-
-Because Mini App has its own downstream video port and HA Stream, Mini App close
-releases only Mini App ownership. If an ordinary HA viewer owns `camera_view`,
-the upstream attached transport remains active until that camera lease is later
-released. The integration still must not simulate a per-viewer HA HLS signal;
-it relies on explicit local ownership instead.
 
 ## 12.1 WebCodecs transport and diagnostic tab
 
@@ -707,18 +551,24 @@ Default Lovelace usage does not render the diagnostic tab or panel. The normal
 Mini App two-tab surface separately opts ordinary surveillance into embedded
 WebCodecs primary playback with `webcodecs.surveillance_primary=true`.
 Opening the diagnostic tab does not open a camera. Its only start action is the
-explicit Russian UI button `Запустить тест`.
+explicit Russian UI button `Запустить тест`. The diagnostic tab lists
+surveillance cameras.
 
-The authenticated endpoint is:
+The Telegram and HA card handshake paths are:
 
 ```text
 GET /api/comelit/miniapp/camera/{entity_id}/webcodecs
+GET /api/comelit/entrance/{entity_id}/webcodecs
 ```
 
-It reuses the integration-owned Mini App session cookie. Missing, invalid, or
+The HA route accepts only the registered Entrance camera after same-origin and
+HA read-permission checks. The browser requests a ten-second signature via
+`auth/sign_path` for the handshake. The authenticated POST on the same path
+parks an ordinary preview and uses the same origin and permission checks.
+Telegram reuses the integration-owned Mini App session cookie. Missing, invalid, or
 expired sessions are rejected before WebSocket upgrade with `403`, never raised
 `401`. Before upgrade, the view also requires a `camera.*` entity and resolves
-the camera through the ordinary surveillance guard. Closed JSON errors use
+the camera through the surveillance or Entrance guard for its client. Closed JSON errors use
 `409` and one of:
 
 ```text
@@ -733,10 +583,12 @@ After upgrade the browser may send exactly one start command:
 {"type":"webcodecs","value":"h264"}
 ```
 
-Anything else, or no command within 5 seconds, closes with
-`invalid_webcodecs_command`. The camera source is resolved only after this
-command using `await camera.stream_source()`. The resolved source remains
-server-side and is never serialized or logged.
+Only Entrance may add the bounded `event_id` field. With that field the server
+joins the matching attached owner. Without it Entrance uses ordinary preview
+admission. Missing or invalid start commands close with
+`invalid_webcodecs_command`. Ordinary surveillance resolves its source using
+`await camera.stream_source()` after the start command. All sources remain
+server-side.
 
 The first implementation uses lazy PyAV (`av`) as an in-process demuxer. This
 is coupled to the existing Home Assistant `stream` dependency declared in the
@@ -815,9 +667,9 @@ by the absence of a viewer: only `ComelitMediaSessionManager.async_release()`
 confirms the teardown, and while it is still running the channel stays busy and
 a second owner is refused.
 
-The primary WebCodecs source does not call the legacy MSE/WebRTC/HLS transport
-while it is healthy. Those paths remain isolated fallbacks. The WebCodecs
-transport does not call Door or Gate services.
+MSE, WebRTC and HLS fallback apply to ordinary surveillance only.
+Entrance terminal events close its viewer. WebCodecs has no Door or Gate
+service access.
 
 Closed, bounded log lines use:
 

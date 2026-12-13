@@ -20,14 +20,17 @@ _spec.loader.exec_module(base)
 
 
 def _fixed_controller():
-    old_controller, hass = base._controller(surveillance_label="Outside")
-    base._attached_media_mod()
-    module = importlib.import_module(
-        "custom_components.comelit.miniapp.attached_controller"
+    controller, hass = base._controller(surveillance_label="Outside")
+    return controller, hass, base.attached_controller_mod
+
+
+async def _join(controller, event_id="ring-1", *, owner=None):
+    if owner is None:
+        owner = controller.attached_webcodecs_owner(event_id)
+    return await controller.acquire_attached_webcodecs_entrance(
+        controller.get_webcodecs_camera_target("camera.comelit_entrance"),
+        event_id, owner, lambda: True,
     )
-    controller = module.ComelitMiniAppController(hass, base.PKG_ROOT / "frontend")
-    controller.set_entry(old_controller._entry)
-    return controller, hass, module
 
 
 def test_direct_attached_webcodecs_does_not_start_ha_stream_before_pyav_consumer():
@@ -46,7 +49,8 @@ def test_direct_attached_webcodecs_does_not_start_ha_stream_before_pyav_consumer
         activation_started = asyncio.Event()
         pyav_bound = asyncio.Event()
 
-        async def gated_activation():
+        async def gated_activation(*, owner, still_current):
+            assert owner is transport.owner and still_current()
             events.append("activation_waiting_for_pyav")
             activation_started.set()
             await pyav_bound.wait()
@@ -55,12 +59,10 @@ def test_direct_attached_webcodecs_does_not_start_ha_stream_before_pyav_consumer
             transport.miniapp_sink_active = True
 
         transport.async_activate_miniapp_output = gated_activation
-        target = controller.get_webcodecs_camera_target("camera.comelit_entrance")
-        lease = await controller.acquire_attached_webcodecs_entrance(target)
+        lease = await _join(controller)
 
         await asyncio.wait_for(activation_started.wait(), timeout=1)
         assert lease.local_sdp_path == Path("/run/comelit-attached/miniapp.sdp")
-        assert controller._miniapp_attached_resource is None
         assert provider.consumers == {}
         assert events == ["activation_waiting_for_pyav"]
         assert coordinator.attached_session.status()["leases"] == {
@@ -102,12 +104,11 @@ def test_direct_attached_webcodecs_fails_closed_before_activation_when_sdp_not_r
         # Starting the attached session marks both SDP files ready; model the
         # failure after that transition, immediately before WebCodecs acquire.
         transport.miniapp_local_sdp_ready = False
-        target = controller.get_webcodecs_camera_target("camera.comelit_entrance")
         with pytest.raises(
             module.MiniAppOperationError,
             match="attached_webcodecs_bootstrap_not_ready",
         ):
-            await controller.acquire_attached_webcodecs_entrance(target)
+            await _join(controller)
         assert coordinator.attached_session.status()["leases"] == {
             "camera_view": 1
         }
@@ -131,13 +132,13 @@ def test_direct_attached_webcodecs_release_cancels_pending_activation_without_le
         activation_started = asyncio.Event()
         never_ready = asyncio.Event()
 
-        async def pending_activation():
+        async def pending_activation(*, owner, still_current):
+            assert owner is transport.owner and still_current()
             activation_started.set()
             await never_ready.wait()
 
         transport.async_activate_miniapp_output = pending_activation
-        target = controller.get_webcodecs_camera_target("camera.comelit_entrance")
-        lease = await controller.acquire_attached_webcodecs_entrance(target)
+        lease = await _join(controller)
         await asyncio.wait_for(activation_started.wait(), timeout=1)
         assert not lease.activation_task.done()
 
@@ -153,33 +154,33 @@ def test_direct_attached_webcodecs_release_cancels_pending_activation_without_le
     asyncio.run(run())
 
 
-def test_hls_attached_viewer_keeps_existing_ha_stream_resource_path():
-    controller, hass, _module = _fixed_controller()
+def test_old_viewer_release_cannot_deactivate_or_release_new_native_owner():
+    controller, hass, _ = _fixed_controller()
     coordinator = base._install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
+    session = coordinator.attached_session
+    transport = coordinator.attached_transport
 
     async def run():
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_hls_direct1",
-        )
-        assert controller._miniapp_attached_resource is not None
-        assert coordinator.attached_provider.consumers == {
-            "miniapp_attached_view": 1
-        }
+        lease_a = await _join(controller)
+        await lease_a.wait_activation()
+        await session.async_force_stop(reason="call_a_ended", owner=lease_a.native_owner)
+        coordinator.active_event_id = "ring-2"
+        owner_b = base._bind_attached_call(hass, coordinator, transport)
+        await session.async_acquire(panel="entrance", reason="camera_view", owner=owner_b)
+        lease_b = await _join(controller, "ring-2")
+        await lease_b.wait_activation()
+
+        await lease_a.release()
+        assert transport.miniapp_sink_active is True
+        assert transport.deactivate_miniapp_output_calls == 0
+        assert session.status()["leases"] == {"camera_view": 1, "miniapp_attached_view": 1}
+        await lease_b.release()
+        assert transport.miniapp_sink_active is False
+        assert session.status()["leases"] == {"camera_view": 1}
         assert coordinator.attached_provider.events == [
-            "add_provider",
-            "start",
-            "activate_miniapp_output",
+            "activate_miniapp_output", "activate_miniapp_output"
         ]
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="close",
-            viewer_id="viewer_hls_direct1",
-        )
+        await session.async_release(reason="camera_view", owner=owner_b)
 
     asyncio.run(run())
 
@@ -229,10 +230,9 @@ def test_released_call_media_is_not_selectable_contract():
         runtime.attached_media_open = False
 
         assert session.active is False
-        assert await controller.attached_webcodecs_entrance_ready() is False
-        target = controller.get_webcodecs_camera_target("camera.comelit_entrance")
+        assert controller.attached_webcodecs_owner("ring-1") is None
         with pytest.raises(_module.MiniAppOperationError) as exc:
-            await controller.acquire_attached_webcodecs_entrance(target)
+            await _join(controller)
         assert str(exc.value) == "attached_webcodecs_bootstrap_not_ready"
 
         await session.async_release(reason="miniapp_attached_view")
@@ -246,7 +246,6 @@ def test_direct_attached_webcodecs_release_race_cannot_start_new_native_owner():
     coordinator = base._install_attached_ring_coordinator(hass)
     native = coordinator.attached_session
     transport = coordinator.attached_transport
-    target = controller.get_webcodecs_camera_target("camera.comelit_entrance")
 
     async def run():
         await native.async_acquire(panel="entrance", reason="camera_view")
@@ -256,7 +255,7 @@ def test_direct_attached_webcodecs_release_race_cannot_start_new_native_owner():
             )
             await asyncio.sleep(0)
             direct_join = asyncio.create_task(
-                controller.acquire_attached_webcodecs_entrance(target)
+                _join(controller)
             )
             await asyncio.sleep(0)
         await native_release

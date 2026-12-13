@@ -34,6 +34,8 @@ async function main() {
         drawCount: 0,
         closedFrames: 0,
         parkCalls: [],
+        unexpectedRequests: [],
+        unexpectedPlayers: [],
       };
 
       window.fetch = async (url, options = {}) => {
@@ -43,11 +45,20 @@ async function main() {
             method: options.method,
             marker: options.headers?.["X-Comelit-MiniApp-Request"],
           });
-          return { ok: true, status: 200 };
+          return { ok: true, status: 200, json: async () => ({parked: true, timeout_seconds: 60}) };
         }
+        window.__webcodecs.unexpectedRequests.push(String(url));
         throw new Error("unexpected fetch: " + url);
       };
 
+      for (const name of ["MediaSource", "RTCPeerConnection", "Hls"]) {
+        window[name] = class {
+          constructor() {
+            window.__webcodecs.unexpectedPlayers.push(name);
+            throw new Error("unexpected player");
+          }
+        };
+      }
       CanvasRenderingContext2D.prototype.drawImage = function () {
         window.__webcodecs.drawCount += 1;
       };
@@ -160,6 +171,7 @@ async function main() {
         surveillance: { include: ["camera.parking_6048", "camera.dvor_1"] },
       });
       card.hass = {
+        comelitMiniApp: true,
         states: {
           "camera.parking_6048": {
             state: "idle",
@@ -229,7 +241,7 @@ async function main() {
       return [...viewer.shadowRoot.querySelectorAll("[data-camera] option")]
         .some((option) => option.value === "camera.comelit_entrance");
     });
-    assert.equal(entranceOption, true);
+    assert.equal(entranceOption, false);
 
     const refreshRegression = await page.evaluate(() => {
       const card = document.getElementById("card");
@@ -379,67 +391,6 @@ async function main() {
 
     await page.evaluate(() => {
       const card = document.getElementById("card");
-      const root = card.shadowRoot.querySelector("miniapp-webcodecs-viewer").shadowRoot;
-      const select = root.querySelector("[data-camera]");
-      select.value = "camera.comelit_entrance";
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-      root.querySelector("[data-start]").click();
-    });
-    await page.waitForFunction(() => window.__webcodecs.sockets.length === 2);
-    await page.waitForFunction(() => window.__webcodecs.sockets[1].sent.length === 1);
-    await page.evaluate(() => {
-      const socket = window.__webcodecs.sockets[1];
-      socket.emitText({ type: "intercom_media_ready", server_elapsed_ms: 4100 });
-      socket.emitText({ type: "source_open", server_elapsed_ms: 4140 });
-      socket.emitText({ type: "source_packet", server_elapsed_ms: 4160 });
-      socket.emitText({
-        type: "hello",
-        protocol: 2,
-        entity_id: "camera.comelit_entrance",
-        codec: "avc1.42C01E",
-        max_unit_bytes: 1048576,
-        session_max_seconds: 120,
-        zero_transcode: true,
-        source_kind: "comelit_entrance_rtp",
-        comelit_entrance_open: true,
-        comelit_media_started: true,
-      });
-      socket.emitBinary(window.__frame());
-    });
-    await page.waitForFunction(() => window.__webcodecs.drawCount === 2);
-    await page.evaluate(() => {
-      const card = document.getElementById("card");
-      card.shadowRoot.querySelector("miniapp-webcodecs-viewer")
-        .shadowRoot.querySelector("[data-stop]").click();
-    });
-    await page.waitForFunction(() => {
-      const card = document.getElementById("card");
-      const result = card.shadowRoot.querySelector("miniapp-webcodecs-viewer")
-        .shadowRoot.querySelector("[data-result]").textContent;
-      return result.includes("ENTITY_ID=camera.comelit_entrance") &&
-        result.includes("COMELIT_ENTRANCE_OPEN=true") &&
-        result.includes("COMELIT_MEDIA_STARTED=true");
-    });
-    const entranceResult = await page.evaluate(() => {
-      const card = document.getElementById("card");
-      return card.shadowRoot.querySelector("miniapp-webcodecs-viewer")
-        .shadowRoot.querySelector("[data-result]").textContent;
-    });
-    for (const key of [
-      "SOURCE_KIND=comelit_entrance_rtp",
-      "INTERCOM_MEDIA_READY_MS=",
-      "INTERCOM_MEDIA_READY_SERVER_MS=4100.0",
-      "INTERCOM_MEDIA_TO_SOURCE_OPEN_MS=",
-      "COMELIT_ENTRANCE_OPEN=true",
-      "COMELIT_MEDIA_STARTED=true",
-      "DOOR_ACTIONS=0",
-      "GATE_ACTIONS=0",
-    ]) {
-      assert.ok(entranceResult.includes(key), key + "\n" + entranceResult);
-    }
-
-    await page.evaluate(() => {
-      const card = document.getElementById("card");
       card.setConfig({
         default_tab: "intercom",
         surveillance: { include: ["camera.parking_6048"] },
@@ -458,9 +409,8 @@ async function main() {
       hasPanel: false,
     });
 
-    // Production Entrance path: WebCodecs is primary without exposing the
-    // diagnostic tab. A terminal WebCodecs failure falls back to the legacy
-    // HLS-backed picture viewer automatically, with no extra user click.
+    // Entrance is available from the standard tab independently of diagnostics
+    // and the legacy intercom_primary configuration key.
     await page.evaluate(() => {
       window.__webcodecs.legacyMounts = 0;
       window.loadCardHelpers = async () => ({
@@ -477,7 +427,7 @@ async function main() {
         default_tab: "intercom",
         webcodecs: {
           enabled: false,
-          intercom_primary: true,
+          intercom_primary: false,
           surveillance_primary: true,
         },
         surveillance: { include: ["camera.parking_6048", "camera.dvor_1"] },
@@ -485,8 +435,8 @@ async function main() {
       card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
     });
 
-    await page.waitForFunction(() => window.__webcodecs.sockets.length === 3);
-    await page.waitForFunction(() => window.__webcodecs.sockets[2].sent.length === 1);
+    await page.waitForFunction(() => window.__webcodecs.sockets.length === 2);
+    await page.waitForFunction(() => window.__webcodecs.sockets[1].sent.length === 1);
     const productionSurface = await page.evaluate(() => {
       const card = document.getElementById("card");
       const viewer = card.shadowRoot.querySelector("#intercom-viewer miniapp-webcodecs-viewer");
@@ -506,7 +456,7 @@ async function main() {
     });
 
     await page.evaluate(() => {
-      const socket = window.__webcodecs.sockets[2];
+      const socket = window.__webcodecs.sockets[1];
       socket.emitText({ type: "intercom_media_ready", server_elapsed_ms: 3900 });
       socket.emitText({ type: "source_open", server_elapsed_ms: 3950 });
       socket.emitText({ type: "source_packet", server_elapsed_ms: 3970 });
@@ -524,7 +474,7 @@ async function main() {
       });
       socket.emitBinary(window.__frame());
     });
-    await page.waitForFunction(() => window.__webcodecs.drawCount === 3);
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 2);
 
     const preservedViewer = await page.evaluate(() => {
       const card = document.getElementById("card");
@@ -545,43 +495,35 @@ async function main() {
     assert.deepEqual(preservedViewer, {
       sameNode: true,
       connected: true,
-      sockets: 3,
+      sockets: 2,
     });
 
     await page.evaluate(() => {
-      window.__webcodecs.sockets[2].emitText({
+      window.__webcodecs.sockets[1].emitText({
         type: "error",
         code: "source_open_failed",
       });
     });
-    await page.waitForFunction(() => window.__webcodecs.legacyMounts === 1);
-    const automaticFallback = await page.evaluate(() => {
-      const card = document.getElementById("card");
-      return {
-        legacy: card.shadowRoot
-          .querySelector("#intercom-viewer [data-legacy-viewer]")
-          ?.dataset.legacyViewer,
-        manualFallbackButton: Boolean(
-          card.shadowRoot.querySelector("[data-intercom-legacy-fallback]"),
-        ),
-      };
-    });
-    assert.deepEqual(automaticFallback, {
-      legacy: "camera.comelit_entrance",
-      manualFallbackButton: false,
-    });
+    await page.waitForFunction(() => !document.getElementById("card")._intercomViewerOpen);
+    assert.deepEqual(await page.evaluate(() => ({
+      mounts: window.__webcodecs.legacyMounts,
+      closed: window.__webcodecs.sockets[1].readyState === WebSocket.CLOSED,
+    })), {mounts: 0, closed: true});
 
     await page.evaluate(() => {
-      window.__webcodecs.attachedCloseLegacyBaseline =
-        window.__webcodecs.legacyMounts;
       const card = document.getElementById("card");
-      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+      card.hass = {...card._hass, states: {...card._hass.states,
+        "sensor.comelit_call_state": {
+          state: "ringing",
+          attributes: {panel: "entrance", event_id: "attached-browser-test", media_attached: true},
+        },
+      }};
       card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
     });
-    await page.waitForFunction(() => window.__webcodecs.sockets.length === 4);
-    await page.waitForFunction(() => window.__webcodecs.sockets[3].sent.length === 1);
+    await page.waitForFunction(() => window.__webcodecs.sockets.length === 3);
+    await page.waitForFunction(() => window.__webcodecs.sockets[2].sent.length === 1);
     await page.evaluate(() => {
-      const socket = window.__webcodecs.sockets[3];
+      const socket = window.__webcodecs.sockets[2];
       socket.emitText({ type: "intercom_media_ready", server_elapsed_ms: 100 });
       socket.emitText({ type: "source_open", server_elapsed_ms: 130 });
       socket.emitText({ type: "source_packet", server_elapsed_ms: 150 });
@@ -600,9 +542,9 @@ async function main() {
       });
       socket.emitBinary(window.__frame());
     });
-    await page.waitForFunction(() => window.__webcodecs.drawCount === 4);
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 3);
     await page.evaluate(() => {
-      window.__webcodecs.sockets[3].emitText({
+      window.__webcodecs.sockets[2].emitText({
         type: "error",
         code: "attached_webcodecs_transport_closed",
       });
@@ -610,51 +552,45 @@ async function main() {
     await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
     const attachedCloseTerminal = await page.evaluate(() => {
       const card = document.getElementById("card");
+      const socket = window.__webcodecs.sockets[2];
       return {
-        legacyBaseline: window.__webcodecs.attachedCloseLegacyBaseline,
-        legacyMounts: window.__webcodecs.legacyMounts,
-        mode: card._intercomViewerMode,
-        reason: card._intercomViewerFallbackReason,
-        viewerConnected: Boolean(
-          card.shadowRoot.querySelector(
-            "#intercom-viewer miniapp-webcodecs-viewer",
-          )?.isConnected,
-        ),
+        mounts: window.__webcodecs.legacyMounts,
+        closed: socket.readyState === WebSocket.CLOSED,
+        eventId: JSON.parse(socket.sent[0]).event_id,
+        viewerConnected: Boolean(card._intercomViewerElement?.isConnected),
       };
     });
     assert.deepEqual(attachedCloseTerminal, {
-      legacyBaseline: 1,
-      legacyMounts: 1,
-      mode: "webcodecs",
-      reason: "attached_webcodecs_transport_closed",
-      viewerConnected: true,
+      mounts: 0, closed: true, eventId: "attached-browser-test", viewerConnected: false,
     });
 
-    // Explicit reopen resets the primary mode. If WebCodecs is unavailable in
-    // the WebView, fallback is automatic before opening any WebCodecs socket.
     await page.evaluate(() => {
       const card = document.getElementById("card");
-      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
       window.__webcodecs.savedVideoDecoder = window.VideoDecoder;
       delete window.VideoDecoder;
       card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
     });
-    await page.waitForFunction(() => window.__webcodecs.legacyMounts === 2);
-    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), 4);
-    // Restore WebCodecs, reopen Entrance successfully, then switch directly
-    // to Surveillance. The tab transition must acquire the 60-second warm
-    // server lease before disconnecting the Entrance WSS/decoder, and only
-    // then start the ordinary camera WebCodecs viewer.
+    await page.waitForFunction(() => !document.getElementById("card")._intercomViewerOpen);
+    assert.deepEqual(await page.evaluate(() => ({
+      sockets: window.__webcodecs.sockets.length,
+      legacy: window.__webcodecs.legacyMounts,
+      requests: window.__webcodecs.unexpectedRequests,
+      players: window.__webcodecs.unexpectedPlayers,
+    })), {sockets: 3, legacy: 0, requests: [], players: []});
+
+    // An ordinary preview can park during explicit tab navigation.
     await page.evaluate(() => {
       window.VideoDecoder = window.__webcodecs.savedVideoDecoder;
       const card = document.getElementById("card");
-      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+      card.hass = {...card._hass, states: {...card._hass.states,
+        "sensor.comelit_call_state": {state: "idle", attributes: {media_attached: false}},
+      }};
       card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
     });
-    await page.waitForFunction(() => window.__webcodecs.sockets.length === 5);
-    await page.waitForFunction(() => window.__webcodecs.sockets[4].sent.length === 1);
+    await page.waitForFunction(() => window.__webcodecs.sockets.length === 4);
+    await page.waitForFunction(() => window.__webcodecs.sockets[3].sent.length === 1);
     await page.evaluate(() => {
-      const socket = window.__webcodecs.sockets[4];
+      const socket = window.__webcodecs.sockets[3];
       socket.emitText({ type: "intercom_media_ready", server_elapsed_ms: 180 });
       socket.emitText({ type: "source_open", server_elapsed_ms: 200 });
       socket.emitText({ type: "source_packet", server_elapsed_ms: 220 });
@@ -672,7 +608,7 @@ async function main() {
       });
       socket.emitBinary(window.__frame());
     });
-    await page.waitForFunction(() => window.__webcodecs.drawCount === 5);
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 4);
 
     // Production ordinary surveillance path: the normal two-tab surface uses
     // the already live-validated WebCodecs transport first. Terminal failures
@@ -685,11 +621,11 @@ async function main() {
       card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
       return window.__webcodecs.surveillanceSocketBase;
     });
-    assert.equal(surveillanceSocketBase, 5);
+    assert.equal(surveillanceSocketBase, 4);
     await page.waitForFunction(() => window.__webcodecs.parkCalls.length === 1);
     await page.waitForFunction(
       (index) => window.__webcodecs.sockets[index].readyState === WebSocket.CLOSED,
-      4,
+      3,
     );
     assert.deepEqual(
       await page.evaluate(() => window.__webcodecs.parkCalls[0]),
@@ -724,12 +660,6 @@ async function main() {
       autoStart: true,
       autoStartConsumed: true,
     });
-    await page.evaluate(() => {
-      // Keep subsequent ordinary-camera fallback/stale-event cases focused on
-      // ordinary lifecycle; warm Entrance reuse is independently asserted.
-      document.getElementById("card")._intercomViewerOpen = false;
-    });
-
     await page.waitForFunction(
       (base) => window.__webcodecs.sockets.length > base,
       surveillanceSocketBase,
@@ -786,7 +716,7 @@ async function main() {
       });
       socket.emitBinary(window.__frame());
     }, surveillanceSocketBase);
-    await page.waitForFunction(() => window.__webcodecs.drawCount === 6);
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 5);
     assert.equal(
       await page.evaluate(() => window.__webcodecs.legacyMounts),
       0,

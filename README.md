@@ -13,18 +13,26 @@ Category: Integration
 
 Current stable release: **1.7.31**. This release fixes delayed server-side teardown of ordinary surveillance WebCodecs sessions after the embedded viewer leaves «Видеонаблюдение». Entrance and ordinary WebCodecs sessions now share one receive-side client-close watcher, while the existing 60-second Entrance warm-park semantics, serialized PyAV teardown from 1.7.30, Door/Gate behavior, fallback policy, and 600-second absolute media ceiling remain unchanged. Details are recorded in `docs/releases/1.7.31-ordinary-webcodecs-client-close.md`.
 
+After updating Comelit and restarting Home Assistant, fully reload every open
+Home Assistant dashboard or app view and close and reopen any Telegram Mini App
+before using Entrance. A client that stays open keeps running its old module
+until reload. An older Lovelace card can still open Entrance over HLS through
+the public Home Assistant camera stream during that window.
+
+Comelit registers the Lovelace module automatically at
+`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For the b44
+candidate this is `/api/comelit/frontend/1.7.32b44/comelit-card.js`. Remove any
+manually configured Comelit card resource, including unversioned paths and
+previously versioned URLs, from Lovelace Resources or YAML resources before
+reloading clients.
+See the [frontend update steps](docs/custom-card-architecture.md#updating-the-frontend).
+
 ## Home Assistant Custom Card
 
 Since 1.7.29, switching from an explicitly opened Entrance view to «Видеонаблюдение» disconnects the hidden browser video consumer instead of keeping a second WebCodecs decoder alive. A bounded 60-second server-side warm lease preserves fast return to the Entrance camera.
 
-After updating the integration and restarting Home Assistant, register this resource once in the Lovelace resource settings:
-
-```text
-URL: /api/comelit/frontend/comelit-card.js
-Type: JavaScript Module
-```
-
-Then add the card. The preferred configuration selects ordinary surveillance cameras with a Home Assistant label:
+Once Comelit is set up, add the card to the dashboard. The preferred
+configuration selects ordinary surveillance cameras with a Home Assistant label:
 
 ```yaml
 type: custom:comelit-card
@@ -50,9 +58,20 @@ The surveillance viewer delegates playback to Home Assistant's built-in `picture
 
 The intercom tab now supports an explicit entrance live view and semantic Entrance/Gate Door buttons.
 
-Opening the entrance camera is always an explicit user action. The card delegates playback to Home Assistant's standard camera viewer and does not expose raw stream credentials.
+The shared card uses WebCodecs/WSS for Entrance in Home Assistant and Telegram.
+Opening video always requires an explicit click. If WebCodecs is unavailable
+or fails, the card closes the viewer. For Entrance, no video is preferable to
+delayed HLS playback. This policy applies to the shared card. Surveillance,
+recording, snapshots and public Home Assistant camera APIs retain their own paths.
 
-When the Mini App switches from an explicitly opened Entrance camera to «Видеонаблюдение», the Entrance browser viewer is disconnected first, releasing its WSS/PyAV/VideoDecoder resources. A separate bounded manager lease keeps the already-established Comelit media transport warm for up to 60 seconds. Returning to «Домофон» within that window attaches a fresh browser viewer to the same active transport without repeating the cold P2P/PseudoTCP/CTPP bootstrap. If the user does not return, the warm lease expires and normal media teardown restores the persistent listener. The 600-second absolute media limit remains authoritative.
+During an incoming Entrance call, the viewer joins the current call only while
+its attached media is ready. Ending the call, changing tabs, or closing the
+viewer ends that viewing intent. Returning from the background requires a fresh
+call-state check before frames are shown.
+
+Leaving «Домофон» during ordinary Entrance preview can retain the existing
+transport for up to 60 seconds. A new click can rejoin a live warm park, or
+open a cold preview after it expires. The 600-second media limit still applies.
 
 Ordinary surveillance viewers remain non-persistent: leaving «Видеонаблюдение» releases that hidden viewer so a standard RTSP/HLS camera is not kept alive unnecessarily.
 
@@ -84,15 +103,14 @@ cameras. Ordinary cameras resolve their existing Home Assistant
 `Camera.stream_source()` server-side, demux/repackage H.264 without transcoding,
 and send bounded Annex-B access units through the authenticated same-origin
 WebSocket to `VideoDecoder`. On a bounded WebCodecs startup/runtime failure,
-ordinary surveillance falls back to the existing MSE -> WebRTC -> HLS chain;
-the Entrance keeps its separately validated WebCodecs -> HLS lifecycle. No
-Mini App camera preload is enabled. Camera source URLs, credentials, raw go2rtc
+ordinary surveillance falls back to the existing MSE -> WebRTC -> HLS chain.
+Entrance is WebCodecs-only. Mini App camera preload is disabled. Camera source URLs, credentials, raw go2rtc
 management access, and Home Assistant HLS capability tokens are never exposed
 to Telegram.
 
 The diagnostic `WebCodecs` tab remains available only with
-`webcodecs_debug=1`. It reuses the same transport for controlled canaries but
-is no longer the only place where ordinary-camera WebCodecs is used.
+`webcodecs_debug=1`. It uses the same transport for controlled surveillance
+canaries.
 
 Architecture and deployment boundary: `docs/miniapp-architecture.md`.
 

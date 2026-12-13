@@ -41,40 +41,6 @@ def test_gate_cross_panel_exception_does_not_bypass_backend_door_safety():
     assert "No automatic retry is allowed here." in card
 
 
-def test_ended_intercom_viewer_is_not_remounted_until_the_user_reopens():
-    card = CARD.read_text(encoding="utf-8")
-    mount = card.split("async _mountIntercomViewer()", 1)[1]
-    body = mount.split("_mountIntercomWebCodecsViewer", 1)[0]
-    assert 'this._intercomViewerMode === "ended"' in body
-    assert "data-call-handoff" in body
-    # The ended notice must be rendered before any new viewer is created.
-    assert body.index('_intercomViewerMode === "ended"') < body.index(
-        "++this._intercomViewerGeneration"
-    )
-
-
-def test_ended_viewer_reopens_with_one_click():
-    card = CARD.read_text(encoding="utf-8")
-    handler = card.split('cameraToggle.addEventListener("click"', 1)[1].split(
-        "this._intercomViewerOpen = !this._intercomViewerOpen", 1
-    )[0]
-    guard = 'if (this._intercomViewerMode === "ended")'
-    assert guard in handler
-    # Only the ended branch itself: the next block has the same mode reset.
-    branch = handler.split(guard, 1)[1].split("\n        }", 1)[0]
-    assert 'this._intercomViewerMode = "webcodecs"' in branch
-    assert "this._intercomViewerOpen = true" in branch
-    assert branch.index("this._intercomViewerOpen = true") < branch.rindex("return;")
-    assert card.count("Открыть камеру заново") >= 2
-
-
-def _intercom_toggle_body() -> str:
-    card = _card()
-    return card.split("[data-intercom-camera-toggle]", 1)[1].split(
-        "_renderSurveillance", 1
-    )[0]
-
-
 def test_reopen_waits_for_the_media_manager_to_confirm_the_release():
     card = _card()
 
@@ -85,11 +51,6 @@ def test_reopen_waits_for_the_media_manager_to_confirm_the_release():
     assert 'camera.available && intercomChannelLabel === null ? "" : "disabled"' in card
     assert "Освобождение канала…" in card
     assert '"Состояние канала неизвестно"' in card
-
-    # The openable state is the predicate's own "idle", never "not busy".
-    busy = card.split("_intercomChannelBusy(model) {", 1)[1].split("\n  }", 1)[0]
-    assert 'this._intercomViewerMode !== "ended" && this._intercomViewerOpen' in busy
-    assert 'return !["idle", "attached"].includes(camera.channelState) && !ownsViewer;' in busy
 
     # No fixed delay and no blind retry: re-arming comes from state updates.
     assert "setTimeout" not in card
@@ -128,11 +89,10 @@ const model = (attributes) => ({
   },
 });
 const out = cases.map((attributes) => {
-  card._intercomViewerMode = "webcodecs";
-  card._intercomViewerOpen = false;
+  card._entranceIntent = undefined;
   const closedBusy = card._intercomChannelBusy(model(attributes));
   const closedLabel = card._intercomChannelBusyLabel(model(attributes));
-  card._intercomViewerOpen = true;
+  card._entranceIntent = {};
   return {
     state: card._cameraPresentation(model(attributes)).channelState,
     closedBusy,
@@ -243,34 +203,6 @@ def test_channel_gate_distinguishes_live_attached_join_from_preview(tmp_path):
     assert all(not row["openBusy"] for row in rows)
 
 
-def test_reopen_click_is_refused_while_the_channel_is_still_released():
-    card = _card()
-    handler = card.split('cameraToggle.addEventListener("click"', 1)[1].split(
-        "this._intercomViewerOpen = !this._intercomViewerOpen", 1
-    )[0]
-    guard = "if (this._intercomChannelBusy(model)) {"
-    assert guard in handler
-    # The guard runs before any branch that could start a viewer.
-    assert handler.index(guard) < handler.index('this._intercomViewerMode === "ended"')
-    assert "Never start\n          // a second session" in handler
-
-
-def test_busy_reopen_never_falls_back_to_a_second_stream():
-    card = _card()
-    terminal = card.split('viewer.addEventListener("comelit-webcodecs-terminal"', 1)[
-        1
-    ].split("if (\n      generation !== this._intercomViewerGeneration", 1)[0]
-    assert 'this._intercomViewerFallbackReason === "intercom_media_busy"' in terminal
-    assert "this._showIntercomChannelBusy(generation);" in terminal
-    # The busy branch returns before the legacy HLS fallback is reachable.
-    assert terminal.index("_showIntercomChannelBusy(generation)") < terminal.index(
-        "_showIntercomLegacyFallback(generation)"
-    )
-    busy_notice = card.split("_intercomEndedNotice() {", 1)[1].split("\n  }", 1)[0]
-    assert 'data-ended-reason="intercom_media_busy"' in busy_notice
-    assert 'data-ended-reason="call_handoff"' in busy_notice
-
-
 def test_ha_updates_tab_switches_and_reload_never_start_a_viewer():
     card = _card()
 
@@ -278,7 +210,7 @@ def test_ha_updates_tab_switches_and_reload_never_start_a_viewer():
     # persisted, and the configuration path resets to the closed default.
     assert "localStorage" not in card
     assert "sessionStorage" not in card
-    assert "this._intercomViewerOpen = false;" in card
+    assert "this._entranceIntent = undefined;" in card
 
     hass_setter = card.split("set hass(hass) {", 1)[1].split("\n  }", 1)[0]
     assert "_updateDynamicState();" in hass_setter
@@ -292,7 +224,7 @@ def test_ha_updates_tab_switches_and_reload_never_start_a_viewer():
     assert "// Home Assistant state refreshes and semantically unchanged card renders" in card
 
     # Auto-start belongs to the mount path only.
-    mount = card.split("_mountIntercomWebCodecsViewer(target, camera, generation) {", 1)[
+    mount = card.split("async _mountIntercomViewer() {", 1)[
         1
     ].split("\n  }", 1)[0]
     assert "viewer.autoStart = true;" in mount

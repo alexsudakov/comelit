@@ -783,8 +783,25 @@ main(int argc, char **argv)
         peer_message(0x4300, 0, 11, stop_ack, NULL, 0);
         assert(p134_attached_stop_ack && p128_reserved && r35_call_ready(&g_r35_session));
         const guint8 release[2] = {0, 0x0e};
-        peer_message(0x4300, R37_CTP_FLAG_FIN, 3, stop_ack, release, sizeof(release));
+        const guint8 bad_release[4] = {0, 0x0e};
+        const guint8 bad_envelope[36] = {
+            R37_CTP_FLAG_FIN, R35_CTP_VERSION, 0x43, 0, 11, 0, 0, 2, 0, 0x0e
+        }; /* RELEASE signature with an invalid trailer. */
+        unsigned before_release = sends;
+        receive(v4_ctpp_channel_id, bad_envelope, sizeof(bad_envelope));
+        assert(p137_release_diag.rx == 1 && p137_release_diag.envelope == 0 &&
+            !strcmp(p137_release_diag.reject, "ENVELOPE"));
+        peer_message(0x4300, R37_CTP_FLAG_FIN, 11, stop_ack, bad_release, sizeof(bad_release));
+        assert(p137_release_diag.shape == 0 && !strcmp(p137_release_diag.reject, "SHAPE"));
+        for (unsigned repeat = 0; repeat < 3; ++repeat)
+            peer_message(0x4300, R37_CTP_FLAG_FIN, 3, stop_ack, release, sizeof(release));
         assert(p128_reserved && r35_call_ready(&g_r35_session) && !p128_attached_release);
+        assert(sends == before_release && g_r35_session.call_ack == 11);
+        assert(p137_release_diag.rx == 5 && p137_release_diag.envelope == 4 &&
+            p137_release_diag.current == 4 && p137_release_diag.shape == 3 &&
+            p137_release_diag.cursor == 0 && p137_release_diag.window == 0 &&
+            !p137_release_diag.accepted && p137_release_diag.ack == P137_ACK_NONE &&
+            !strcmp(p137_release_diag.reject, "SEQUENCE"));
         /* Second signaling may proceed without second media admission. */
         incoming_ring(0x4301, 0);
         incoming_capabilities(0x4301);
@@ -793,6 +810,9 @@ main(int argc, char **argv)
         assert(p128_reserved && r35_call_ready(&g_r35_session));
         peer_message(0x4300, R37_CTP_FLAG_FIN, 11, stop_ack, release, sizeof(release));
         assert(!p128_reserved && !p128_attached_generation && access(p128_marker, F_OK) != 0);
+        assert(p137_release_diag.retired == 2 && p137_release_diag.window == 1 &&
+            p137_release_diag.accepted && p137_release_diag.ack == P137_ACK_SENT &&
+            !strcmp(p137_release_diag.cleanup, "REMOVED"));
         assert(g_r35_session.call_generation == 2 && r35_call_ready(&g_r35_session));
         tick();
         assert(p128_attached_generation == 2 && p128_reserved);
@@ -853,15 +873,22 @@ main(int argc, char **argv)
         guint8 old_stop_ack = (guint8)(p128_attached_sequence + 1u);
         peer_message(0x4303, 0, 9, old_stop_ack, NULL, 0);
         assert(p134_attached_stop_ack && p128_attached_close && p128_reserved);
-        partial_next_write = 12;
+        block_write = TRUE;
         peer_message(0x4303, R37_CTP_FLAG_FIN, 9, old_stop_ack,
             release, sizeof(release));
+        assert(p137_release_diag.ack == P137_ACK_QUEUED);
+        block_write = FALSE;
+        partial_next_write = 12;
+        assert(p12_flush_tx());
+        assert(p137_release_diag.ack == P137_ACK_FLUSHED);
         assert(p12_tx_pending && p12_tx_kind == P12_TX_P134_CALL_ACK &&
             p128_reserved && !p128_attached_release);
         assert(g_r35_session.call_generation == 5 && r35_call_ready(&g_r35_session));
         block_write = FALSE;
         assert(p12_flush_tx());
         assert(!p128_reserved && !p128_attached_generation);
+        assert(p137_release_diag.ack == P137_ACK_SENT &&
+            !strcmp(p137_release_diag.cleanup, "REMOVED"));
         tick();
         assert(p128_attached_generation == 5 && p128_reserved);
         guint16 final_channel = p128_attached_channel;

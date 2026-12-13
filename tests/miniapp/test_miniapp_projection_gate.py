@@ -158,7 +158,7 @@ def test_host_adapter_contract_is_what_the_canary_mirrors():
     # predicates; they must stay the only thing that disables the toggle.
     assert "cameraToggle.disabled = !camera.available || channelLabel !== null;" in card
     assert 'camera.available && intercomChannelLabel === null ? "" : "disabled"' in card
-    assert 'this._intercomViewerOpen = false;' in card
+    assert 'this._entranceIntent = undefined;' in card
 
 
 def test_card_opens_only_on_the_projected_release_state(tmp_path):

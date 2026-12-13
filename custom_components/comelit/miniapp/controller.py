@@ -6,7 +6,6 @@ import hashlib
 import logging
 from pathlib import Path
 import re
-import time
 from typing import Any, Callable
 
 from homeassistant.components.camera import async_request_stream, get_camera_from_entity_id
@@ -27,7 +26,6 @@ from ..const import (
     DATA_MEDIA_SESSIONS,
     DATA_MEDIA_TRANSPORTS,
     DATA_ATTACHED_MEDIA_SESSIONS,
-    DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS,
     DATA_RING_MEDIA,
     DATA_RUNTIMES,
     DOMAIN,
@@ -37,7 +35,6 @@ from ..const import (
     MAIN_ENTRANCE_UNIQUE_ID,
     MAIN_GATE_UNIQUE_ID,
 )
-from ..attached_media import ComelitAttachedMediaError
 from .session import (
     MiniAppMediaGrantStore,
     MiniAppSession,
@@ -91,15 +88,11 @@ _HLS_PROXY_TAIL = re.compile(
 )
 _DIRECT_SOURCE = re.compile(r"^(?:rtsp|rtsps|http|https)://[^\r\n\t ]+$")
 _MAX_MSE_STREAMS = 32
-_WEBCODECS_HLS_FALLBACK_CLEANUP_SECONDS = 5.0
+_WEBCODECS_MANAGER_CLEANUP_SECONDS = 5.0
 _WEBCODECS_ENTRANCE_PARK_SECONDS = 60.0
 _WEBCODECS_ENTRANCE_VIEWER_REASON = "miniapp_webcodecs"
 _WEBCODECS_ENTRANCE_PARK_REASON = "miniapp_webcodecs_park"
 _MINIAPP_ATTACHED_VIEW_REASON = "miniapp_attached_view"
-_MINIAPP_ATTACHED_CONSUMER_NOT_READY = "miniapp_attached_consumer_not_ready"
-ATTACHED_VIEWER_HEARTBEAT_INTERVAL_SECONDS = 5
-ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS = 15
-_ATTACHED_VIEWER_ACTIONS = frozenset({"open", "heartbeat", "close"})
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -184,45 +177,6 @@ class MiniAppWebCodecsEntranceLease:
         await _release_preview_lease(self.manager, self.reason, self.native_owner)
 
 
-@dataclass(slots=True)
-class MiniAppAttachedWebCodecsEntranceLease:
-    controller: "ComelitMiniAppController"
-    local_sdp_path: Path
-    released: bool = False
-    native_owner: Any = None
-
-    @property
-    def call_handoff(self) -> bool:
-        if self.native_owner is not None:
-            return bool(self.native_owner.call_handoff)
-        return self.controller.attached_call_handoff_for_current_session()
-
-    async def release(self) -> None:
-        if self.released:
-            return
-        self.released = True
-        async with self.controller._attached_viewer_lock:
-            await self.controller._release_miniapp_attached_resource_locked()
-
-
-@dataclass(slots=True)
-class _AttachedViewerLease:
-    token: str
-    viewer_id: str
-    expires_at: float
-    task: asyncio.Task[None]
-    heartbeat_logged: bool = False
-
-
-@dataclass(slots=True)
-class _MiniAppAttachedResource:
-    session: Any
-    provider: Any
-    refcount: int = 0
-    stream: Any | None = None
-    ring_event_id: str | None = None
-
-
 def _parse_allowed_user_ids(value: object) -> frozenset[int]:
     if isinstance(value, (list, tuple, set, frozenset)):
         raw_items = value
@@ -268,9 +222,7 @@ class ComelitMiniAppController:
         self._webcodecs_entrance_park_manager: Any | None = None
         self._webcodecs_entrance_park_owner: Any = None
         self._webcodecs_entrance_park_held = False
-        self._attached_viewer_lock = asyncio.Lock()
-        self._attached_viewers: dict[tuple[str, str], _AttachedViewerLease] = {}
-        self._miniapp_attached_resource: _MiniAppAttachedResource | None = None
+        self._attached_webcodecs_lock = asyncio.Lock()
 
     def set_entry(self, entry: ConfigEntry) -> None:
         self._entry = entry
@@ -278,9 +230,6 @@ class ComelitMiniAppController:
     def clear_entry(self, entry: ConfigEntry) -> None:
         if self._entry is entry:
             self._entry = None
-            self.hass.async_create_task(
-                self.async_close_attached_viewers_for_shutdown()
-            )
 
     @property
     def settings(self) -> MiniAppSettings:
@@ -411,429 +360,30 @@ class ComelitMiniAppController:
         entries = self._allowed_registry_entries()
         return {"states": self._state_payload_for_entries(entries)}
 
-    def _attached_ring_media_coordinator(self) -> Any | None:
-        entry = self._entry
-        entry_id = getattr(entry, "entry_id", None) if entry is not None else None
-        if not isinstance(entry_id, str) or not entry_id:
-            return None
-        return (
-            self.hass.data.get(DOMAIN, {})
-            .get(DATA_RING_MEDIA, {})
-            .get(entry_id)
-        )
-
-    def _miniapp_attached_runtime(self) -> tuple[Any, Any]:
-        entry = self._entry
-        entry_id = getattr(entry, "entry_id", None) if entry is not None else None
-        if not isinstance(entry_id, str) or not entry_id:
-            raise MiniAppOperationError("attached_media_unavailable")
+    def _miniapp_attached_runtime(self) -> tuple[Any, Any, Any]:
+        entry_id = getattr(self._entry, "entry_id", None)
         domain_data = self.hass.data.get(DOMAIN, {})
-        session = domain_data.get(DATA_ATTACHED_MEDIA_SESSIONS, {}).get(entry_id)
-        provider = domain_data.get(DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS, {}).get(
-            entry_id
-        )
-        if session is None or provider is None:
-            raise MiniAppOperationError("attached_media_unavailable")
-        return session, provider
-
-    async def _ensure_miniapp_attached_resource_locked(self) -> None:
-        resource = self._miniapp_attached_resource
-        if resource is not None:
-            # A previously started local stream is not proof that the native
-            # inbound-call channel is still open. Never join a stale owner.
-            coordinator = self._attached_ring_media_coordinator()
-            if (
-                not getattr(resource.session, "active", False)
-                or resource.ring_event_id != getattr(coordinator, "active_event_id", None)
-            ):
-                raise MiniAppOperationError("attached_media_not_active")
-            resource.refcount += 1
-            _LOGGER.info(
-                "miniapp_attached_stream_reused miniapp_attached_viewers=%s "
-                "miniapp_attached_stream_active=true",
-                resource.refcount,
-            )
-            return
-
-        session, provider = self._miniapp_attached_runtime()
-        coordinator = self._attached_ring_media_coordinator()
-        ring_event_id = None
-        lease_acquired = False
-        consumer_acquired = False
-        output_activated = False
-        try:
-            await session.async_acquire(
-                panel="entrance",
-                reason=_MINIAPP_ATTACHED_VIEW_REASON,
-                require_active=True,
-            )
-            lease_acquired = True
-            ring_event_id = getattr(coordinator, "active_event_id", None)
-            await provider.async_acquire_consumer(_MINIAPP_ATTACHED_VIEW_REASON)
-            consumer_acquired = True
-            stream = await provider.async_get_stream()
-            if stream is None:
-                raise MiniAppOperationError("attached_media_stream_unavailable")
-            add_provider = getattr(stream, "add_provider", None)
-            if callable(add_provider):
-                result = add_provider(HLS_PROVIDER)
-                if asyncio.iscoroutine(result):
-                    await result
-            start = getattr(stream, "start", None)
-            if callable(start):
-                result = start()
-                if asyncio.iscoroutine(result):
-                    await result
-            activate_miniapp_output = getattr(
-                session,
-                "async_activate_miniapp_output",
-                None,
-            )
-            if callable(activate_miniapp_output):
-                await activate_miniapp_output()
-                output_activated = True
-            # The remote call may close during provider/start/activation awaits.
-            # Do not publish an HLS resource whose upstream owner is gone.
-            if not getattr(session, "active", False):
-                raise MiniAppOperationError("attached_media_not_active")
-        except Exception as exc:
-            if consumer_acquired:
-                try:
-                    release_consumer = getattr(
-                        provider,
-                        "async_release_consumer",
-                        None,
-                    )
-                    if not callable(release_consumer):
-                        raise MiniAppOperationError(
-                            "attached_media_stream_unavailable"
-                        )
-                    await release_consumer(_MINIAPP_ATTACHED_VIEW_REASON)
-                except Exception:
-                    _LOGGER.exception("Mini App attached stream consumer cleanup failed")
-            if lease_acquired:
-                await session.async_release(reason=_MINIAPP_ATTACHED_VIEW_REASON)
-            if output_activated:
-                deactivate_output = getattr(
-                    session, "async_deactivate_miniapp_output", None
-                )
-                if callable(deactivate_output):
-                    try:
-                        await deactivate_output()
-                    except Exception:
-                        _LOGGER.warning(
-                            "Mini App attached sink cleanup failed",
-                            exc_info=True,
-                        )
-            if (
-                isinstance(exc, ComelitAttachedMediaError)
-                and str(exc) == _MINIAPP_ATTACHED_CONSUMER_NOT_READY
-            ):
-                raise MiniAppOperationError(
-                    _MINIAPP_ATTACHED_CONSUMER_NOT_READY
-                ) from exc
-            if isinstance(exc, ComelitAttachedMediaError):
-                raise MiniAppOperationError(
-                    "attached_media_not_active"
-                    if str(exc) == "attached_media_not_active"
-                    else "attached_media_unavailable"
-                ) from exc
-            raise
-
-        self._miniapp_attached_resource = _MiniAppAttachedResource(
-            session=session,
-            provider=provider,
-            refcount=1,
-            stream=stream,
-            ring_event_id=ring_event_id,
-        )
-        _LOGGER.info(
-            "miniapp_attached_stream_created miniapp_attached_viewers=1 "
-            "miniapp_attached_stream_active=true"
+        return (
+            domain_data.get(DATA_ATTACHED_MEDIA_SESSIONS, {}).get(entry_id),
+            domain_data.get(DATA_RUNTIMES, {}).get(entry_id),
+            domain_data.get(DATA_RING_MEDIA, {}).get(entry_id),
         )
 
-    async def _release_miniapp_attached_resource_locked(self) -> None:
-        resource = self._miniapp_attached_resource
-        if resource is None:
-            return
-        resource.refcount = max(0, resource.refcount - 1)
-        if resource.refcount > 0:
-            return
-
-        self._miniapp_attached_resource = None
-        try:
-            await resource.provider.async_release_consumer(
-                _MINIAPP_ATTACHED_VIEW_REASON
-            )
-        finally:
-            await resource.session.async_release(reason=_MINIAPP_ATTACHED_VIEW_REASON)
-        deactivate_miniapp_output = getattr(
-            resource.session,
-            "async_deactivate_miniapp_output",
-            None,
-        )
-        if callable(deactivate_miniapp_output):
-            try:
-                await deactivate_miniapp_output()
-            except Exception as err:
-                _LOGGER.warning(
-                    "Mini App attached sink deactivate failed: %s",
-                    err,
-                )
-        _LOGGER.info(
-            "miniapp_attached_stream_closed miniapp_attached_viewers=0 "
-            "miniapp_attached_stream_active=false"
-        )
-
-    def _miniapp_attached_hls_master_path_locked(self) -> str | None:
-        resource = self._miniapp_attached_resource
-        stream = resource.stream if resource is not None else None
-        if stream is None:
-            return None
-        endpoint_url = getattr(stream, "endpoint_url", None)
-        if not callable(endpoint_url):
-            return None
-        upstream_master = endpoint_url(HLS_PROVIDER)
-        if not isinstance(upstream_master, str):
-            return None
-        return upstream_master
-
-    def _attached_webcodecs_source_path_locked(self) -> Path | None:
-        resource = self._miniapp_attached_resource
-        stream = resource.stream if resource is not None else None
-        source = getattr(stream, "source", None)
-        if isinstance(source, str) and source:
-            return Path(source)
-        return None
-
-    async def attached_webcodecs_entrance_ready(self) -> bool:
-        """Return whether Entrance has an active attached Mini App SDP source."""
-        try:
-            session, provider = self._miniapp_attached_runtime()
-        except MiniAppOperationError:
-            return False
-        if self._miniapp_attached_resource is not None:
-            return bool(getattr(session, "active", False))
-        if not getattr(session, "active", False):
-            return False
-        stream_source = getattr(provider, "_async_stream_source", None)
-        if callable(stream_source):
-            try:
-                return await stream_source() is not None
-            except Exception:
-                return False
-        return True
-
-    async def acquire_attached_webcodecs_entrance(
-        self,
-        target: MiniAppWebCodecsTarget,
-    ) -> MiniAppAttachedWebCodecsEntranceLease:
-        if target.kind != "entrance":
-            raise MiniAppOperationError("invalid_webcodecs_target")
-
-        async with self._attached_viewer_lock:
-            session, _provider = self._miniapp_attached_runtime()
-            if not getattr(session, "active", False):
-                raise MiniAppOperationError("attached_webcodecs_bootstrap_not_ready")
-            try:
-                await self._ensure_miniapp_attached_resource_locked()
-            except MiniAppOperationError as exc:
-                code = str(exc)
-                if code == _MINIAPP_ATTACHED_CONSUMER_NOT_READY:
-                    raise MiniAppOperationError(
-                        "attached_webcodecs_bootstrap_not_ready"
-                    ) from exc
-                raise MiniAppOperationError("attached_webcodecs_source_failed") from exc
-            source_path = self._attached_webcodecs_source_path_locked()
-            if source_path is None:
-                await self._release_miniapp_attached_resource_locked()
-                raise MiniAppOperationError("attached_webcodecs_source_failed")
-            return MiniAppAttachedWebCodecsEntranceLease(
-                controller=self,
-                local_sdp_path=source_path,
-                native_owner=getattr(session, "owner", None),
-            )
-
-    async def _request_attached_ring_stop(
-        self,
-        reason: str,
-        *,
-        viewer_count: int,
-        event_id: str | None = None,
-    ) -> bool:
-        coordinator = self._attached_ring_media_coordinator()
-        request_stop = getattr(coordinator, "async_request_stop", None)
-        if not callable(request_stop):
-            return False
-        if reason != "shutdown" and event_id is None:
-            return False
-        started = asyncio.get_running_loop().time()
-        _LOGGER.info(
-            "Comelit attached_viewer_last_released reason=%s viewer_count=%s elapsed_ms=0",
-            reason,
-            viewer_count,
-        )
-        requested = await request_stop(reason, event_id=event_id)
-        elapsed_ms = max(0, round((asyncio.get_running_loop().time() - started) * 1000))
-        _LOGGER.info(
-            "Comelit ring_media_stop_requested reason=%s viewer_count=%s elapsed_ms=%s requested=%s",
-            reason,
-            viewer_count,
-            elapsed_ms,
-            bool(requested),
-        )
-        return bool(requested)
-
-    async def _expire_attached_viewer(
-        self,
-        token: str,
-        viewer_id: str,
-        expires_at: float,
-    ) -> None:
-        delay = max(0.0, expires_at - asyncio.get_running_loop().time())
-        try:
-            await asyncio.sleep(delay)
-        except asyncio.CancelledError:
-            raise
-
-        async with self._attached_viewer_lock:
-            key = (token, viewer_id)
-            lease = self._attached_viewers.get(key)
-            if lease is None or lease.expires_at != expires_at:
-                return
-            self._attached_viewers.pop(key, None)
-            viewer_count = len(self._attached_viewers)
-            await self._release_miniapp_attached_resource_locked()
-
-        _LOGGER.info(
-            "Comelit attached_viewer_expired viewer_count=%s",
-            viewer_count,
-        )
-
-    def _create_attached_viewer_expiry_task(
-        self,
-        session_token: str,
-        viewer_id: str,
-        expires_at: float,
-    ) -> asyncio.Task[None]:
-        task = self.hass.async_create_task(
-            self._expire_attached_viewer(session_token, viewer_id, expires_at)
-        )
-        set_name = getattr(task, "set_name", None)
-        if callable(set_name):
-            set_name("Comelit attached viewer lease expiry")
-
-        def consume_result(done: asyncio.Task[None]) -> None:
-            try:
-                done.result()
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                _LOGGER.exception("Comelit attached viewer expiry task failed")
-
-        task.add_done_callback(consume_result)
-        return task
-
-    async def async_attached_viewer_event(
-        self,
-        session_token: str,
-        session: MiniAppSession,
-        *,
-        action: str,
-        viewer_id: str,
-    ) -> dict[str, object]:
-        """Maintain a bounded Mini App Entrance viewer lease for attached media."""
-        if action not in _ATTACHED_VIEWER_ACTIONS:
-            raise MiniAppOperationError("invalid_attached_viewer_action")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", viewer_id):
-            raise MiniAppOperationError("invalid_attached_viewer_id")
-        epoch_now = time.time()
-        if float(session.expires_at) <= epoch_now:
-            raise MiniAppOperationError("Mini App session is expired")
-
-        key = (session_token, viewer_id)
-        loop = asyncio.get_running_loop()
-        loop_now = loop.time()
-        session_remaining = max(0.0, float(session.expires_at) - epoch_now)
-        expires_at = min(
-            loop_now + session_remaining,
-            loop_now + ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS,
-        )
-        viewer_count = 0
-
-        async with self._attached_viewer_lock:
-            if action in {"open", "heartbeat"}:
-                resource = self._miniapp_attached_resource
-                if resource is not None and not getattr(
-                    resource.session, "active", False
-                ):
-                    raise MiniAppOperationError("attached_media_not_active")
-            existing = self._attached_viewers.pop(key, None)
-            # A delayed heartbeat must not resurrect a closed/expired viewer.
-            # Only an explicit OPEN may create a new viewer lease.
-            if action == "heartbeat" and existing is None:
-                raise MiniAppOperationError("attached_viewer_not_open")
-            heartbeat_logged = bool(existing.heartbeat_logged) if existing else False
-            if existing is not None:
-                existing.task.cancel()
-
-            if action in {"open", "heartbeat"}:
-                heartbeat_logged = heartbeat_logged or action == "heartbeat"
-                task = self._create_attached_viewer_expiry_task(
-                    session_token,
-                    viewer_id,
-                    expires_at,
-                )
-                if existing is None:
-                    try:
-                        await self._ensure_miniapp_attached_resource_locked()
-                    except Exception:
-                        task.cancel()
-                        raise
-                self._attached_viewers[key] = _AttachedViewerLease(
-                    token=session_token,
-                    viewer_id=viewer_id,
-                    expires_at=expires_at,
-                    task=task,
-                    heartbeat_logged=heartbeat_logged,
-                )
-                viewer_count = len(self._attached_viewers)
-            else:
-                viewer_count = len(self._attached_viewers)
-                if existing is not None:
-                    await self._release_miniapp_attached_resource_locked()
-
-        if action == "open":
-            _LOGGER.info("Comelit attached_viewer_open viewer_count=%s", viewer_count)
-        elif action == "close":
-            _LOGGER.info("Comelit attached_viewer_close viewer_count=%s", viewer_count)
-        elif not existing or not existing.heartbeat_logged:
-            _LOGGER.info(
-                "Comelit attached_viewer_heartbeat viewer_count=%s",
-                viewer_count,
-            )
-
-        return {
-            "ok": True,
-            "viewer_count": viewer_count,
-            "heartbeat_interval_seconds": ATTACHED_VIEWER_HEARTBEAT_INTERVAL_SECONDS,
-            "lease_expiry_seconds": ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS,
-        }
-
-    async def async_close_attached_viewers_for_shutdown(self) -> None:
-        async with self._attached_viewer_lock:
-            leases = list(self._attached_viewers.values())
-            self._attached_viewers.clear()
-            for _lease in leases:
-                await self._release_miniapp_attached_resource_locked()
-        for lease in leases:
-            lease.task.cancel()
-        if leases:
-            await asyncio.gather(
-                *(lease.task for lease in leases),
-                return_exceptions=True,
-            )
-            await self._request_attached_ring_stop("shutdown", viewer_count=0)
+    def get_ha_entrance_target(self, entity_id: str) -> MiniAppWebCodecsTarget:
+        entry = er.async_get(self.hass).async_get(entity_id)
+        if (
+            self._entry is None
+            or not entity_id.startswith("camera.")
+            or entry is None
+            or entry.platform != DOMAIN
+            or entry.unique_id != ENTRANCE_CAMERA_UNIQUE_ID
+            or entry.config_entry_id != self._entry.entry_id
+        ):
+            raise MiniAppOperationError("camera_not_allowed")
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state == STATE_UNAVAILABLE:
+            raise MiniAppOperationError("camera_unavailable")
+        return MiniAppWebCodecsTarget(entity_id=entity_id, kind="entrance")
 
     def _resolve_door_entity_id(self, door: str) -> str:
         unique_id = DOOR_UNIQUE_IDS.get(door)
@@ -878,7 +428,6 @@ class ComelitMiniAppController:
     def get_webrtc_surveillance_camera(self, entity_id: str):
         """Return an allowed ordinary camera with Home Assistant WebRTC support.
 
-        The intercom camera keeps its separately validated HLS/media lifecycle.
         Ordinary surveillance cameras may use Home Assistant's registered WebRTC
         provider (normally the HA-managed go2rtc instance) on demand.
         """
@@ -952,23 +501,6 @@ class ComelitMiniAppController:
             camera=get_camera_from_entity_id(self.hass, entity_id),
         )
 
-    def attached_call_handoff_for_current_session(self) -> bool:
-        """Whether the listener sees a live call for the attached session.
-
-        Attached WebCodecs reads the call-bound media owned by the listener, so
-        the listener is the only observer of the incoming call there.
-        """
-        entry = self._entry
-        entry_id = getattr(entry, "entry_id", None) if entry is not None else None
-        if not isinstance(entry_id, str) or not entry_id:
-            return False
-        runtime = (
-            self.hass.data.get(DOMAIN, {}).get(DATA_RUNTIMES, {}).get(entry_id)
-        )
-        if runtime is None:
-            return False
-        return bool(getattr(runtime, "attached_call_handoff", False))
-
     def entrance_ring_handoff_for_current_session(self) -> bool:
         """Whether the entrance media session currently held saw a Ring.
 
@@ -1041,17 +573,19 @@ class ComelitMiniAppController:
         async with self._webcodecs_entrance_lock:
             manager, transport = self._webcodecs_entrance_runtime()
             if (
-                getattr(manager, "phase", None) != "active"
+                not manager.status().get("leases", {}).get(_WEBCODECS_ENTRANCE_VIEWER_REASON)
+                or getattr(manager, "phase", None) != "active"
                 or not getattr(manager, "active", False)
                 or not getattr(transport, "active", False)
                 or not getattr(transport, "local_sdp_ready", False)
             ):
                 raise MiniAppOperationError("intercom_media_unavailable")
 
+            owner = getattr(transport, "preview_owner", None)
             if (
                 self._webcodecs_entrance_park_held
                 and self._webcodecs_entrance_park_manager is manager
-                and self._webcodecs_entrance_park_owner is getattr(transport, "preview_owner", None)
+                and self._webcodecs_entrance_park_owner is owner
             ):
                 await self._cancel_webcodecs_entrance_park_timer_locked()
             else:
@@ -1075,11 +609,12 @@ class ComelitMiniAppController:
                     await manager.async_acquire(
                         panel="entrance",
                         reason=_WEBCODECS_ENTRANCE_PARK_REASON,
+                        **({"expected_owner": owner} if owner is not None else {}),
                     )
                 except Exception as exc:
                     raise MiniAppOperationError("intercom_media_busy") from exc
                 self._webcodecs_entrance_park_manager = manager
-                self._webcodecs_entrance_park_owner = getattr(transport, "preview_owner", None)
+                self._webcodecs_entrance_park_owner = owner
                 self._webcodecs_entrance_park_held = True
 
             self._webcodecs_entrance_park_task = self.hass.async_create_task(
@@ -1099,6 +634,7 @@ class ComelitMiniAppController:
 
         async with self._webcodecs_entrance_lock:
             manager, transport = self._webcodecs_entrance_runtime()
+            owner = getattr(transport, "preview_owner", None)
 
             # Fast return from Surveillance: acquire the new viewer lease before
             # dropping the warm park lease, so the manager never reaches zero
@@ -1106,7 +642,7 @@ class ComelitMiniAppController:
             if (
                 self._webcodecs_entrance_park_held
                 and self._webcodecs_entrance_park_manager is manager
-                and self._webcodecs_entrance_park_owner is getattr(transport, "preview_owner", None)
+                and self._webcodecs_entrance_park_owner is owner
                 and getattr(manager, "phase", None) == "active"
                 and getattr(manager, "active", False)
                 and getattr(transport, "active", False)
@@ -1116,12 +652,13 @@ class ComelitMiniAppController:
                     await manager.async_acquire(
                         panel="entrance",
                         reason=_WEBCODECS_ENTRANCE_VIEWER_REASON,
+                        **({"expected_owner": owner} if owner is not None else {}),
                     )
                 except Exception as exc:
                     raise MiniAppOperationError("intercom_media_busy") from exc
 
                 park_owner = self._webcodecs_entrance_park_owner
-                viewer_owner = getattr(transport, "preview_owner", None)
+                viewer_owner = owner
                 await self._cancel_webcodecs_entrance_park_timer_locked()
                 self._webcodecs_entrance_park_manager = None
                 self._webcodecs_entrance_park_owner = None
@@ -1299,7 +836,7 @@ class ComelitMiniAppController:
             return
 
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + _WEBCODECS_HLS_FALLBACK_CLEANUP_SECONDS
+        deadline = loop.time() + _WEBCODECS_MANAGER_CLEANUP_SECONDS
         while True:
             phase, webcodecs_owned = snapshot()
             if phase == "inactive":
@@ -1313,36 +850,6 @@ class ComelitMiniAppController:
             if remaining <= 0:
                 raise MiniAppOperationError("webcodecs_cleanup_timeout")
             await asyncio.sleep(min(0.05, remaining))
-
-    async def _await_webcodecs_entrance_cleanup(
-        self,
-        entity_id: str,
-    ) -> None:
-        """Wait for prior Entrance WebCodecs ownership before HLS fallback."""
-        registry = er.async_get(self.hass)
-        registry_entry = registry.async_get(entity_id)
-        if (
-            registry_entry is None
-            or registry_entry.platform != DOMAIN
-            or registry_entry.unique_id != ENTRANCE_CAMERA_UNIQUE_ID
-        ):
-            return
-
-        config_entry = self._entry
-        entry_id = (
-            getattr(config_entry, "entry_id", None)
-            if config_entry is not None
-            else None
-        )
-        if not isinstance(entry_id, str) or not entry_id:
-            return
-
-        manager = (
-            self.hass.data.get(DOMAIN, {})
-            .get(DATA_MEDIA_SESSIONS, {})
-            .get(entry_id)
-        )
-        await self._await_webcodecs_manager_cleanup(manager)
 
     def _is_entrance_camera_entity(self, entity_id: str) -> bool:
         registry = er.async_get(self.hass)
@@ -1367,25 +874,9 @@ class ComelitMiniAppController:
             raise MiniAppOperationError("camera is unavailable")
 
         if self._is_entrance_camera_entity(entity_id):
-            async with self._attached_viewer_lock:
-                resource = self._miniapp_attached_resource
-                if resource is None or not getattr(
-                    resource.session, "active", False
-                ):
-                    raise MiniAppOperationError("attached_media_not_active")
-                upstream_master = self._miniapp_attached_hls_master_path_locked()
-            if upstream_master is None:
-                raise MiniAppOperationError("attached_media_stream_unavailable")
-        else:
-            await self._await_webcodecs_entrance_cleanup(entity_id)
+            raise MiniAppOperationError("intercom_camera_not_allowed")
 
-            # Use Home Assistant's normal camera stream API for ordinary
-            # cameras. The WebView receives only a session-bound proxy path.
-            upstream_master = await async_request_stream(
-                self.hass,
-                entity_id,
-                HLS_PROVIDER,
-            )
+        upstream_master = await async_request_stream(self.hass, entity_id, HLS_PROVIDER)
         if _HLS_MASTER_PATH.fullmatch(upstream_master) is None:
             raise MiniAppOperationError("unexpected Home Assistant HLS path")
 

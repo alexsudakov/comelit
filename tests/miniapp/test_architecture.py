@@ -17,7 +17,7 @@ def test_miniapp_is_embedded_in_custom_component():
 
 def test_shared_card_is_the_only_intercom_ui():
     html = _read("custom_components/comelit/miniapp/index.html")
-    assert "/api/comelit/frontend/comelit-card.js" in html
+    assert "__COMELIT_FRONTEND_URL__/comelit-card.js" in html
     assert '<comelit-card id="comelitCard">' in html
     assert not (
         ROOT / "custom_components/comelit/frontend/miniapp/comelit-card.js"
@@ -78,7 +78,7 @@ def test_miniapp_bundles_hls_player_for_non_native_webviews():
     assert vendor.is_file()
     assert vendor.stat().st_size > 100_000
     assert license_file.is_file()
-    assert "/api/comelit/frontend/miniapp/vendor/hls.min.js" in html
+    assert "__COMELIT_FRONTEND_URL__/miniapp/vendor/hls.min.js" in html
     assert "cdn.jsdelivr.net" not in html
     assert "HlsClass.isSupported()" in host
     assert "enableWorker: false" in host
@@ -236,15 +236,9 @@ def test_video_viewport_uses_explicit_stage_and_playback_mode_guard():
     assert "misreported as a successful WebRTC frame" in host
 
 
-def test_miniapp_frontend_assets_are_release_versioned_and_stage_is_contained():
-    html = _read("custom_components/comelit/miniapp/index.html")
+def test_miniapp_frontend_stage_is_contained():
     host = _read("custom_components/comelit/frontend/miniapp/host.js")
 
-    assert "styles.css?v=1.7.5" in html
-    assert "comelit-card.js?v=1.7.5" in html
-    assert "hls.min.js?v=1.7.5" in html
-    assert "webcodecs.js?v=1.7.5" in html
-    assert "host.js?v=1.7.5" in html
     assert "contain: layout paint size" in host
     assert "overflow: hidden" in host
 
@@ -257,16 +251,17 @@ def test_webcodecs_tab_is_miniapp_flag_gated_and_canvas_only():
 
     assert 'get("webcodecs_debug") === "1"' in host
     assert "enabled: webcodecsDebug" in host
-    assert "intercom_primary: true" in host
+    assert "intercom_primary" not in host
     assert 'config.webcodecs?.enabled === true' in card
     assert 'customElements.get("miniapp-webcodecs-viewer")' in card
     assert "<miniapp-webcodecs-viewer>" in card
     assert "grid-template-columns: repeat(${webcodecsEnabled ? 3 : 2}, 1fr)" in card
     assert "WebCodecs" in card
-    assert "_mountIntercomWebCodecsViewer" in card
-    assert "_showIntercomLegacyFallback" in card
+    assert 'document.createElement("miniapp-webcodecs-viewer")' in card
+    assert "_showIntercomLegacyFallback" not in card
     assert "data-intercom-legacy-fallback" not in card
-    assert "/api/comelit/frontend/miniapp/webcodecs.js" in html
+    assert "__COMELIT_FRONTEND_URL__/miniapp/webcodecs.js" in html
+    assert 'import("./miniapp/webcodecs.js")' in card
 
     assert "Запустить тест" in viewer
     assert "Остановить" in viewer
@@ -299,7 +294,7 @@ def test_surveillance_webcodecs_primary_reuses_validated_transport_with_legacy_f
     assert "_mountLegacySurveillanceViewer" in card
     assert "Переключение на резервный MSE/WebRTC/HLS" in card
     assert "_canPreserveSurveillanceWebCodecsViewer" in card
-    assert 'selectedCamera?.kind === "intercom_entrance"' in viewer
+    assert 'this._selectedCamera()?.kind === "intercom_entrance"' in viewer
     assert "WEBCODECS_MAX_SESSION_SECONDS = 600" in server
 
 
@@ -309,8 +304,8 @@ def test_entrance_tab_switch_uses_bounded_warm_park_without_hidden_decoder():
     controller = _read("custom_components/comelit/miniapp/controller.py")
     views = _read("custom_components/comelit/miniapp/views.py")
 
-    assert "_parkAndDisconnectIntercomViewer" in card
-    assert "await viewer.parkEntrance()" in card
+    assert "viewer.blockPresentation(true)" in card
+    assert "viewer.parkEntrance()" in card
     assert 'target.replaceChildren()' in card
     assert '"/api/comelit/miniapp/entrance/park"' in viewer
     assert "_WEBCODECS_ENTRANCE_PARK_SECONDS = 60.0" in controller
@@ -319,16 +314,20 @@ def test_entrance_tab_switch_uses_bounded_warm_park_without_hidden_decoder():
     assert "MiniAppEntranceParkView" in views
 
 
-def test_entrance_webcodecs_primary_has_bounded_startup_and_hls_cleanup_barrier():
+def test_entrance_webcodecs_has_bounded_startup_and_no_alternative_route():
     card = _read("custom_components/comelit/frontend/comelit-card.js")
     viewer = _read("custom_components/comelit/frontend/miniapp/webcodecs.js")
     controller = _read("custom_components/comelit/miniapp/controller.py")
 
     assert "EMBEDDED_STARTUP_TIMEOUT_MS = 15_000" in viewer
     assert '"startup_timeout"' in viewer
-    assert 'this._intercomViewerMode = "legacy"' in card
-    assert "Переключение на резервный HLS" in card
-    assert "_await_webcodecs_entrance_cleanup" in controller
+    entrance = card.split("async _mountIntercomViewer()", 1)[1].split(
+        "async _mountViewer(entityId)", 1
+    )[0]
+    assert 'document.createElement("miniapp-webcodecs-viewer")' in entrance
+    assert "loadCardHelpers" not in entrance
+    assert "_await_webcodecs_entrance_cleanup" not in controller
+    assert "_await_webcodecs_manager_cleanup" in controller
     assert "webcodecs_cleanup_timeout" in controller
     assert "webcodecs_cleanup_conflict" in controller
 
@@ -339,7 +338,7 @@ def test_webcodecs_client_close_watcher_is_shared_by_entrance_and_ordinary():
 
     assert "watch_entrance_client_close" not in views
     assert views.count("async def watch_webcodecs_client_close()") == 1
-    assert views.count("watch_webcodecs_client_close()") == 2
+    assert views.count("watch_webcodecs_client_close()") == 3
     assert views.count('await queue.put(("client_close", "client_close"))') == 1
     assert 'log_event("client_close")' in views
     assert '"client_close",' in server
@@ -350,4 +349,4 @@ def test_webcodecs_client_close_watcher_is_shared_by_entrance_and_ordinary():
     source_task_pos = views.index(
         "source_task = self.controller.hass.async_create_task(produce_units())"
     )
-    assert entrance_pos < ordinary_pos < watcher_pos < source_task_pos
+    assert watcher_pos < entrance_pos < ordinary_pos < source_task_pos

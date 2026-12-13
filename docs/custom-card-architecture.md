@@ -452,17 +452,34 @@ The integration serves this bundled static file using Home Assistant's supported
 hass.http.async_register_static_paths(...)
 ```
 
-Target resource path:
+The integration registers the same versioned module with the Home Assistant
+frontend using `add_extra_js_url`. It reads `<version>` from its loaded
+`manifest.json` and uses the same prefix for Mini App assets.
 
 ```text
-/api/comelit/frontend/comelit-card.js
+/api/comelit/frontend/<version>/comelit-card.js
 ```
+
+For the b44 candidate, the module URL is
+`/api/comelit/frontend/1.7.32b44/comelit-card.js`. Home Assistant registers
+only the loaded manifest version's static prefix at startup, so a b44 startup
+does not serve assets at the previous version's URL.
 
 The JS bundle contains no secrets.
 
-For v1 the user registers the resource once as a Lovelace JavaScript module. The integration MUST NOT silently mutate Lovelace storage to auto-add the resource.
+### Updating the frontend
 
-Static-resource cache headers SHOULD be disabled initially so HACS integration updates cannot leave a stale frontend bundle behind.
+1. Update Comelit and restart Home Assistant.
+2. Remove manually configured Comelit card resources from Lovelace Resources
+   or YAML resources, including old versioned and unversioned URLs with query
+   strings. Home Assistant receives the current module URL from the
+   integration at startup.
+3. Before using Entrance, fully reload every open Lovelace dashboard and Home
+   Assistant app view. Close and reopen any open Telegram Mini App.
+
+An already loaded module continues to run until the client reloads. Before
+that reload, an older Lovelace card can still use the public Home Assistant
+camera stream to open Entrance over HLS.
 
 ## 15. Security boundary
 

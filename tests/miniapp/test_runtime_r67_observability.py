@@ -219,6 +219,48 @@ def test_p134_markers_are_generation_scoped_and_secret_free(caplog):
     assert "marker=R67_ATTACHED_REFRESH_FRAME value=EMPTY_DATA" in logs
 
 
+def test_release_diagnostics_log_only_bounded_allowlisted_values(caplog):
+    instance = _runtime_instance()
+    instance._canary_log_emissions = runtime._OBSERVABILITY_CANARY_EVENT_LIMIT_PER_GENERATION
+    summary = (
+        "rx:5 envelope:4 current:1 retired:2 shape:2 cursor:1 window:1 accepted:1 "
+        "opcode:RELEASE len:TWO flags:FIN ambiguity:NONE reject:SEQUENCE "
+        "ack:SENT proof:1 close:CONFIRMED cleanup:REMOVED"
+    )
+    terminal = f"P137_RELDIAG_TERMINAL={summary}"
+    snapshots = [
+        f"P137_RELDIAG_{point}={summary}"
+        for point in ("CANDIDATE", "STOP", "ACCEPTED", "TERMINAL", "HARD_LIMIT", "ROTATION_LIMIT")
+    ]
+    stages = [
+        "P137_RELDIAG_ACK=QUEUED",
+        "P137_RELDIAG_ACK=FLUSHED",
+        "P137_RELDIAG_ACK=SENT",
+        "P137_RELDIAG_CLOSE=CONFIRMED",
+    ]
+    invalid = [
+        f"{snapshots[0]} marker:/private/secret",
+        snapshots[0].replace("rx:5", "rx:12345678901"),
+        snapshots[0].replace("flags:FIN", "flags:10.1.2.3"),
+        snapshots[0].replace("cleanup:REMOVED", "cleanup:device_123"),
+        "P137_RELDIAG_ACK=token=secret",
+        "P137_RELDIAG_UNKNOWN=1",
+    ]
+    with caplog.at_level(logging.INFO, logger=runtime.__name__):
+        for line in invalid + snapshots + stages + [terminal] * 10:
+            instance._remember_native_marker(line)
+            instance._observe_canary_log_marker(line)
+
+    messages = [record.message for record in caplog.records]
+    for line in snapshots + stages:
+        key, value = line.split("=", 1)
+        expected = 4 if key == "P137_RELDIAG_TERMINAL" else 1
+        assert messages.count(f"Comelit canary evidence {key} marker={key} value={value}") == expected
+    assert len(messages) == len(snapshots) + len(stages) + 3
+    assert not instance._native_marker_tail
+    assert instance._canary_log_emissions == runtime._OBSERVABILITY_CANARY_EVENT_LIMIT_PER_GENERATION
+
+
 def test_p134_handoff_only_marks_exact_owner():
     instance = _runtime_instance()
     process = object()
