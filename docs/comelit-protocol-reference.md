@@ -1,8 +1,10 @@
 # Comelit ViP — протокол, экспериментальные доказательства и правила интеграции
 
-**Дата среза:** 2026-12-08, обновлено по LIVE b31 (14:42:49 UTC). **Статус:** консолидированный технический справочник по исследованному подмножеству протокола, не официальная спецификация производителя и не декларация полной физической приёмки.
+**Дата среза:** 2026-12-13, обновлено по P136 LIVE b44 и read-only evidence (§19–22). Историческая консолидация 2026-12-08 сохранена. **Статус:** консолидированный технический справочник по исследованному подмножеству протокола, не официальная спецификация производителя и не декларация полной физической приёмки.
 
 **Исследованный source baseline:** [0b1eea1d063d879bc2685cedbdbe9449b1b5fce0](https://github.com/alexsudakov/comelit/commit/0b1eea1d063d879bc2685cedbdbe9449b1b5fce0), tree `46b66342747a6fffc1597ec31af26098d3f599fc`. Manifest: `1.7.32b31`; README обозначает стабильную ветку 1.7.31. Это разные понятия; ни одно само по себе не подтверждает установленную версию. P130 — диагностический, а не физически квалифицированный релиз. Фактический readback HA b31 и native SHA256, отрицательный LIVE-тест и ограничения наблюдения приведены в §18. История исследовательских фаз сохранена; этот документ её не переписывает и не разрешает повторное выполнение экспериментов.
+
+**Актуальная исследованная/установленная база:** `1.7.32b44`, [PR #387](https://github.com/alexsudakov/comelit/pull/387), main/tag `b3ffbf61f2d1b42e8cf6f5041c940ed85afbe8d5`. Доказанная identity и отрицательная часть физической приёмки описаны в §19–22. Старый baseline b31 выше относится к историческим §1–18, а не к текущей установленной версии. P136 NOT_ACCEPTED; P137 NOT_STARTED.
 
 ## 1. Как читать доказательства
 
@@ -22,7 +24,9 @@
 
 **Метод исходной консолидации (до дополнений §17–18).** Прочитаны актуальный общий [контракт Hermes](https://github.com/alexsudakov/hermes-dev-v2/blob/main/docs/project-instructions-general.md), дерево Comelit (1035 записей, без truncation), выбранные первичные research reports, текущие Python/C участки, native transform/harness, release reports, issue/PR metadata и предоставленные исторические handoff. Ссылки ниже ведут к источникам и не заменяют их. Полный построчный аудит всех 1035 записей, повторная верификация всех исторических экспериментов и переанализ сырых PCAP/APK в этом срезе не выполнялись. Частные артефакты CT120/CT122 не доступны непосредственно через GitHub. Их сохранённые результаты приводятся по атрибутированным отчётам, а не как новое доказательство. Новых тестов, сетевых запросов к Comelit, действий с HA или физическим оборудованием не выполнялось.
 
-### 1.1 Резюме состояния
+### 1.1 Историческое резюме состояния (b31/b33)
+
+Актуальные уточнения и приоритеты на b44 — §19–22; не использовать эту историческую таблицу как текущий verdict.
 
 | Возможность | Доказанность | Ограничение |
 |---|---|---|
@@ -408,7 +412,9 @@ P128 #366: operator-reported reproducible A/B, native harness, VERIFY-2 8/8 and 
 
 Code provenance must bind base source, composed transform chain, generated source, compiler/dependency pins, harness, binary and installed identity. No rebuilding unchanged native inputs without cause. Historical tests not re-executed for this documentation change. Trusted base [.dev/hermes-dev.yaml](../.dev/hermes-dev.yaml) defines miniapp pytest, compileall, four JS syntax checks and offline-safety; independent Critic required for safety-sensitive paths. A docs-only file neither qualifies runtime changes nor authorizes deployment.
 
-## 15. Open questions and priority
+## 15. Исторические open questions and priority (b31)
+
+Для текущего b44 backlog см. §22; прежний P0 ordinary-preview cutoff не является основанием повторять уже успешный Test A.
 
 | Priority | Unknown / incomplete | Evidence needed, not authorization to run |
 |---|---|---|
@@ -437,7 +443,7 @@ Code provenance must bind base source, composed transform chain, generated sourc
 9. No physical action, live protocol operations, restart/reload/deploy, credentials change or marker disposition without its own owner authorization. Repository publication is not runtime activation.
 10. Maintain traceability for every new claim: scenario, source/capture SHA, code/tests, exact installed identity, direction/channel/owner scope, expected and actual outcome, evidence class, residual unknowns. Keep superseded facts in history rather than rewrite them. Review latest [common Hermes instructions](https://github.com/alexsudakov/hermes-dev-v2/blob/main/docs/project-instructions-general.md) for workflow, and actual Comelit effective policy.
 
-**Final assessment:** we have a functioning, experimentally substantiated subset of Comelit ViP (connection, signaling, Door/Gate under bounded profiles, incoming Ring and media transport/decoding). We do not have a complete vendor protocol specification or a physically accepted current P128–P130 lifecycle. The highest-value unfinished work is the exact current preview control/refresh/RELEASE semantics and #319 end-to-end handoff. No new operational authorization is implied by this document.
+**Historical assessment (2026-12-08):** we have a functioning, experimentally substantiated subset of Comelit ViP (connection, signaling, Door/Gate under bounded profiles, incoming Ring and media transport/decoding). We do not have a complete vendor protocol specification or a physically accepted current P128–P130 lifecycle. The highest-value unfinished work is the exact current preview control/refresh/RELEASE semantics and #319 end-to-end handoff. No new operational authorization is implied by this document.
 
 
 ## 17. Повторный анализ первичных PCAP и проверяемые гипотезы (2026-12-08)
@@ -564,3 +570,99 @@ Earlier on 8 Dec, preflight found b31 with reservation and blocked (reported rep
 Original observer H2 deliberately counts only pre-video 000c; H3 deliberately filters short requests before first video OPEN, hence its automatic rx=0/matching_ack=0/PT8=false does not describe the entire preview. The full scalar timeline above is authoritative for the five post-OPEN requests. No conclusion that PT8 was globally absent can be drawn from that restricted metric. Extend observer H2/H3 to cover all stages; distinguish unique message from retransmission, scoped ACK before/after OPEN, piggyback progress and short-channel RTP; add explicit first unacknowledged peer DATA, capture completeness and fail-closed ambiguity. Repair HA diagnostics readback with sanitized fixed patterns, explicit transport status and bounded output; optional recorder cannot prove exactly-once live event. Add offline regression using this sanitized trace (not production literal replay). No raw PCAP exists for this run.
 
 Priority: correct actual native RX/ACK handling for 000c and short MEDIAREQ10 (including interleaving, writer busy, wrap, retransmits) first. Then compare transaction maintenance and teardown ordering, preserving one native registration, one upstream owner, exact RELEASE and RTPC terminal proof. Resolve partial unload/lifecycle recovery consistently with ownership; don't change Door/Gate or Ring identity semantics, introduce an alternate media server, or simply enable the disabled button. Keep existing qualification/build contracts and tests. Prefer one bounded implementation task and local experimental checkpoints over repeated unmodified b31 tests. If a combined fix is tested, only attribute live results to the combined change; individual H1–H5 causal effects remain NOT_PROVEN unless isolated. §17.3 B–E still NOT_RUN. No deployment, physical operations, publication/merge or further marker disposition authorized by this document.
+## 19. P136 / 1.7.32b44 — точная база и ordinary preview
+
+Дата: 2026-12-13. Новые сведения ниже — результаты ранее разрешённых физических Test A/C и последующего read-only сбора, а не повторные эксперименты. Исходный протокольный справочник §1–18 сохранён. Источники: [PR #387](https://github.com/alexsudakov/comelit/pull/387), [release 1.7.32b44](https://github.com/alexsudakov/comelit/releases/tag/1.7.32b44), [P136 BUILD_INFO](../safety-poc/research/media/v1/P136_BUILD_INFO.txt), owner-supplied P136 final report/evidence timeline и handoff от 13 декабря; [read-only collector V2](https://github.com/alexsudakov/comelit/blob/5289686db6d8441ba91ce7638501b9dc710e8b8c/ops/p136_collector.py). Исходные частные логи, PCAP и видеозапись не публикуются. Новые цифры атрибутированы к предоставленным отчётам; повторного raw PCAP reassembly и независимого recompute SHA256 host report не было.
+
+| Identity | Value |
+|---|---|
+| BASE b43 | `2615bfc42ff1762843e045ae07cf10c1cf7de80d` |
+| Qualified candidate / tree | `edfeba21cca42382d857b8dac31ae7c29c8bb78a` / `92dad1f8ac92e1235da930b80654140918db1d9f` |
+| Main/tag b44 | `b3ffbf61f2d1b42e8cf6f5041c940ed85afbe8d5` |
+| Native v4 SHA256 | `aa486ecced2bcadfa0e011940d950a5c09f2c45f1293f225032a28593a8b8167` |
+| Native media SHA256 | `b046e50bc9927c8947e9811cee20276d945c989389abe5ac37a6ee46a5416dab` |
+| Install ZIP SHA256 | `ecf86e919c98a5e92f5c9c4bf273e1dc22cf059f0d63dd71e341d346e7b01732` |
+
+Owner-reported VERIFY PASS (8 checks), Critic PASS, release/installation PASS; read-only 18:34 UTC independently read back installed manifest b44, 74/74 archive file SHA256 matches, zero extra noncache files, both native hashes match. Source qualification and physical acceptance remain distinct.
+
+b33 had established sustained ordinary-preview RTP and normal client RELEASE (§17.5). [b34](releases/1.7.32b34-webcodecs-fast-reopen-lifecycle.md) changes registry/source cleanup ownership, not native b33 wire profile. P135 local stale reservation recovery and P136 deferred listener rotation are now normative local lifecycle rules in [PROJECT_SPEC](codex-completion/PROJECT_SPEC.md) and [ACCEPTANCE](codex-completion/ACCEPTANCE.md) at the b44 baseline. Do not infer a separate physical PASS for each intermediate release b35–b43.
+
+### 19.1 Test A: LIVE_POSITIVE, accepted for b44 only
+
+Two owner-authorized ordinary Entrance sessions on the same persistent listener, 30 s each:
+
+| Metric | A1 | A2 |
+|---|---:|---:|
+| UTC start | 16:26:01 | 16:26:42 |
+| WebCodecs units | 768 | 770 |
+| Decoded frames | 767 | 770 |
+| Keyframes | 9 | 9 |
+| Errors | 0 | 0 |
+| Terminal / reservation | PASS / absent | PASS / absent |
+
+Both had moving video, unchanged listener identity, reconnect delta 0, call idle and no residual reservation. A2 summary was delayed after local release; subsequent read-only evidence resolved the initial reporting HOLD. Test A PASS, not to be repeated during current offline corrective work. The separate V3 automated runner received syntax/preflight PASS only, not a new live PASS. This proves normal close/reopen in these bounded runs, not every possible long-preview or failure scenario.
+
+### 19.2 Application lifecycle refinements (b44)
+
+Entrance is WebCodecs/WSS-only in the shared HA Card and Mini App. Ordinary surveillance retains its validated fallback. No HLS restoration for Entrance. A local consumer lease is not a second upstream media owner. Browser-source cleanup and remote terminal proof are separate.
+
+P135 permits stale *local* reservation recovery only after termination of the old local transport, READY of a new generation and exclusion of competing local owners; never claim prior remote RELEASE or call idle from that recovery. No forced reconnect, fixed recovery timeout or old OPEN retry. P136 defers 3300 s planned listener rotation while call/media/scoped ACK/Door operation is active, with a 660 s maximum grace. Grace expiry is abnormal transport failure, not remote release. Preserve independent 600 s absolute media cap, 60 s warm lease and 120 s diagnostic watchdog. These are local bounds, not vendor protocol constants.
+
+## 20. P136 Test C — Ring during preview, attached media and terminal
+
+LIVE_POSITIVE for the observed handoff and single Ring; LIVE_NEGATIVE for attached viewer and terminal. The test exceeded the agreed attached opening budget (five instead of one); do not repeat it or attribute all five closes to explicit owner actions. Test B was NOT_RUN; follow-up ordinary opening after C was NOT_RUN. #319 remains open.
+
+| UTC 13 Dec | Observed event |
+|---|---|
+| 16:42:23–16:43:29 | ordinary preview 1, moving video, 1353 units / 15 keyframes / 0 errors; normal close |
+| 16:43:32–16:43:42 | ordinary preview 2; 218 units / 4 keyframes, interrupted by real Ring |
+| 16:43:42.620 | one physical Ring, one backend comelit_ring; recorder independently counted one Ring in the collection window |
+| 16:43:42.828 | adoption / attached owner active, old preview stopped, one upstream owner; scoped handoff PASS in supplied report |
+| 16:43:43.315–43.355 | first attached RTP, SPS/PPS and initial complete IDR cached |
+| 16:43:47–16:44:44 | five attached WSS sessions: 10/9/16/14/13 units, zero keyframes in all five, zero server errors; client_close; no visible video reported |
+| 16:44:08 | retained MP4 complete, 24.36 s (target 20 s), 320×240, 3,060,626 bytes; 126 snapshot updates during call |
+| 16:45:42 | 120 s watchdog; no remote release observed; diagnostic only |
+| 16:53:42 | 600 s hard limit; STOP flushed, CLOSE confirmed, STOP ACK observed; attached remote terminal proof absent |
+| 17:08:39 / 17:19:39 | rotation DEFERRED, then 660 s grace BOUND_EXPIRED; exit 6 / NATIVE_FAILURE, call state error |
+| 17:20:35–36 | LOCAL_STALE_CLEARED, new listener READY; local admission recovery, not remote release |
+
+Attached upstream shim observed 62,709 RTP packets over 599.506 s (first 16:43:43.315342, last 16:53:42.821673 UTC). R67 refresh sent counts progressed (7 by ~140 s); sent != matching ACK; later bounded logs incomplete. This is LIVE_POSITIVE for sustained media ingress in this incoming-call sample, not proof of universal lease semantics or an exact refresh root cause.
+
+All five viewer activations reported 10 cached bootstrap packets / 10,779 bytes / 8 IDR packets, age 4180, 9651, 15100, 24303, 54583 ms. Local sends are not receiver receipt. The cache's last complete IDR did not advance in this observed interval; no claim that no other IDR occurred in the entire call. Server client_close is a transport event, not user close intent. Decoder error can close the socket. "Video active" backend label only reflects media attached, not rendered frames.
+
+### 20.1 Read-only follow-up on existing evidence
+
+At 18:34 UTC: listener READY, one v4 helper, no separate media helper, reservation absent, camera idle/media inactive, switch off; call state error / listener_failure retained. Recorder counts: Ring 1, snapshot update 126, recording complete 1. Do not synthesize idle. Raw repeated log mentions are not event counts. Report JSON SHA256 as reported by collector: `a5ed741c49b205295b9f55921926b9ab8806469edeb020998bdacdd7e7097752`. Timeline SHA256: `1f6e2091c2aae38cc0fa0acd540bf6e98bd99d0ccc20469df0e8833097c2018c`. Saved report integrity was checked by V2 on host. No new camera, physical Ring, Door/Gate, protocol TX, HA mutation or Hermes invocation.
+
+Coverage limitations: Docker log windows 16:12–16:17 and 16:52–16:57 failed; 12/14 windows returned. CT122 inventory hit cap (60 entries, 53 frozen indices, no state rows). Some scalar strings were filtered to OTHER. For the hard-limit terminal details above use the owner-supplied original P136 timeline, not a missing interval in collector V2. Read-only collector V1 raised TypeError after saving the report; V2 reread saved bytes without recollection. These are collector limitations, not new Comelit defects.
+
+## 21. D1: H.264 random-access contract revisited
+
+New OFFLINE evidence reported by the host collector on the retained MP4 from this very call: 609 packets, 609 decoded frames, no decode or NAL parsing errors, AVC/320×240, duration 24.360011 s. Seven container keyframe packet times: 0.00, 0.12, 4.16, 8.20, 12.24, 16.28, 20.32 s. AVCC NAL counts: type 7 = 7, type 8 = 7, type 5 = 2, type 1 = 607, type 6 = 5. Periodic keyframe spacing 4.04 s in this sample. Type 5 NAL count is not automatically count of distinct IDR AUs; container key flag is not an independent proof of a browser-safe access point. The five type 6 NALs have not yet been individually identified as recovery-point SEI. No video bytes or images exported.
+
+This is consistent with the previously investigated R23 phenomenon: startup IDRs followed by periodic SPS/PPS + non-IDR I points. R23's 14 tested non-IDR suffixes decoded offline; R24's qualified recovery-point injection and R25's historical HLS live result are prior evidence, not proof that all browsers accept those packets as WebCodecs key chunks. See [R23](../safety-poc/research/media/v1/P116_R23_H264_RANDOM_ACCESS_ROOT_CAUSE.md), [R24](../safety-poc/research/media/v1/P116_R24_RECOVERY_POINT_RTP_SHIM.md).
+
+PROVEN_STATIC on b44: [h264_recovery.py](../custom_components/comelit/h264_recovery.py) caches SPS/PPS and a completed IDR AU, not a continuous dependency chain through current RTP. The late sink replays retained packets then forwards live RTP with original rewritten sequence/timestamps; UDP readiness is not proof of complete AU arrival. [webcodecs.py](../custom_components/comelit/miniapp/webcodecs.py) classifies key by packet key flag or IDR; [views.py](../custom_components/comelit/miniapp/views.py) can send initial deltas; [frontend WebCodecs](../custom_components/comelit/frontend/miniapp/webcodecs.js) attempts decode and stops on decoder error. D1 LOCALIZED_PARTIAL, ROOT_CAUSE_NOT_PROVEN. Check receiver bootstrap discontinuity, non-IDR recovery-point semantics, AU completeness, PyAV classification and browser bitstream requirements. Do not merely relabel non-IDR as IDR, fabricate key flags, restore HLS, request an unproven periodic IDR, or start a second upstream. Preserve early recording/snapshot sinks. Reproduce with existing evidence or synthetic RTP/bitstream and actual browser tests; a synthetic PASS is not physical acceptance.
+
+## 22. D2, explicit Mini App close and remaining acceptance
+
+D2: at hard limit in original P136 report, P137_RELDIAG rx/envelope/current/retired/shape/cursor/window/accepted=0, proof=0; STOP flush and CLOSE confirmed, later STOP ACK; no P128_ATTACHED_TERMINAL, P128_CALL_RELEASED or R37_REMOTE_RELEASE_OBSERVED. The diagnostic prefix is present in b44; it does not mean work item P137 was started. `p137_release_candidate` counts only matching nominal RELEASE candidates on its covered dispatch path. Zero is not evidence that no RELEASE or capability-clear reached the network. The owner could not explicitly hang up on the physical panel; a controlled remote hangup was NOT_RUN. D2 ROOT_CAUSE_NOT_PROVEN.
+
+Prior client-terminated ordinary-preview evidence (§11, §17.5) and the existing R42 incoming-call capture are the first sources for determining whether a scoped client-side termination of an unanswered attached call is supported. Distinguish client-originated call RELEASE, remote-originated release, media STOP, RTPC CLOSE, persistent CTPP, ACK flush, and local reservation disposal. Do not blindly transplant the preview profile, extrapolate raw classifier shape, or infer universal client hangup from a generic ACK. Check actual composed C state machine and exact role/sequence/generation/phase matching using frozen captures and native harness. No new live protocol operations.
+
+Owner requirement: intentional *full* Telegram Mini App close should terminate the associated session normally; backgrounding must not terminate it. This is not the same as viewer close, switching tabs, Ignore, recording completion, visibility hidden, deactivation, pagehide, WebSocket/network loss, stale client, or local timeout. The existing PROJECT_SPEC keeps call, viewer, recording and media lifecycles independent; do not silently reinterpret "session" as unconditional global call Hangup. Determine scope (app-owned preview vs current attached call, no-viewer and multiple-client cases) before modifying protocol authority. Explicit authenticated in-app close followed by Telegram close() is a design option; distinguish delivery/intent from OS/WebView lifecycle. No guaranteed system-close signal is established. A server action must be current-session/owner/generation bound, idempotent on duplicate notification, fail closed for late/foreign/ambiguous requests, with no automatic protocol retry. Report local completion separately from remote terminal. Full-duplex/Answer/general Hangup remains separate.
+
+Current priorities:
+
+| Finding | Status / next evidence |
+|---|---|
+| D1 attached no video | BLOCKING; R23/R24-aware offline bootstrap and browser reproduction |
+| D2 attached call terminal | BLOCKING; existing capture analysis and scoped client termination contract |
+| D3 stale RTP entity counters | NON-BLOCKING; distinguish stale telemetry from stalled ingress |
+| D4 call error after abnormal exit | Not independently established defect; preserve fail-closed |
+| D5 retained 24.36 s vs target 20 s | A09 compliance to evaluate; do not mark PASS solely from retained file |
+| Intentional Mini App close | New requirement; scope and protocol semantics still to establish; background non-termination invariant |
+| Test B, post-C reopen, full #319 acceptance | NOT_RUN / NOT_ACCEPTED; separate authorization for physical work |
+
+P136 physical NOT_ACCEPTED; Test A PASS preserved; Test C FAIL (D1/D2); Test B NOT_RUN; P137 NOT_STARTED; #319 OPEN. Preserve base-owned validation and independent qualification of any future exact candidate. No merge, deployment, physical operations, credentials or protocol authority are granted by this document.
+
