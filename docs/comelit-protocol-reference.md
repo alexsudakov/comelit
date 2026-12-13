@@ -690,3 +690,25 @@ Current priorities:
 
 P136 physical NOT_ACCEPTED; Test A PASS preserved; Test C FAIL (D1/D2); Test B NOT_RUN; P137 NOT_STARTED; #319 OPEN. Preserve base-owned validation and independent qualification of any future exact candidate. No merge, deployment, physical operations, credentials or protocol authority are granted by this document.
 
+## 22.2 Restored raw incoming-call captures (13 December 2026)
+
+The owner supplied the original S19B, N04B, N04C and S19A PCAP files after two unsuccessful bounded host inventories. All four SHA256 values and packet counts match the frozen [corpus definition](https://github.com/alexsudakov/comelit/blob/87246659c7895d7e2d9e8625bd094da29638f4ae/safety-poc/research/media/v1/protocol_lifecycle_check.py). Raw inputs remain private; no packet bodies other than the protocol reason scalar, addresses, identifiers or media are published. Reassembly was performed locally using the same scoped parsing algorithm with reason extraction, not a byte-identical execution of the published operator script. The other four corpus samples were not re-parsed.
+
+| Sample | PCAP packets | Incoming contexts | Incoming client RELEASE flags / opcode / body length / reason | First scoped ACK delay |
+|---|---:|---:|---|---:|
+| N04B | 6759 | 1 | 0x40 / 0x000e / 3 / 0x00 | 292 ms |
+| N04C | 1863 | 1 | 0x40 / 0x000e / 3 / 0x00 | 305 ms |
+| S19B | 7557 | 1 | 0x40 / 0x000e / 3 / 0x00 | 453 ms |
+| S19A | 901 | 0 decoded contexts | Not applicable | Not applicable |
+
+All three incoming INVITE contexts now have CAPTURE_VALIDATED reason 0, the same RELEASE body shape as the established ordinary-preview profile. This supersedes the reason-byte uncertainty in §22.1, not the uncertainty about triggering event, UI intent, normative timeout, or production terminal behavior. S19B has three recorded RELEASE envelopes with identical scoped sequence/ack, flags and reason, including two at the same recorded millisecond; treat these as one logical operation in this trace, not evidence authorizing application retries.
+
+All three incoming contexts show client RTPC CLOSE request(s) before the first RELEASE, successful channel-correlated CLOSE response(s), a scoped empty RELEASE ACK, then short MEDIAREQ10 STOP action 0x98. N04B and N04C have final short STOP flags 0x60; their STOP receives an empty ACK. S19B has a short channel and video channel; the short CLOSE response precedes RELEASE, the video CLOSE response follows the first RELEASE but precedes the first matching RELEASE ACK. Short STOP flags 0x40; final video MEDIAREQ26 STOP action 0x94 flags 0x60 and matching empty ACK. The observation includes repeated frames; no mandatory total order or retry policy is inferred from capture timestamps. Preserve one P12 writer, generation-scoped call attribution, actual channel identity and independent terminal proofs. An ACK alone is not proof of firmware resource disposition.
+
+### D1 supplementary raw RTP observation (historical S19B, not b44)
+
+Scoped incoming video stream: 5260 PT99 packets, one SSRC, 1294 timestamp groups, 441 positive sequence discontinuities representing 520 absent sequence positions. No duplicate or out-of-order sequence was observed in the selected packet stream. Conservative AU reconstruction (contiguous within timestamp group, complete FU-A and terminal marker) accepted 895 groups and rejected 399. Among accepted groups: two IDR AUs with SPS/PPS, six non-IDR I-slice AUs with SPS/PPS; no SEI NAL observed in these accepted groups. This independently supports the historical R23/R24 random-access phenomenon, but missing RTP prevents a complete bitstream or universal late-join proof. No new FFmpeg decode result, browser decode, D1 fix, live acceptance or claim about the cause of the missing packets is made.
+
+### Remaining semantic and implementation gates
+
+The captured reason/profile is sufficient to support a scoped design for client-originated incoming RELEASE, not to authorize automatic Hangup. The current PROJECT_SPEC explicitly separates viewer, recording, call and media lifecycles; general Answer/Hangup is out of scope. An explicit full Mini App close must not be conflated with hiding/backgrounding, viewer close, Ignore, network loss, expiry or another client's media lease. Obtain owner disposition of current attached call and multiple-client authority before introducing call-ending behavior. Do not copy the approximately one-minute observation into a runtime timeout. D1 PR #389 remains an unqualified development candidate. D2 implementation and physical acceptance remain outstanding; P137 not started, #319 open. No HA/device operations, Hermes runs or raw input publication were performed.
