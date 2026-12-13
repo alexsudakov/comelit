@@ -2082,6 +2082,69 @@ def test_attached_webcodecs_active_ring_selects_miniapp_sdp_without_second_media
     assert events == ["activate_miniapp_output", "pyav_open:attached-miniapp-rtp.sdp"]
 
 
+
+@pytest.mark.parametrize("start_kind", ["idr", "recovery", "none"])
+def test_attached_webcodecs_waits_for_proven_random_access(monkeypatch, start_kind):
+    controller, hass = _controller(surveillance_label="Outside")
+    manager, _ = _install_webcodecs_entrance_runtime(hass)
+    coordinator = _install_attached_ring_coordinator(hass)
+    token, _ = controller.sessions.create(424242, 12345678)
+    h264 = _load(PKG_ROOT / "h264_recovery.py", "custom_components.comelit.h264_recovery")
+    start = b"\x00\x00\x00\x01"
+    parameter_sets = start + b"\x67\x64\x00\x29" + start + b"\x68\xee"
+    delta = start + b"\x41\xc0"
+    bare_i = parameter_sets + start + b"\x41\xb8"
+    payload = parameter_sets + (
+        start + b"\x65\x88" if start_kind == "idr" else
+        start + h264.build_recovery_point_sei_nal() + start + b"\x41\xb8"
+    )
+
+    def au(data, keyframe, pts):
+        return webcodecs_mod.H264AccessUnit(
+            payload=data, keyframe=keyframe, media_pts_us=pts,
+            codec="avc1.640029",
+        )
+
+    # Both the initial delta and a non-IDR I picture without recovery SEI
+    # carry deliberately misleading demux key hints.
+    units = [au(delta, True, 0), au(bare_i, True, 40000)]
+    if start_kind != "none":
+        units.append(au(payload, False, 80000))
+    units.append(au(delta, False, 120000))
+
+    async def open_sdp(_source):
+        return _AsyncUnitSource(units)
+
+    async def run():
+        await coordinator.attached_session.async_acquire(
+            panel="entrance", reason="camera_view",
+        )
+        with _MSEWebSocketPatch(
+            monkeypatch, _attached_command(), messages=("wait_forever",),
+        ):
+            monkeypatch.setattr(
+                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp,
+            )
+            view = views_mod.MiniAppCameraWebCodecsView(controller)
+            await view.get(_mse_request(controller, token), "camera.comelit_entrance")
+
+    asyncio.run(run())
+    socket = _CaptureWebSocket.instances[-1]
+    frames = [webcodecs_mod.decode_webcodecs_frame(raw) for raw in socket.binaries]
+    texts = _json_texts(socket)
+    if start_kind == "none":
+        assert frames == []
+        assert all(row["type"] != "hello" for row in texts)
+    else:
+        assert [f.payload for f in frames] == [payload, delta]
+        assert [f.sequence for f in frames] == [1, 2]
+        assert [f.keyframe for f in frames] == [True, False]
+        assert sum(row["type"] == "hello" for row in texts) == 1
+    assert manager.acquire_calls == []
+    assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
+    assert coordinator.attached_transport.stop_calls == 0
+
+
 @pytest.mark.parametrize("change_call", [False, True])
 def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeypatch, change_call):
     controller, hass = _controller(surveillance_label="Outside")

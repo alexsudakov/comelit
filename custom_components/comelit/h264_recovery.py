@@ -229,6 +229,41 @@ def _sei_recovery_point_status(nal_payload_after_header: bytes) -> tuple[bool, b
     return False, False
 
 
+def is_h264_random_access_unit(nals: Sequence[bytes]) -> bool:
+    """Recognize the first slice of a qualified H.264 random-access AU.
+
+    The caller supplies one demuxed access unit in NAL order. A container
+    keyframe flag alone is insufficient. Require in-band parameter sets
+    before the first VCL, and for a non-IDR I picture require the existing
+    R24 immediate recovery-point SEI. Do not rewrite slice types.
+    """
+    sps = pps = recovery = False
+    for nal in nals:
+        if not nal or nal[0] & 0x80:
+            return False
+        nal_type = nal[0] & 0x1F
+        if nal_type == 7:
+            sps = len(nal) >= 4
+        elif nal_type == 8:
+            pps = len(nal) >= 2
+        elif nal_type == 6:
+            immediate, malformed = _sei_recovery_point_status(nal[1:])
+            if malformed:
+                return False
+            recovery = recovery or immediate
+        elif 1 <= nal_type <= 5:
+            if not (sps and pps) or nal_type not in (1, 5):
+                return False
+            header = _parse_slice_header(nal[1:])
+            return (
+                header is not None
+                and header[0] == 0
+                and header[1] in (2, 7)
+                and (nal_type == 5 or recovery)
+            )
+    return False
+
+
 def build_recovery_point_sei_nal() -> bytes:
     payload = _BitWriter()
     payload.write_ue(0)

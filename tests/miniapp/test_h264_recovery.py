@@ -546,3 +546,23 @@ def test_activation_markers_distinguish_ha_and_miniapp_ports(caplog):
     assert "output_sink_activation port=18099" in text
     assert "activation_result=activated" in text
     assert "output_sink_bootstrap_sent port=18099" in text
+
+
+@pytest.mark.parametrize(
+    ("nals", "expected"),
+    [
+        ([b"\x67\x64\x00\x29", b"\x68\xee", b"\x65\x88"], True),
+        ([b"\x67\x64\x00\x29", b"\x68\xee", h264.build_recovery_point_sei_nal(), b"\x41\xb8"], True),
+        ([b"\x67\x64\x00\x29", b"\x68\xee", b"\x41\xb8"], False),
+        ([b"\x67\x64\x00\x29", b"\x68\xee", h264.build_recovery_point_sei_nal(), b"\x41\xc0"], False),
+        ([b"\x67\x64\x00\x29", b"\x68\xee", b"\x06\x06\x01\x40\x80", b"\x41\xb8"], False),
+        ([b"\x67\x64\x00\x29", b"\x68\xee", b"\x06\x06\x04\x80", b"\x41\xb8"], False),
+        ([b"\x67\x64\x00\x29", h264.build_recovery_point_sei_nal(), b"\x41\xb8"], False),
+        ([b"\x67\x64\x00\x29", b"\x68\xee", b"\x41\xb8", h264.build_recovery_point_sei_nal()], False),
+        ([b"\x65\x88"], False),
+        ([b"\x67\x64\x00\x29", b"\x68\xee", h264.build_recovery_point_sei_nal()], False),
+        ([], False),
+    ],
+)
+def test_attached_random_access_requires_bitstream_evidence(nals, expected):
+    assert h264.is_h264_random_access_unit(nals) is expected
