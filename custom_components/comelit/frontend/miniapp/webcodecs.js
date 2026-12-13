@@ -214,6 +214,36 @@
       return this._socket?.readyState === WebSocket.OPEN ? this._socket : null;
     }
 
+    requestAppExit() {
+      if (this._appExitPromise) return this._appExitPromise;
+      const socket = this.liveSocket;
+      if (!this._embedded || !this._hass?.comelitMiniApp ||
+          this._selectedCamera()?.kind !== "intercom_entrance" || !socket) {
+        return null;
+      }
+      this.blockPresentation(true);
+      if (this._timer) {
+        clearTimeout(this._timer);
+        this._timer = null;
+      }
+      this._appExitPromise = new Promise((resolve) => {
+        let timer;
+        const finish = (released) => {
+          clearTimeout(timer);
+          this._finishAppExit = null;
+          resolve(released);
+        };
+        this._finishAppExit = finish;
+        timer = setTimeout(() => finish(false), 20000);
+        try {
+          socket.send(JSON.stringify({type: "app_exit"}));
+        } catch (_) {
+          finish(false);
+        }
+      });
+      return this._appExitPromise;
+    }
+
     blockPresentation(blocked) {
       this._presentationBlocked = blocked;
       if (blocked) {
@@ -526,6 +556,8 @@
         return;
       }
       const generation = ++this._runGeneration;
+      this._appExitPromise = null;
+      this._finishAppExit = null;
       this._running = true;
       this._finalEmitted = false;
       this._terminalNotified = false;
@@ -623,6 +655,10 @@
       } catch (_) {
         this._stats.error = "invalid_json";
         this._stop("invalid_json", true);
+        return;
+      }
+      if (message.type === "app_exit_result") {
+        this._finishAppExit?.(message.released === true);
         return;
       }
       if (message.type === "hello") {
@@ -866,6 +902,7 @@
     }
 
     _stop(reason, emit) {
+      this._finishAppExit?.(false);
       if (!this._running) {
         return;
       }
