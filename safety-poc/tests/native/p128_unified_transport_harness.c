@@ -929,9 +929,6 @@ main(int argc, char **argv)
         peer_message(0x4305, 0, 3, p136_exit_ack, NULL, 0);
         peer_message(0x4305, 0, 9, (guint8)(p136_exit_ack + 1u), NULL, 0);
         assert(sends == before_exit && p128_reserved && !p128_attached_release);
-        time_us += P12_STEP_TIMEOUT_SECONDS * G_USEC_PER_SEC;
-        tick();
-        assert(sends == before_exit && p128_reserved && !p128_attached_release);
         peer_message(0x4305, 0, 9, p136_exit_ack, NULL, 0);
         assert(p136_exit_phase == P136_EXIT_ACKED && p128_attached_release &&
             !r35_call_ready(&g_r35_session) && p128_reserved);
@@ -944,6 +941,93 @@ main(int argc, char **argv)
         assert(p134_attached_stop_ack && !p128_reserved &&
             !p128_attached_generation && access(p128_marker, F_OK) != 0);
         printf("P136_NATIVE_EXPLICIT_EXIT=PASS\n");
+
+        /* A missing RELEASE ACK must not starve media-only STOP, including
+         * at the absolute media cap. Its separate terminal gate stays closed. */
+        incoming_ring(0x4306, 0);
+        incoming_capabilities(0x4306);
+        assert(p128_attached_generation == 7 && p128_reserved);
+        guint16 timeout_channel = p128_attached_channel;
+        command("attached-exit 7\n");
+        assert(p136_exit_phase == P136_EXIT_SENT && !p128_attached_release);
+        guint8 timeout_ack = p136_exit_ack;
+        unsigned timeout_stops = stops;
+        before_exit = sends;
+        time_us = p136_exit_deadline - 1;
+        tick();
+        assert(sends == before_exit && p128_reserved);
+        time_us = p136_exit_deadline;
+        tick();
+        assert(stops == timeout_stops + 1 && p128_attached_stop_flushed == 7);
+        assert(p136_exit_phase == P136_EXIT_SENT && p136_exit_wait_reported &&
+            !p128_attached_release && r35_call_ready(&g_r35_session));
+        assert(p128_attached_sequence == timeout_ack);
+        rtpc_response(4, timeout_channel);
+        peer_message(0x4306, 0, 9, (guint8)(timeout_ack + 1u), NULL, 0);
+        assert(p128_attached_close && p134_attached_stop_ack && p128_reserved &&
+            !p128_attached_release && r35_call_ready(&g_r35_session));
+        before_exit = sends;
+        command("attached-exit 7\n");
+        tick();
+        assert(sends == before_exit && p128_reserved);
+        peer_message(0x4306, 0, 9, timeout_ack, NULL, 0);
+        assert(p136_exit_phase == P136_EXIT_ACKED && !r35_call_ready(&g_r35_session) &&
+            !p128_reserved && !p128_attached_generation);
+        printf("P136_NATIVE_EXIT_TIMEOUT_MEDIA_ONLY=PASS\n");
+
+        /* Peer RELEASE during partial local RELEASE: complete the original
+         * write and the peer's independent ACK, never send a second RELEASE. */
+        incoming_ring(0x4307, 0);
+        incoming_capabilities(0x4307);
+        assert(p128_attached_generation == 8 && p128_reserved);
+        guint16 crossing_channel = p128_attached_channel;
+        partial_next_write = 12;
+        command("attached-exit 8\n");
+        assert(p136_exit_phase == P136_EXIT_WRITING && p12_tx_pending);
+        peer_message(0x4307, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+        assert(p134_current.release_seen && !p128_attached_release && p128_reserved);
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        tick();
+        assert(p128_attached_release && p128_attached_stop_flushed == 8);
+        rtpc_response(4, crossing_channel);
+        assert(p128_reserved);
+        peer_message(0x4307, 0, 10, (guint8)(p128_attached_sequence + 1u), NULL, 0);
+        assert(!p128_reserved && !p128_attached_generation);
+        printf("P136_NATIVE_EXIT_PEER_CROSSING=PASS\n");
+
+        /* A replacement INVITE must not inherit the partial old RELEASE. */
+        incoming_ring(0x4308, 0);
+        incoming_capabilities(0x4308);
+        assert(p128_attached_generation == 9 && p128_reserved);
+        guint16 exit_old_channel = p128_attached_channel;
+        partial_next_write = 12;
+        command("attached-exit 9\n");
+        assert(p136_exit_phase == P136_EXIT_WRITING && p12_tx_pending);
+        incoming_ring(0x4309, 0);
+        assert(g_r35_session.call_generation == 10 && p134_old.generation == 9 &&
+            p128_attached_generation == 9 && p128_reserved);
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        tick();
+        incoming_capabilities(0x4309);
+        assert(p128_attached_generation == 9 && r35_call_ready(&g_r35_session));
+        peer_message(0x4308, 0, 9, p136_exit_ack, NULL, 0);
+        assert(p128_attached_release && g_r35_session.call_generation == 10 &&
+            r35_call_ready(&g_r35_session));
+        tick();
+        assert(p128_attached_stop_flushed == 9);
+        rtpc_response(4, exit_old_channel);
+        peer_message(0x4308, 0, 9, (guint8)(p128_attached_sequence + 1u), NULL, 0);
+        assert(!p128_reserved && !p128_attached_generation);
+        tick();
+        assert(p128_attached_generation == 10 && p128_reserved);
+        guint16 exit_new_channel = p128_attached_channel;
+        peer_message(0x4309, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
+        tick();
+        rtpc_response(4, exit_new_channel);
+        assert(!p128_reserved && !p128_attached_generation);
+        printf("P136_NATIVE_EXIT_REPLACEMENT=PASS\n");
         return 0;
     }
 

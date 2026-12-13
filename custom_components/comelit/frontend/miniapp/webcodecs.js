@@ -218,9 +218,11 @@
       if (this._appExitPromise) return this._appExitPromise;
       const socket = this.liveSocket;
       if (!this._embedded || !this._hass?.comelitMiniApp ||
-          this._selectedCamera()?.kind !== "intercom_entrance" || !socket) {
+          this._selectedCamera()?.kind !== "intercom_entrance") {
         return null;
       }
+      // A current viewer without a working socket cannot confirm an exit.
+      if (!socket) return Promise.resolve(false);
       this.blockPresentation(true);
       if (this._timer) {
         clearTimeout(this._timer);

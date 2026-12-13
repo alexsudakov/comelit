@@ -334,7 +334,7 @@ p128_allocate_channel(void)
  * media owner. Never infer intent from a media stop or a lost client. */
 typedef enum {
     P136_EXIT_NONE, P136_EXIT_REQUESTED, P136_EXIT_WRITING,
-    P136_EXIT_SENT, P136_EXIT_ACKED, P136_EXIT_ABORTED, P136_EXIT_FAILED
+    P136_EXIT_SENT, P136_EXIT_ACKED, P136_EXIT_ABORTED
 } P136ExitPhase;
 static P136ExitPhase p136_exit_phase;
 static unsigned p136_exit_generation;
@@ -366,8 +366,7 @@ p136_exit_wire_started(void)
         p136_exit_generation == p128_attached_generation &&
         (p136_exit_phase == P136_EXIT_WRITING ||
          p136_exit_phase == P136_EXIT_SENT ||
-         p136_exit_phase == P136_EXIT_ACKED ||
-         p136_exit_phase == P136_EXIT_FAILED);
+         p136_exit_phase == P136_EXIT_ACKED);
 }
 
 static void
@@ -1145,8 +1144,10 @@ p128_drive_attached_stop(void)
         return;
 
     /* A flushed RELEASE without scoped remote proof is not terminal.
-     * Do not issue a later CTP write that could alias its acknowledgement. */
-    if (p136_exit_wire_started() && !p128_attached_release)
+     * Wait for its own bounded ACK window, then permit the existing media-only
+     * STOP using the next sequence. STOP/CLOSE never certify RELEASE. */
+    if (p136_exit_wire_started() && !p128_attached_release &&
+        (p136_exit_phase != P136_EXIT_SENT || !p136_exit_wait_reported))
         return;
 
     guint8 body[R35_MEDIAREQ26_BODY_LEN], packet[R35_CALL_BOUND_PACKET_LEN];
@@ -1158,7 +1159,7 @@ p128_drive_attached_stop(void)
         r42_media_stage = R42_MEDIA_FAILED;
         return;
     }
-    if (p136_exit_wire_started())
+    if (p136_exit_wire_started() && p128_attached_release)
         packet[0] = R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN;
     if (!p12_queue_vip_frame(v4_ctpp_channel_id, packet, sizeof(packet),
             P12_TX_R35_MEDIA_STOP)) {
@@ -1366,7 +1367,8 @@ p136_exit_drive(void)
 {
     gint64 now = g_get_monotonic_time();
     if (p136_exit_phase == P136_EXIT_SENT && p136_exit_wire_started() &&
-        !p128_attached_release && now >= p136_exit_deadline &&
+        !p128_attached_release &&
+        (now >= p136_exit_deadline || now >= p128_attached_deadline) &&
         !p136_exit_wait_reported) {
         p136_exit_wait_reported = TRUE;
         printf("P136_ATTACHED_EXIT_UNCONFIRMED=%u\n", p136_exit_generation);
@@ -1402,7 +1404,9 @@ p136_exit_drive(void)
             p128_attached_source, p128_attached_dest) ||
         !p12_queue_vip_frame(v4_ctpp_channel_id, packet, length,
             P12_TX_P136_CALL_RELEASE)) {
-        p136_exit_phase = P136_EXIT_FAILED;
+        /* Neither serializer nor queue failure writes any bytes. The
+         * already admitted media-only STOP can proceed without RELEASE. */
+        p136_exit_phase = P136_EXIT_ABORTED;
         return;
     }
     (void)p12_flush_tx();
