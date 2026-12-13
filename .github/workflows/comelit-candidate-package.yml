@@ -39,9 +39,15 @@ jobs:
           )
           assert pin_match, "media helper SHA pin missing"
           assert sha256((root / "native/comelit-media").read_bytes()).hexdigest() == pin_match.group(1)
-          assert sha256((root / "native/comelit-v4").read_bytes()).hexdigest() == (
-              "30bb2720374fda22d73ab9aa26347c215301dac19ba272da4d8bedee74191a98"
-          )
+          build_info = Path("safety-poc/research/media/v1/P136_BUILD_INFO.txt")
+          assert build_info.is_file(), "native build metadata missing"
+          expected_v4 = ""
+          for line in build_info.read_text(encoding="utf-8").splitlines():
+              key, sep, value = line.partition("=")
+              if sep and key.strip() == "native_binary_sha256":
+                  expected_v4 = value.strip()
+          assert re.fullmatch(r"[0-9a-f]{64}", expected_v4), "native build metadata invalid"
+          assert sha256((root / "native/comelit-v4").read_bytes()).hexdigest() == expected_v4
 
           included = sorted(
               (p for p in root.rglob("*") if p.is_file()

@@ -13,10 +13,10 @@
 | A07 | Ring during preview | Не потерять и не продублировать Ring, корректный handoff, at most one upstream, без обязательной непрерывности старого RTP |
 | A08 | Distinct/retransmitted calls | Проверенная transaction attribution, delayed/duplicate/stale/ambiguous frames; нельзя invent native call ID |
 | A09 | Recording/snapshots | Integration-owned snapshot updates, 20 s retained recording, shared stream; просмотр/Ignore/record completion не завершают call |
-| A10 | Attached viewer | Join-only live owner; отсутствие active channel → bounded refusal, no hidden fallback owner; viewer close не останавливает чужой lease |
+| A10 | Attached viewer | Join-only для актуального event ID и того же native owner. Нет readiness → отказ. Старый cleanup не затрагивает новый owner, recording или HA camera lease |
 | A11 | Lifetime | 600 s absolute ceiling, no extension, 60 s warm park only approved Entrance path; thumbnail/preload не открывают media |
-| A12 | HA Card | Общий UI, explicit Entrance, surveillance label/allowlist, focus once on new Ring, independent tabs, no hidden decoder |
-| A13 | Mini App | Server auth allowlist, shared card, WebCodecs/WSS, корректные fallbacks, close/cancellation, no leaked source or HLS capability |
+| A12 | HA Card | Общий UI, явный OPEN Entrance по WebCodecs, native HA auth и право чтения камеры, focus once для нового Ring, сверка вызова перед показом кадров после resume |
+| A13 | Mini App | Telegram auth allowlist, WebCodecs-only Entrance, закрытие при terminal/EOF/cancel/timeout, ноль Entrance media grants. Surveillance сохраняет MSE→WebRTC→HLS |
 | A14 | Ring Telegram | Один message, snapshots edits, retained recording, backend state lifecycle; no switch toggle, no duplicate Ring action |
 | A15 | Door/Gate | One explicit accepted action→one press, nonce/mapping/auth, no retry; preserve owner restrictions; physical outcome separate |
 | A16 | OAuth/config | Safe refresh persistence/reconfigure, no token disclosure, no unauthorized replacement |
@@ -24,6 +24,11 @@
 | A18 | Regression/CI | Base-owned policy, focused+full suites, compiled native harness, browser regressions, applicable GitHub test/offline-safety/validate-hacs/package |
 | A19 | Acceptance identity | Independent verification/review on immutable exact candidate, no fake native verdict, no unresolved material defect |
 | A20 | Recovery/operations | Bounded normal operation; recovery не remote-release proof, не call terminal, no fixed recovery timeout, no forced reconnect or automatic old OPEN retry; new explicit OPEN/new Ring normal admission; explicit safe failure status and operator path for unprovable local recovery; no extra service |
+
+Для Entrance в обеих оболочках отсутствие видео предпочтительнее задержки
+HLS. Ни одна ошибка WebCodecs не запускает резервный HLS. Ограничение касается
+просмотра Entrance в общей карточке. Surveillance, recording, snapshots и
+публичные API Home Assistant сохраняют штатные пути.
 
 ## P135 regression
 Проверить native registration/admission ordering, прежний owner жив/stop unconfirmed, same-generation READY при ACTIVE/STOPPING, stale callback/marker replacement, новый transport до/после READY, legacy empty marker и ошибочный marker, две нормальные последовательные сессии, отказ нового OPEN без retry, новый Ring/handoff, watchdog 120 s diagnostic-only, реальные release/loss и неизменные 600/60 s limits. Не считать local recovery доказательством physical remote release.

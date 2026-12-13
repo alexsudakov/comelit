@@ -192,6 +192,74 @@ p128_ignore_invite(const guint8 *body, guint len)
     return FALSE;
 }
 
+typedef enum {
+    P137_ACK_NONE, P137_ACK_QUEUED, P137_ACK_FLUSHED, P137_ACK_SENT
+} P137AckStage;
+
+/* Reset with attached ownership. Keep only stage counts and fixed classes. */
+static struct {
+    guint rx, envelope, current, retired, shape, cursor, window;
+    const char *opcode_class, *length_class, *flags_class;
+    const char *ambiguity, *reject, *close, *cleanup;
+    P137AckStage ack;
+    guint terminal_reports;
+    gboolean accepted, stop_reported, hard_limit;
+} p137_release_diag;
+
+static const char *const p137_ack_names[] = {"NONE", "QUEUED", "FLUSHED", "SENT"};
+
+static void
+p137_reset_release_diag(void)
+{
+    memset(&p137_release_diag, 0, sizeof(p137_release_diag));
+}
+
+static void
+p137_count(guint *count)
+{
+    if (*count < G_MAXUINT)
+        ++*count;
+}
+
+static void
+p137_summary(const char *point)
+{
+    printf("P137_RELDIAG_%s=rx:%u envelope:%u current:%u retired:%u "
+        "shape:%u cursor:%u window:%u accepted:%u opcode:%s len:%s flags:%s "
+        "ambiguity:%s reject:%s ack:%s proof:%u close:%s cleanup:%s\n",
+        point, p137_release_diag.rx, p137_release_diag.envelope,
+        p137_release_diag.current, p137_release_diag.retired, p137_release_diag.shape,
+        p137_release_diag.cursor, p137_release_diag.window,
+        (unsigned)p137_release_diag.accepted,
+        p137_release_diag.opcode_class ? p137_release_diag.opcode_class : "NONE",
+        p137_release_diag.length_class ? p137_release_diag.length_class : "NONE",
+        p137_release_diag.flags_class ? p137_release_diag.flags_class : "NONE",
+        p137_release_diag.ambiguity ? p137_release_diag.ambiguity : "NONE",
+        p137_release_diag.reject ? p137_release_diag.reject : "NONE",
+        p137_ack_names[p137_release_diag.ack], (unsigned)!!p128_attached_release,
+        p137_release_diag.close ? p137_release_diag.close : "UNCONFIRMED",
+        p137_release_diag.cleanup ? p137_release_diag.cleanup : "NOT_CHECKED");
+    fflush(stdout);
+}
+
+static void
+p137_ack_stage(P137AckStage stage)
+{
+    if (p137_release_diag.ack < stage) {
+        p137_release_diag.ack = stage;
+        printf("P137_RELDIAG_ACK=%s\n", p137_ack_names[stage]);
+        fflush(stdout);
+    }
+}
+
+static void
+p137_note_close(gboolean confirmed)
+{
+    p137_release_diag.close = confirmed ? "CONFIRMED" : "REJECTED";
+    printf("P137_RELDIAG_CLOSE=%s\n", p137_release_diag.close);
+    fflush(stdout);
+}
+
 /* One reservation per local transport. Normal terminal clears only its
  * own marker; stale startup recovery is a separate registration boundary. */
 static gboolean
@@ -215,16 +283,35 @@ p128_reserve(void)
 }
 
 static gboolean
-p128_release_reservation(void)
+p128_release_reservation_checked(const char **result)
 {
     struct stat now;
-    if (!p128_reserved || p135_guard_fd < 0 || !p128_marker ||
-        lstat(p128_marker, &now) != 0 ||
-        !p135_same_marker(&p135_owned_marker, &now) || unlink(p128_marker) != 0)
-        return FALSE;
-    /* If unlink is rolled back by a crash, the marker conservatively remains. */
-    p128_reserved = FALSE;
-    return TRUE;
+    if (!p128_reserved)
+        *result = "UNRESERVED";
+    else if (p135_guard_fd < 0)
+        *result = "NO_GUARD";
+    else if (!p128_marker)
+        *result = "NO_MARKER";
+    else if (lstat(p128_marker, &now) != 0)
+        *result = "STAT_FAILED";
+    else if (!p135_same_marker(&p135_owned_marker, &now))
+        *result = "MARKER_MISMATCH";
+    else if (unlink(p128_marker) != 0)
+        *result = "UNLINK_FAILED";
+    else {
+        *result = "REMOVED";
+        /* If unlink is rolled back by a crash, the marker conservatively remains. */
+        p128_reserved = FALSE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+p128_release_reservation(void)
+{
+    const char *result;
+    return p128_release_reservation_checked(&result);
 }
 
 static guint16
@@ -246,8 +333,17 @@ p128_allocate_channel(void)
 static void
 p128_attached_terminal(void)
 {
-    if (p128_attached_generation && p128_attached_release &&
-        p128_attached_close && p128_release_reservation()) {
+    gboolean terminal = p128_attached_generation && p128_attached_release &&
+        p128_attached_close && p128_release_reservation_checked(&p137_release_diag.cleanup);
+    if (p128_attached_generation) {
+        /* Duplicate ACKs can revisit this check while waiting for CLOSE. */
+        guint report = terminal ? 4u : p137_release_diag.cleanup ? 2u : 1u;
+        if (!(p137_release_diag.terminal_reports & report)) {
+            p137_release_diag.terminal_reports |= report;
+            p137_summary("TERMINAL");
+        }
+    }
+    if (terminal) {
         printf("P128_ATTACHED_TERMINAL=%u\n", p128_attached_generation);
         fflush(stdout);
         p128_attached_generation = 0;
@@ -970,6 +1066,11 @@ preview_open(guint64 generation)
 static void
 p128_attached_stop(guint64 generation)
 {
+    if (p128_attached_generation && generation == p128_attached_generation &&
+        !p137_release_diag.stop_reported) {
+        p137_release_diag.stop_reported = TRUE;
+        p137_summary("STOP");
+    }
     if (!p128_attached_generation || generation != p128_attached_generation ||
         generation != g_r35_session.call_generation || p128_attached_stopping)
         return;
@@ -1140,6 +1241,9 @@ p134_drive_ack(void)
     p134_ack_generation = rx->generation;
     p134_ack_value = ack;
     p134_ack_empty = empty;
+    if (rx->generation == p128_attached_generation && rx->release_seen &&
+        !empty && ack == rx->release_ack)
+        p137_ack_stage(P137_ACK_QUEUED);
     if (empty)
         rx->empty_pending = FALSE;
     else {
@@ -1152,6 +1256,13 @@ p134_drive_ack(void)
 static void
 p134_ack_completed(void)
 {
+    if (p137_release_diag.ack == P137_ACK_FLUSHED) {
+        p137_ack_stage(P137_ACK_SENT);
+        if (p128_attached_release_ambiguous) {
+            p137_release_diag.ambiguity = "ATTACHED";
+            p137_release_diag.reject = "ATTACHED_AMBIGUOUS";
+        }
+    }
     P134CallRx *rx = p134_ack_generation == p134_current.generation ?
         &p134_current : &p134_old;
     if (rx->generation == p134_ack_generation && rx->release_seen &&
@@ -1164,14 +1275,60 @@ p134_ack_completed(void)
     }
 }
 
+/* Before CTPP parsing, recognize only the RELEASE opcode at its nominal
+ * offset. A malformed envelope may still carry that signature. */
 static gboolean
-p134_receive_call(guint32 request_id, const guint8 *body, guint len)
+p137_release_candidate(guint32 request_id, const guint8 *body, guint len)
+{
+    if (!p128_attached_generation || !body || len < 10u ||
+        (request_id != v4_ctpp_channel_id && body[1] != R35_CTP_VERSION) ||
+        r35_read_be16(body + 8) != R37_OP_RELEASE)
+        return FALSE;
+    p137_count(&p137_release_diag.rx);
+    p137_release_diag.opcode_class = "UNPARSED";
+    p137_release_diag.length_class = NULL;
+    p137_release_diag.flags_class = NULL;
+    return TRUE;
+}
+
+static gboolean
+p134_receive_call(guint32 request_id, const guint8 *body, guint len,
+    gboolean candidate)
 {
     R35CtpEnvelopeView view;
-    if (request_id != v4_ctpp_channel_id ||
-        !r35_parse_ctp_envelope(body, len, &view) ||
-        (view.flags & R35_CTP_FLAG_SYN_MASK))
+    if (request_id != v4_ctpp_channel_id) {
+        if (candidate)
+            p137_release_diag.reject = "DEMUX";
         return FALSE;
+    }
+    if (!r35_parse_ctp_envelope(body, len, &view)) {
+        if (candidate)
+            p137_release_diag.reject = "ENVELOPE";
+        return FALSE;
+    }
+    if (candidate) {
+        p137_count(&p137_release_diag.envelope);
+        p137_release_diag.opcode_class = view.inner_len >= 2u ? "RELEASE" : "OTHER";
+        p137_release_diag.length_class = view.inner_len == 2u ? "TWO" :
+            view.inner_len == 3u ? "THREE" : "OTHER";
+        switch (view.flags) {
+        case R35_CTP_FLAG_DATA: p137_release_diag.flags_class = "DATA"; break;
+        case R37_CTP_FLAG_FIN: p137_release_diag.flags_class = "FIN"; break;
+        case R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN:
+            p137_release_diag.flags_class = "DATA_FIN"; break;
+        default: p137_release_diag.flags_class = "OTHER"; break;
+        }
+        /* An opcode-shaped prefix may lie in padding or the trailer. */
+        if (view.inner_len < 2u) {
+            p137_release_diag.reject = "OPCODE";
+            candidate = FALSE;
+        }
+    }
+    if (view.flags & R35_CTP_FLAG_SYN_MASK) {
+        if (candidate)
+            p137_release_diag.reject = "SYN";
+        return FALSE;
+    }
 
     P134CallRx *rx = NULL;
     gboolean current = FALSE;
@@ -1188,8 +1345,20 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len)
                p134_rx_matches(&p134_old, &view)) {
         rx = &p134_old;
     }
-    if (!rx)
+    if (!rx) {
+        if (candidate) {
+            gboolean owner_pair = view.connection == (p128_attached_connection ^ 0x8000u) &&
+                memcmp(view.source_raw, p128_attached_dest, 10) == 0 &&
+                memcmp(view.dest_raw, p128_attached_source, 10) == 0;
+            p137_release_diag.reject = owner_pair ? "GENERATION" : "PAIR";
+        }
         return FALSE;
+    }
+    gboolean attached_candidate = candidate && rx->generation == p128_attached_generation;
+    if (attached_candidate)
+        p137_count(current ? &p137_release_diag.current : &p137_release_diag.retired);
+    else if (candidate)
+        p137_release_diag.reject = "GENERATION";
 
     const guint8 *inner = view.inner_body;
     guint n = view.inner_len;
@@ -1212,8 +1381,13 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len)
         return FALSE;
     }
     if ((current && p128_call_ambiguous) ||
-        (!current && p128_attached_release_ambiguous))
+        (!current && p128_attached_release_ambiguous)) {
+        if (candidate) {
+            p137_release_diag.ambiguity = current ? "CALL" : "ATTACHED";
+            p137_release_diag.reject = current ? "CALL_AMBIGUOUS" : "ATTACHED_AMBIGUOUS";
+        }
         return TRUE;
+    }
 
     if (view.flags == 0 && n == 0) {
         gboolean cursor_ok = view.sequence == rx->cursor ||
@@ -1254,6 +1428,15 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len)
          view.flags == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN));
     gboolean connect = view.flags == R35_CTP_FLAG_DATA && n == 2u && op == 0x000cu;
     gboolean short_req = view.flags == R35_CTP_FLAG_DATA && n == 10u && op == 0x0011u;
+    if (attached_candidate) {
+        if (release) {
+            p137_count(&p137_release_diag.shape);
+            if (view.sequence == rx->cursor)
+                p137_count(&p137_release_diag.cursor);
+        } else {
+            p137_release_diag.reject = "SHAPE";
+        }
+    }
     if (!release && !connect && !short_req && !caps)
         return op == R37_OP_RELEASE; /* malformed RELEASE cannot fall through */
 
@@ -1262,12 +1445,20 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len)
         view.flags == rx->last_flags && n == rx->last_len &&
         memcmp(inner, rx->last_body, n) == 0;
     if (duplicate) {
+        if (attached_candidate)
+            p137_release_diag.reject = "DUPLICATE";
         p134_queue_ack(rx, rx->cursor, FALSE);
         p134_drive_ack();
         return TRUE;
     }
-    if (rx->release_seen || view.sequence != rx->cursor || rx->pending_count >= 255u)
+    if (rx->release_seen || view.sequence != rx->cursor || rx->pending_count >= 255u) {
+        if (attached_candidate)
+            p137_release_diag.reject = rx->release_seen ? "ALREADY_SEEN" :
+                view.sequence != rx->cursor ? "SEQUENCE" : "ACK_WINDOW";
         return TRUE;
+    }
+    if (attached_candidate)
+        p137_count(&p137_release_diag.window);
     if (short_req) {
         guint16 channel = read_le16(inner + 8);
         if (!channel || channel == v4_ctpp_channel_id ||
@@ -1294,6 +1485,10 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len)
     if (release) {
         rx->release_seen = TRUE;
         rx->release_ack = rx->cursor;
+        if (attached_candidate) {
+            p137_release_diag.accepted = TRUE;
+            p137_summary("ACCEPTED");
+        }
         if (rx->generation == p128_attached_generation)
             printf("P134_ATTACHED_CALL_ENDED=%u\n", rx->generation);
         if (current) {
@@ -1433,6 +1628,8 @@ p136_rotation_wait(void)
         /* Leave ownership/marker untouched. This is abnormal transport
          * loss, not a successful STOP, CLOSE or attributed call release. */
         p136_rotation_deadline = 0;
+        if (p128_attached_generation)
+            p137_summary("ROTATION_LIMIT");
         printf("P136_LISTENER_ROTATION=BOUND_EXPIRED\n");
         fflush(stdout);
         failed = TRUE;
@@ -1463,6 +1660,11 @@ p128_tick(void)
         p128_attached_refresh_deadline && now >= p128_attached_refresh_deadline;
     if (refresh_unconfirmed)
         printf("P128_ATTACHED_REFRESH_ACK=ABSENT\n");
+    if (p128_attached_generation && now >= p128_attached_deadline &&
+        !p137_release_diag.hard_limit) {
+        p137_release_diag.hard_limit = TRUE;
+        p137_summary("HARD_LIMIT");
+    }
     if (p128_attached_generation &&
         (now >= p128_attached_deadline ||
          (r42_media_stage == R42_MEDIA_ACTIVE && g_r67_attached_refresh_fail_closed) ||

@@ -176,12 +176,14 @@ def _load_integration_module():
     module_names = (
         "aiohttp",
         "voluptuous",
+        "homeassistant.components.frontend",
         "homeassistant.components.http",
         "homeassistant.config_entries",
         "homeassistant.core",
         "homeassistant.exceptions",
         "homeassistant.helpers.aiohttp_client",
         "homeassistant.helpers.typing",
+        "homeassistant.loader",
         f"{package_name}.attached_media",
         f"{package_name}.client",
         f"{package_name}.media_session",
@@ -203,6 +205,7 @@ def _load_integration_module():
         Required=lambda value: value,
         Schema=lambda value: value,
     )
+    _install_module("homeassistant.components.frontend", add_extra_js_url=lambda *_: None)
     _install_module(
         "homeassistant.components.http",
         StaticPathConfig=lambda *args, **kwargs: (args, kwargs),
@@ -220,6 +223,7 @@ def _load_integration_module():
         async_get_clientsession=lambda hass: None,
     )
     _install_module("homeassistant.helpers.typing", ConfigType=dict)
+    _install_module("homeassistant.loader", async_get_integration=None)
     _install_module(
         f"{package_name}.attached_media",
         ComelitAttachedRingMediaSession=_FakeAttachedSession,

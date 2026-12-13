@@ -30,6 +30,7 @@ def transform(source: str) -> str:
         ("static unsigned r42_attempted_call_generation = 0;",
          """static unsigned r42_attempted_call_generation = 0;
 static gboolean p128_reserve(void);
+static void p137_reset_release_diag(void);
 static void p128_attached_stop(guint64 generation);
 static gboolean p128_ignore_invite(const guint8 *body, guint len);
 static gboolean p128_reserved;
@@ -76,6 +77,7 @@ r42_media_profile(guint16 channel)
         ("    r42_media_channel_id = channel_id;",
          """    r42_media_channel_id = channel_id;
     p128_attached_generation = g_r35_session.call_generation;
+    p137_reset_release_diag();
     p128_attached_connection = g_r35_session.call_ctp_connection;
     p128_attached_channel = channel_id;
     memcpy(p128_attached_source, g_r35_session.source_logical, 10);
@@ -174,6 +176,12 @@ r42_media_profile(guint16 channel)
                     p128_attached_refresh_deadline = g_get_monotonic_time() +
                         P12_STEP_TIMEOUT_SECONDS * (gint64)G_USEC_PER_SEC;
             } else {"""),
+        ("            p12_tx_offset += (guint)n;",
+         """            p12_tx_offset += (guint)n;
+            /* First progress in the existing writer, including partial writes. */
+            if (p12_tx_kind == P12_TX_P134_CALL_ACK &&
+                p137_release_diag.ack == P137_ACK_QUEUED)
+                p137_ack_stage(P137_ACK_FLUSHED);"""),
         ("    p12_tx_completed(completed);\n    return TRUE;",
          """    p12_tx_completed(completed);
     if (!p12_tx_pending && g_r54_tx_state == R54_TX_STATE_NEED_INVITE_ACK)
@@ -357,11 +365,13 @@ p80_try_forward_wrapped_rtp("""),
                 FALSE, NULL, &attached_close_word)) {
             if (attached_close_word == 0) {
                 p128_attached_close = TRUE;
+                p137_note_close(TRUE);
                 printf("P134_ATTACHED_CLOSE_CONFIRMED=%u\\n", p128_attached_generation);
                 r42_media_stage = R42_MEDIA_CLOSED;
                 r42_media_channel_id = 0;
                 p128_attached_terminal();
             } else {
+                p137_note_close(FALSE);
                 r42_media_stage = R42_MEDIA_FAILED;
             }
             p12_consume_post_ack(frame_len);
@@ -408,8 +418,15 @@ p80_try_forward_wrapped_rtp("""),
             p12_consume_post_ack(frame_len);
             continue;
         }""",
-        """        if (preview_receive(request_id, body, body_len) ||
-            p134_receive_call(request_id, body, body_len)) {
+        """        gboolean release_candidate = p137_release_candidate(request_id, body, body_len);
+        gboolean preview_consumed = preview_receive(request_id, body, body_len);
+        if (release_candidate && preview_consumed)
+            p137_release_diag.reject = "PREVIEW";
+        gboolean consumed = preview_consumed ||
+            p134_receive_call(request_id, body, body_len, release_candidate);
+        if (release_candidate && p137_release_diag.rx == 1 && !p137_release_diag.accepted)
+            p137_summary("CANDIDATE");
+        if (consumed) {
             p12_consume_post_ack(frame_len);
             continue;
         }""")

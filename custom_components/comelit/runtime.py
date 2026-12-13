@@ -148,6 +148,26 @@ _P134_SCOPED_MARKERS = frozenset({
     "P134_ATTACHED_STOP_FLUSHED", "P134_ATTACHED_STOP_ACK",
     "P134_ATTACHED_CLOSE_CONFIRMED", "P134_ATTACHED_RELEASE_ACK_FLUSHED",
 })
+_P137_RELEASE_SUMMARY_RE = re.compile(
+    r"rx:[0-9]{1,10} envelope:[0-9]{1,10} current:[0-9]{1,10} retired:[0-9]{1,10} "
+    r"shape:[0-9]{1,10} cursor:[0-9]{1,10} window:[0-9]{1,10} accepted:[01] "
+    r"opcode:(?:NONE|UNPARSED|RELEASE|OTHER) len:(?:NONE|TWO|THREE|OTHER) "
+    r"flags:(?:NONE|DATA|FIN|DATA_FIN|OTHER) ambiguity:(?:NONE|CALL|ATTACHED) "
+    r"reject:(?:NONE|DEMUX|ENVELOPE|PREVIEW|OPCODE|SYN|PAIR|GENERATION|SHAPE|"
+    r"CALL_AMBIGUOUS|ATTACHED_AMBIGUOUS|DUPLICATE|ALREADY_SEEN|SEQUENCE|ACK_WINDOW) "
+    r"ack:(?:NONE|QUEUED|FLUSHED|SENT) proof:[01] "
+    r"close:(?:UNCONFIRMED|CONFIRMED|REJECTED) "
+    r"cleanup:(?:NOT_CHECKED|UNRESERVED|NO_GUARD|NO_MARKER|STAT_FAILED|"
+    r"MARKER_MISMATCH|UNLINK_FAILED|REMOVED)"
+)
+_P137_RELEASE_MARKERS = {
+    **{
+        f"P137_RELDIAG_{point}": _P137_RELEASE_SUMMARY_RE
+        for point in ("CANDIDATE", "STOP", "ACCEPTED", "TERMINAL", "HARD_LIMIT", "ROTATION_LIMIT")
+    },
+    "P137_RELDIAG_ACK": re.compile(r"(?:QUEUED|FLUSHED|SENT)"),
+    "P137_RELDIAG_CLOSE": re.compile(r"(?:CONFIRMED|REJECTED)"),
+}
 _NATIVE_MARKER_TAIL_LIMIT = 20
 _NATIVE_PUBLIC_FAILURE_MARKER_LIMIT = 20
 _NATIVE_MARKER_PROTECTED_LIMIT = 40
@@ -313,6 +333,7 @@ _CTPP_TRACE_DIRECTIONS = frozenset({"IN", "OUT"})
 _RX_STALLED_STATES = frozenset({"true", "false"})
 _OBSERVABILITY_PROTECTED_MARKER_KEYS = frozenset(
     {
+        *_P137_RELEASE_MARKERS,
         "PSEUDOTCP_CLOSED_CALLBACK_ERROR",
         "P116_NATIVE_EXIT_CODE",
         "P116_NATIVE_FAILURE_ID",
@@ -481,6 +502,7 @@ _CALL_ADOPTION_FAILURE_STAGES = frozenset(
 )
 _CANARY_OBSERVABILITY_MARKERS = {
     **{key: key for key in _P134_SCOPED_MARKERS},
+    **{key: key for key in _P137_RELEASE_MARKERS},
     "R42_CALL_GENERATION": "CALL_INIT_SEEN",
     "R54_CALL_ADOPTION_STARTED": "CALL_ADOPTION_STARTED",
     "R54_INVITE_ACK_SENT": "INVITE_ACK_SENT",
@@ -1296,6 +1318,9 @@ class ComelitRingRuntime:
         self._native_marker_ctpp_trace_tail = flattened
 
     def _safe_native_marker_value(self, key: str, value: str) -> str | None:
+        release_pattern = _P137_RELEASE_MARKERS.get(key)
+        if release_pattern is not None:
+            return value if release_pattern.fullmatch(value) else None
         if key in _P134_SCOPED_MARKERS:
             return value if (
                 value.isascii() and value.isdecimal() and 0 < len(value) <= 20
@@ -1434,18 +1459,23 @@ class ComelitRingRuntime:
             value_emissions = {}
             self._canary_log_value_emissions = value_emissions
         if key in _OBSERVABILITY_PROTECTED_MARKER_KEYS:
+            # Release evidence uses the per-key cap without consuming the
+            # shared budget for existing transport evidence.
+            release_evidence = key in _P137_RELEASE_MARKERS
             if (
                 value_emissions.get(key, 0)
                 >= _OBSERVABILITY_CANARY_EVENT_LIMIT_PER_KEY
                 or (
-                    key not in _OBSERVABILITY_TERMINAL_MARKER_KEYS
+                    not release_evidence
+                    and key not in _OBSERVABILITY_TERMINAL_MARKER_KEYS
                     and getattr(self, "_canary_log_emissions", 0)
                     >= _OBSERVABILITY_CANARY_EVENT_LIMIT_PER_GENERATION
                 )
             ):
                 return
             value_emissions[key] = value_emissions.get(key, 0) + 1
-            self._canary_log_emissions = getattr(self, "_canary_log_emissions", 0) + 1
+            if not release_evidence:
+                self._canary_log_emissions = getattr(self, "_canary_log_emissions", 0) + 1
             displayed_key = {
                 "RX_STALLED": "RX_STALLED_RAW",
                 "RTP_STALL_SECONDS": "RTP_STALL_SECONDS_RAW",

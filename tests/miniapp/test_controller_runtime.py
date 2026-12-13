@@ -6,6 +6,7 @@ import importlib.util
 import json
 import logging
 from pathlib import Path
+import re
 import struct
 import sys
 import time
@@ -97,10 +98,11 @@ class _HTTPRequestEntityTooLarge(_HTTPException):
 
 
 class _FakeResponse:
-    def __init__(self, data=None, *, status=200, text=""):
+    def __init__(self, data=None, *, status=200, text="", content_type=None):
         self.data = data
         self.status = status
         self.text = text or (json.dumps(data) if data is not None else "")
+        self.content_type = content_type
         self.headers = {}
 
     def set_cookie(self, *args, **kwargs):
@@ -178,6 +180,7 @@ _install_module(
     HomeAssistantView=object,
     StaticPathConfig=lambda *args, **kwargs: (args, kwargs),
 )
+_install_module("homeassistant.components.frontend", add_extra_js_url=lambda *_: None)
 _install_module(
     "homeassistant.components.stream",
     HLS_PROVIDER="hls",
@@ -219,6 +222,7 @@ _install_module(
     get_url=lambda *args, **kwargs: "http://127.0.0.1:8123",
 )
 _install_module("homeassistant.helpers.typing", ConfigType=dict)
+_install_module("homeassistant.loader", async_get_integration=None)
 _install_module(
     "webrtc_models",
     RTCIceCandidateInit=types.SimpleNamespace(
@@ -339,6 +343,13 @@ def _attached_media_mod():
     )
 
 
+_attached_media_mod()
+attached_controller_mod = _load(
+    MINIAPP_ROOT / "attached_controller.py",
+    "custom_components.comelit.miniapp.attached_controller",
+)
+
+
 def _h264_recovery_mod():
     module = sys.modules.get("custom_components.comelit.h264_recovery")
     if module is not None:
@@ -402,6 +413,7 @@ class FakeRegistryEntry:
         self.labels = labels or set()
         self.name = name
         self.original_name = original_name
+        self.config_entry_id = "entry-1"
 
 
 class FakeEntityRegistry:
@@ -482,8 +494,8 @@ class FakeHass:
         self.data = {}
         self.bus = types.SimpleNamespace(async_fire=lambda *args, **kwargs: None)
 
-    def async_create_task(self, coro):
-        return asyncio.create_task(coro)
+    def async_create_task(self, coro, name=None):
+        return asyncio.create_task(coro, name=name)
 
     async def async_add_executor_job(self, func, /, *args, **kwargs):
         return func(*args, **kwargs)
@@ -576,7 +588,7 @@ def _controller(*, surveillance_label: str = ""):
     }
     labels = [FakeLabel("outside", "Outside")]
     hass = FakeHass(states=states, entries=entries, labels=labels)
-    controller = controller_mod.ComelitMiniAppController(hass, PKG_ROOT / "frontend")
+    controller = attached_controller_mod.ComelitMiniAppController(hass, PKG_ROOT / "frontend")
     controller.set_entry(
         _ConfigEntry(
             {
@@ -663,211 +675,6 @@ def test_door_press_rejects_unknown_semantic_target_without_service_call():
         asyncio.run(controller.async_press_door("garage"))
 
     assert hass.services.calls == []
-
-
-def test_entrance_camera_uses_miniapp_attached_stream_and_returns_only_proxy_capability():
-    controller, hass = _controller()
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    _stream_requests.clear()
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_hls1",
-        )
-        return await controller.async_create_camera_media(
-            token,
-            session,
-            "camera.comelit_entrance",
-        )
-
-    proxy_url = asyncio.run(run())
-
-    assert _stream_requests == []
-    assert proxy_url.startswith("/api/comelit/miniapp/media/")
-    assert proxy_url.endswith("/master_playlist.m3u8")
-    assert "/api/hls/" not in proxy_url
-    assert coordinator.attached_session.status()["leases"] == {
-        "camera_view": 1,
-        "miniapp_attached_view": 1,
-    }
-    assert coordinator.attached_provider.consumers == {"miniapp_attached_view": 1}
-    assert coordinator.attached_session._transport.activate_miniapp_output_calls == 1
-    assert coordinator.attached_provider.events == [
-        "add_provider",
-        "start",
-        "activate_miniapp_output",
-    ]
-
-    media_id = proxy_url.split("/")[5]
-    assert (
-        controller.resolve_media_upstream_path(
-            media_id,
-            token,
-            "playlist.m3u8",
-        )
-        == "/api/hls/facefeed/playlist.m3u8"
-    )
-    assert (
-        controller.resolve_media_upstream_path(
-            media_id,
-            token,
-            "segment/12.3.m4s",
-        )
-        == "/api/hls/facefeed/segment/12.3.m4s"
-    )
-
-    asyncio.run(controller.async_close_attached_viewers_for_shutdown())
-    assert (
-        coordinator.attached_session._transport.deactivate_miniapp_output_calls
-        == 1
-    )
-
-
-def test_miniapp_attached_readiness_timeout_cleans_resource_and_preserves_ha_viewer():
-    controller, hass = _controller()
-    coordinator = _install_attached_ring_coordinator(hass)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await coordinator.attached_session.async_acquire(
-            panel="entrance",
-            reason="camera_view",
-        )
-        coordinator.attached_transport.fail_next_activate = (
-            "miniapp_attached_consumer_not_ready"
-        )
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="miniapp_attached_consumer_not_ready",
-        ):
-            await controller.async_attached_viewer_event(
-                token,
-                session,
-                action="open",
-                viewer_id="viewer_fail1",
-            )
-
-    asyncio.run(run())
-
-    assert coordinator.attached_transport.activate_miniapp_output_calls == 0
-    assert coordinator.attached_transport.miniapp_sink_active is False
-    assert coordinator.attached_provider.release_calls == ["miniapp_attached_view"]
-    assert coordinator.attached_provider.consumers == {}
-    assert coordinator.attached_provider.close_calls == 1
-    assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
-    assert coordinator.attached_transport.stop_calls == 0
-    assert controller._miniapp_attached_resource is None
-    assert coordinator.requests == []
-
-
-def test_miniapp_attached_request_recovers_after_readiness_timeout():
-    controller, hass = _controller()
-    coordinator = _install_attached_ring_coordinator(hass)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await coordinator.attached_session.async_acquire(
-            panel="entrance",
-            reason="camera_view",
-        )
-        coordinator.attached_transport.fail_next_activate = (
-            "miniapp_attached_consumer_not_ready"
-        )
-        with pytest.raises(controller_mod.MiniAppOperationError):
-            await controller.async_attached_viewer_event(
-                token,
-                session,
-                action="open",
-                viewer_id="viewer_recover1",
-            )
-        opened = await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_recover1",
-        )
-        assert coordinator.attached_transport.activate_miniapp_output_calls == 1
-        assert coordinator.attached_transport.miniapp_sink_active is True
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="close",
-            viewer_id="viewer_recover1",
-        )
-        await coordinator.attached_session.async_release(reason="camera_view")
-        return opened
-
-    opened = asyncio.run(run())
-
-    assert opened["viewer_count"] == 1
-    assert coordinator.attached_transport.activate_miniapp_output_calls == 1
-    assert coordinator.attached_transport.miniapp_sink_active is False
-    assert coordinator.attached_provider.release_calls == [
-        "miniapp_attached_view",
-        "miniapp_attached_view",
-    ]
-    assert coordinator.attached_session.status()["leases"] == {}
-    assert controller._miniapp_attached_resource is None
-
-
-def test_miniapp_attached_other_transport_failure_uses_bounded_unavailable_reason():
-    controller, hass = _controller()
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        coordinator.attached_transport.fail_next_activate = "unexpected_transport_state"
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_unavailable",
-        ):
-            await controller.async_attached_viewer_event(
-                token,
-                session,
-                action="open",
-                viewer_id="viewer_fail2",
-            )
-
-    asyncio.run(run())
-
-    assert coordinator.attached_transport.activate_miniapp_output_calls == 0
-    assert coordinator.attached_provider.release_calls == ["miniapp_attached_view"]
-    assert coordinator.attached_session.status()["leases"] == {
-        "camera_view": 1
-    }
-    assert controller._miniapp_attached_resource is None
-
-
-def test_miniapp_attached_hls_activation_order_starts_stream_before_transport():
-    controller, hass = _controller()
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    events = coordinator.attached_provider.events
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_order1",
-        )
-        await controller.async_create_camera_media(
-            token,
-            session,
-            "camera.comelit_entrance",
-        )
-
-    asyncio.run(run())
-
-    assert events == [
-        "add_provider",
-        "start",
-        "activate_miniapp_output",
-    ]
 
 
 def test_camera_rejects_unlisted_entity_without_starting_stream():
@@ -1905,6 +1712,70 @@ def test_webcodecs_endpoint_requires_session_before_upgrade(monkeypatch):
     assert _CaptureWebSocket.instances == []
 
 
+class _HAEntranceRequest(dict):
+    scheme = "https"
+    host = "ha.example.invalid"
+
+    def __init__(self, *, allow=True, signed=True, same_origin=True):
+        super().__init__(hass_user=types.SimpleNamespace(
+            permissions=types.SimpleNamespace(
+                check_entity=lambda entity, policy: (
+                    allow and entity == "camera.comelit_entrance" and policy == "read"
+                ),
+            ),
+        ))
+        self.query = {"authSig": "native-signature"} if signed else {}
+        self.headers = {"Origin": f"https://{self.host}" if same_origin else "https://other.invalid"}
+
+
+def test_ha_entrance_webcodecs_requires_native_auth_camera_read_and_same_origin(monkeypatch):
+    controller, hass = _controller(surveillance_label="Outside")
+    view = views_mod.HAEntranceWebCodecsView(controller)
+    assert view.requires_auth is True
+    entrance = "camera.comelit_entrance"
+    manager, _ = _install_webcodecs_entrance_runtime(hass)
+
+    with _MSEWebSocketPatch(monkeypatch, _attached_command()):
+        for request in (
+            _HAEntranceRequest(allow=False),
+            _HAEntranceRequest(same_origin=False),
+            _HAEntranceRequest(signed=False),
+        ):
+            with pytest.raises(views_mod.web.HTTPForbidden):
+                asyncio.run(view.get(request, entrance))
+        entry = hass.entity_registry.async_get(entrance)
+        entry.config_entry_id = "another-entry"
+        with pytest.raises(views_mod.web.HTTPNotFound):
+            asyncio.run(view.get(_HAEntranceRequest(), entrance))
+        assert not _CaptureWebSocket.instances
+        entry.config_entry_id = "entry-1"
+        socket = asyncio.run(view.get(_HAEntranceRequest(), entrance))
+        assert socket.prepared
+        assert _json_texts(socket) == [
+            {"type": "error", "code": "attached_webcodecs_bootstrap_not_ready"}
+        ]
+    assert manager.acquire_calls == []
+
+    for request in (
+        _HAEntranceRequest(),
+        _HAEntranceRequest(signed=False, allow=False),
+        _HAEntranceRequest(signed=False, same_origin=False),
+    ):
+        with pytest.raises(views_mod.web.HTTPForbidden):
+            asyncio.run(view.post(request, entrance))
+
+    async def park_existing_preview():
+        lease = await controller.acquire_webcodecs_entrance(
+            controller.get_ha_entrance_target(entrance)
+        )
+        response = await view.post(_HAEntranceRequest(signed=False), entrance)
+        assert json.loads(response.text) == {"parked": True, "timeout_seconds": 60}
+        await lease.release()
+        assert manager.leases == {"miniapp_webcodecs_park": 1}
+
+    asyncio.run(park_existing_preview())
+
+
 def test_webcodecs_endpoint_rejects_camera_guard_errors_as_closed_json():
     controller, hass = _controller(surveillance_label="Outside")
     token, _session = controller.sessions.create(424242, 12345678)
@@ -1947,6 +1818,8 @@ def test_webcodecs_invalid_or_missing_start_command_does_not_open_camera(monkeyp
     for first in (
         _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"mse","value":"h264"}'),
         _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"vp8"}'),
+        _attached_command(),
+        _attached_command("../ring"),
         _FakeWSMessage(views_mod.WSMsgType.BINARY, b"\x00"),
     ):
         with _MSEWebSocketPatch(monkeypatch, first):
@@ -2161,6 +2034,9 @@ def test_attached_webcodecs_active_ring_selects_miniapp_sdp_without_second_media
     token, _session = controller.sessions.create(424242, 12345678)
     opened_sources = []
     events = coordinator.attached_provider.events
+    coordinator.attached_transport.miniapp_local_sdp_path = Path(
+        "/run/comelit-p2p/attached-miniapp-rtp.sdp"
+    )
 
     async def open_sdp(source):
         events.append(f"pyav_open:{Path(source).name}")
@@ -2186,7 +2062,7 @@ def test_attached_webcodecs_active_ring_selects_miniapp_sdp_without_second_media
 
     with _MSEWebSocketPatch(
         monkeypatch,
-        _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
+        _attached_command(),
         messages=("wait_forever",),
     ):
         asyncio.run(
@@ -2202,14 +2078,56 @@ def test_attached_webcodecs_active_ring_selects_miniapp_sdp_without_second_media
     assert manager.start_count == 0
     assert coordinator.attached_transport.start_calls == start_calls_before_viewer
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
-    assert coordinator.attached_provider.release_calls == ["miniapp_attached_view"]
-    # Ordering edit that turns this RED: move PyAV source selection back to local_sdp_path.
-    assert events == [
-        "add_provider",
-        "start",
-        "activate_miniapp_output",
-        "pyav_open:attached-miniapp-rtp.sdp",
-    ]
+    assert coordinator.attached_provider.release_calls == []
+    assert events == ["activate_miniapp_output", "pyav_open:attached-miniapp-rtp.sdp"]
+
+
+@pytest.mark.parametrize("change_call", [False, True])
+def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeypatch, change_call):
+    controller, hass = _controller(surveillance_label="Outside")
+    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
+    manager, _ = _install_webcodecs_entrance_runtime(hass)
+    token, _ = controller.sessions.create(424242, 12345678)
+    entrance = "camera.comelit_entrance"
+    registry = webcodecs_mod.WebCodecsSessionRegistry()
+    monkeypatch.setattr(webcodecs_mod, "SESSION_REGISTRY", registry)
+    peer_close = asyncio.Event()
+
+    class _WaitingSocket(_CaptureWebSocket):
+        async def __anext__(self):
+            await peer_close.wait()
+            return _FakeWSMessage(views_mod.WSMsgType.CLOSE)
+
+    async def run():
+        prior = await registry.acquire(entrance)
+        await prior.mark_closing()
+        _WaitingSocket.instances = []
+        _WaitingSocket.next_first = _attached_command()
+        monkeypatch.setattr(views_mod.web, "WebSocketResponse", _WaitingSocket)
+        view = views_mod.MiniAppCameraWebCodecsView(controller)
+        pending = asyncio.create_task(view.get(_mse_request(controller, token), entrance))
+        await _wait_for(lambda: _WaitingSocket.instances and any(
+            row["type"] == "session_closing" for row in _json_texts(_WaitingSocket.instances[0])
+        ))
+        if change_call:
+            coordinator.active_event_id = "ring-2"
+        else:
+            peer_close.set()
+            await asyncio.sleep(0)
+        await prior.release()
+        socket = await pending
+        if change_call:
+            assert _json_texts(socket)[-1] == {
+                "type": "error", "code": "attached_webcodecs_bootstrap_not_ready"
+            }
+        else:
+            assert _json_texts(socket) == [{"type": "session_closing"}]
+
+    asyncio.run(run())
+    assert manager.acquire_calls == []
+    assert coordinator.attached_transport.start_calls == 0
+    assert coordinator.attached_transport.activate_miniapp_output_calls == 0
+    assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 
 def test_attached_webcodecs_close_preserves_camera_view_until_final_owner(monkeypatch):
@@ -2233,7 +2151,7 @@ def test_attached_webcodecs_close_preserves_camera_view_until_final_owner(monkey
         )
         with _MSEWebSocketPatch(
             monkeypatch,
-            _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
+            _attached_command(),
             messages=(_FakeWSMessage(views_mod.WSMsgType.CLOSE),),
         ):
             monkeypatch.setattr(
@@ -2257,7 +2175,7 @@ def test_attached_webcodecs_close_preserves_camera_view_until_final_owner(monkey
     assert coordinator.attached_transport.stop_calls == 1
 
 
-def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_hls_fallback_errors(monkeypatch):
+def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_terminal_errors(monkeypatch):
     controller, hass = _controller(surveillance_label="Outside")
     _install_webcodecs_entrance_runtime(hass)
     coordinator = _install_attached_ring_coordinator(hass)
@@ -2282,7 +2200,7 @@ def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_hls_fal
     view = views_mod.MiniAppCameraWebCodecsView(controller)
     with _MSEWebSocketPatch(
         monkeypatch,
-        _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
+        _attached_command(),
         messages=("wait_forever",),
     ):
         asyncio.run(
@@ -2300,10 +2218,7 @@ def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_hls_fal
         try:
             with _MSEWebSocketPatch(
                 monkeypatch,
-                _FakeWSMessage(
-                    views_mod.WSMsgType.TEXT,
-                    '{"type":"webcodecs","value":"h264"}',
-                ),
+                _attached_command(),
                 messages=("wait_forever",),
             ):
                 await view.get(
@@ -2349,7 +2264,7 @@ def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason
 
     with _MSEWebSocketPatch(
         monkeypatch,
-        _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
+        _attached_command(),
         messages=("wait_forever",),
     ):
         asyncio.run(
@@ -3302,80 +3217,32 @@ def test_diagnostics_rate_limiter_store_stays_bounded_under_overflow():
     assert view._rate_limiter.bucket_count <= diagnostics_mod.MAX_RATE_LIMIT_SESSIONS
 
 
-def test_entrance_hls_uses_attached_resource_without_ha_camera_request(monkeypatch):
+@pytest.mark.parametrize("inbound_call", [False, True])
+def test_entrance_media_routes_refuse_before_stream_grant_or_second_owner(monkeypatch, inbound_call):
     controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    manager, _transport = _install_webcodecs_entrance_runtime(hass)
+    coordinator = _install_attached_ring_coordinator(hass, inbound_call=inbound_call)
+    manager, _ = _install_webcodecs_entrance_runtime(hass)
     token, session = controller.sessions.create(424242, 12345678)
-    manager.phase = "stopping"
-    manager.active = False
-    manager.status = lambda: {
-        "phase": manager.phase,
-        "leases": {},
-    }
-    stream_phases = []
+    entrance = "camera.comelit_entrance"
+    _stream_requests.clear()
 
-    async def fake_request_stream(_hass, entity_id, provider):
-        stream_phases.append((manager.phase, entity_id, provider))
-        return "/api/hls/abc123/master_playlist.m3u8"
+    def unexpected_grant(*args):
+        pytest.fail("Entrance may not create a media grant")
 
-    monkeypatch.setattr(controller_mod, "async_request_stream", fake_request_stream)
+    monkeypatch.setattr(controller.media_grants, "create", unexpected_grant)
+    monkeypatch.setattr(controller.go2rtc, "register_stream", unexpected_grant)
+    with pytest.raises(controller_mod.MiniAppOperationError, match="intercom_camera_not_allowed"):
+        asyncio.run(controller.async_create_camera_media(token, session, entrance))
+    with pytest.raises(controller_mod.MiniAppOperationError):
+        controller.get_webrtc_surveillance_camera(entrance)
+    with pytest.raises(controller_mod.MiniAppOperationError):
+        asyncio.run(controller.acquire_mse_stream(entrance))
 
-    async def run():
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_hls2",
-        )
-        result = await controller.async_create_camera_media(
-            token,
-            session,
-            "camera.comelit_entrance",
-        )
-        return result
-
-    result = asyncio.run(run())
-    assert stream_phases == []
-    assert result.startswith("/api/comelit/miniapp/media/")
-    assert coordinator.attached_session.status()["leases"] == {
-        "camera_view": 1,
-        "miniapp_attached_view": 1,
-    }
-    asyncio.run(controller.async_close_attached_viewers_for_shutdown())
-
-
-def test_entrance_hls_fails_closed_without_attached_resource(monkeypatch):
-    controller, hass = _controller(surveillance_label="Outside")
-    manager, _transport = _install_webcodecs_entrance_runtime(hass)
-    token, session = controller.sessions.create(424242, 12345678)
-    manager.phase = "error"
-    manager.active = False
-    manager.status = lambda: {
-        "phase": manager.phase,
-        "leases": {},
-    }
-    stream_calls = []
-
-    async def fake_request_stream(*args, **kwargs):
-        stream_calls.append((args, kwargs))
-        return "/api/hls/abc123/master_playlist.m3u8"
-
-    monkeypatch.setattr(controller_mod, "async_request_stream", fake_request_stream)
-
-    with pytest.raises(
-        controller_mod.MiniAppOperationError,
-        match="attached_media_not_active",
-    ):
-        asyncio.run(
-            controller.async_create_camera_media(
-                token,
-                session,
-                "camera.comelit_entrance",
-            )
-        )
-
-    assert stream_calls == []
+    assert _stream_requests == []
+    assert manager.acquire_calls == []
+    assert coordinator.attached_transport.start_calls == 0
+    assert coordinator.attached_transport.activate_miniapp_output_calls == 0
+    assert coordinator.attached_provider.events == []
 
 
 def test_webcodecs_entrance_reopen_waits_for_previous_cleanup(monkeypatch):
@@ -3427,6 +3294,28 @@ class _FakeAttachedRingCoordinator:
         return self.requested
 
 
+def _bind_attached_call(hass, coordinator, transport):
+    owner = types.SimpleNamespace(call_handoff=False, inactive=asyncio.Event())
+    transport.owner = owner
+    runtime = types.SimpleNamespace(
+        attached_media_owner=owner,
+        call_status=lambda: {
+            "state": "ringing",
+            "panel": "entrance",
+            "event_id": coordinator.active_event_id,
+            "media_attached": transport.active,
+        },
+    )
+    hass.data[controller_mod.DOMAIN].setdefault(controller_mod.DATA_RUNTIMES, {})["entry-1"] = runtime
+    return owner
+
+
+def _attached_command(event_id="ring-1"):
+    return _FakeWSMessage(views_mod.WSMsgType.TEXT, json.dumps({
+        "type": "webcodecs", "value": "h264", "event_id": event_id,
+    }))
+
+
 def _install_attached_ring_coordinator(
     hass, *, requested: bool = True, inbound_call: bool = False
 ):
@@ -3444,12 +3333,10 @@ def _install_attached_ring_coordinator(
     domain_data.setdefault(controller_mod.DATA_ATTACHED_MEDIA_SESSIONS, {})[
         "entry-1"
     ] = attached_session
-    domain_data.setdefault(controller_mod.DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS, {})[
-        "entry-1"
-    ] = attached_provider
     coordinator.attached_session = attached_session
     coordinator.attached_provider = attached_provider
     coordinator.attached_transport = attached_transport
+    _bind_attached_call(hass, coordinator, attached_transport)
     if inbound_call:
         # Synthetic incoming call: the fixture must explicitly opt in.
         # This is an already-owned native attached channel, not a media
@@ -3462,536 +3349,70 @@ def _install_attached_ring_coordinator(
     return coordinator
 
 
-def test_attached_viewer_close_and_explicit_reopen_preserve_ring_owner():
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        opened = await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_001",
-        )
-        assert opened["viewer_count"] == 1
-        closed = await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="close",
-            viewer_id="viewer_001",
-        )
-        assert closed["viewer_count"] == 0
-        duplicate = await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="close",
-            viewer_id="viewer_001",
-        )
-        assert duplicate["viewer_count"] == 0
-        assert coordinator.attached_session.active
-        assert coordinator.attached_transport.stop_calls == 0
-        with pytest.raises(controller_mod.MiniAppOperationError, match="attached_viewer_not_open"):
-            await controller.async_attached_viewer_event(
-                token, session, action="heartbeat", viewer_id="viewer_001"
-            )
-        reopened = await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_002"
-        )
-        assert reopened["viewer_count"] == 1
-        assert coordinator.attached_transport.stop_calls == 0
-        await controller.async_attached_viewer_event(
-            token, session, action="close", viewer_id="viewer_002"
-        )
-        assert controller._miniapp_attached_resource is None
-        await controller.async_close_attached_viewers_for_shutdown()
-
-    asyncio.run(run())
-    assert coordinator.requests == []
-
-
-def test_attached_viewer_expiry_releases_viewer_not_ring(monkeypatch):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-    monkeypatch.setattr(controller_mod, "ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS", 0)
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_002",
-        )
-        await asyncio.wait_for(_wait_for(lambda: not controller._attached_viewers and controller._miniapp_attached_resource is None), timeout=1)
-
-    asyncio.run(run())
-    assert coordinator.requests == []
-
-
-@pytest.mark.parametrize("next_ring_during_cleanup", [False, True])
-def test_attached_viewer_heartbeats_keep_lease_alive_until_close(
-    monkeypatch, next_ring_during_cleanup
+@pytest.mark.parametrize("use_manifest_version", [True, False])
+def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
+    monkeypatch, use_manifest_version
 ):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-    monkeypatch.setattr(controller_mod, "ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS", 100)
+    controller, hass = _controller()
+    integration_mod = _integration_mod()
+    manifest = json.loads((PKG_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    version = manifest["version"] if use_manifest_version else "99.0.0b1"
+    frontend_url = f"/api/comelit/frontend/{version}"
 
-    async def run():
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="open",
-            viewer_id="viewer_003",
-        )
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="heartbeat",
-            viewer_id="viewer_003",
-        )
-        await asyncio.sleep(0)
-        assert coordinator.requests == []
-        if next_ring_during_cleanup:
-            provider = coordinator.attached_provider
-            original_release = provider.async_release_consumer
+    async def get_integration(home_assistant, domain):
+        assert home_assistant is hass
+        assert domain == manifest["domain"]
+        return types.SimpleNamespace(version=version)
 
-            async def release_consumer(reason):
-                await original_release(reason)
-                coordinator.active_event_id = "ring-2"
+    static_paths = []
+    registered = []
 
-            monkeypatch.setattr(provider, "async_release_consumer", release_consumer)
-        await controller.async_attached_viewer_event(
-            token,
-            session,
-            action="close",
-            viewer_id="viewer_003",
-        )
+    async def register_static_paths(paths):
+        static_paths.extend(paths)
 
-    asyncio.run(run())
-    assert coordinator.requests == []
-
-
-def test_attached_viewer_last_close_stopped_transport_deactivate_is_best_effort(
-    caplog,
-):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-    original_release = coordinator.attached_session.async_release
-
-    async def stopped_release(*, reason):
-        result = await original_release(reason=reason)
-        coordinator.attached_session._transport.active = False
-        return result
-
-    coordinator.attached_session.async_release = stopped_release
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_stopped1"
-        )
-        with caplog.at_level(
-            logging.WARNING,
-            logger="custom_components.comelit.miniapp.controller",
-        ):
-            await controller.async_attached_viewer_event(
-                token, session, action="close", viewer_id="viewer_stopped1"
-            )
-
-    asyncio.run(run())
-
-    assert coordinator.requests == []
-    assert (
-        coordinator.attached_session._transport.deactivate_miniapp_output_calls
-        == 1
+    hass.http = types.SimpleNamespace(
+        async_register_static_paths=register_static_paths,
+        register_view=registered.append,
     )
-    assert not [
-        record
-        for record in caplog.records
-        if record.levelno >= logging.ERROR
-        and "Mini App attached" in record.getMessage()
-        and "deactivate" in record.getMessage()
+    hass.services.async_register = lambda *args, **kwargs: None
+    modules = []
+    monkeypatch.setattr(integration_mod, "async_get_integration", get_integration)
+    monkeypatch.setattr(
+        integration_mod, "add_extra_js_url", lambda _, url: modules.append(url)
+    )
+    monkeypatch.setattr(
+        integration_mod, "ComelitMiniAppController", lambda *_: controller
+    )
+    monkeypatch.setattr(
+        integration_mod,
+        "async_register_miniapp_views",
+        views_mod.async_register_miniapp_views,
+    )
+
+    assert asyncio.run(integration_mod.async_setup(hass, {}))
+
+    assert static_paths == [
+        ((frontend_url, str(PKG_ROOT / "frontend")), {"cache_headers": False})
     ]
+    assert modules == [f"{frontend_url}/comelit-card.js"]
+    assert "/api/comelit/miniapp/attached-viewer" not in {view.url for view in registered}
+    assert views_mod.MiniAppMediaView.url in {view.url for view in registered}
 
-
-def test_attached_viewer_two_viewers_release_last_only():
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_a1"
-        )
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_b2"
-        )
-        await controller.async_attached_viewer_event(
-            token, session, action="close", viewer_id="viewer_a1"
-        )
-        assert coordinator.requests == []
-        await controller.async_attached_viewer_event(
-            token, session, action="close", viewer_id="viewer_b2"
-        )
-
-    asyncio.run(run())
-    assert coordinator.requests == []
-
-
-def test_attached_viewer_http_view_does_not_bypass_coordinator():
-    views_source = _read_file("custom_components/comelit/miniapp/views.py")
-    view_slice = views_source.split("class MiniAppAttachedViewerView", 1)[1].split(
-        "class MiniAppCameraStreamView", 1
-    )[0]
-    assert "async_force_stop" not in view_slice
-    assert "async_stop_attached_media" not in view_slice
-    assert "async_request_stop" not in view_slice
-
-
-def test_attached_viewer_endpoint_uses_session_and_is_idempotent():
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, _session = controller.sessions.create(424242, 12345678)
-    view = views_mod.MiniAppAttachedViewerView(controller)
-
-    async def run():
-        response = await view.post(
-            _FakeRequest(
-                {"action": "open", "viewer_id": "viewer_http1"},
-                token=token,
-            )
-        )
-        assert response.status == 200
-        response = await view.post(
-            _FakeRequest(
-                {"action": "close", "viewer_id": "viewer_http1"},
-                token=token,
-            )
-        )
-        assert response.status == 200
-        response = await view.post(
-            _FakeRequest(
-                {"action": "close", "viewer_id": "viewer_http1"},
-                token=token,
-            )
-        )
-        assert response.status == 200
-
-    asyncio.run(run())
-    assert coordinator.requests == []
-
-
-def test_attached_viewer_cleanup_never_invokes_door_gate_or_retry(monkeypatch):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-    door_invocations = 0
-    gate_invocations = 0
-    automatic_door_retry = False
-    door_last_operation_id = None
-
-    async def forbidden_door_press(door):
-        nonlocal door_invocations, gate_invocations, automatic_door_retry
-        if door == "gate":
-            gate_invocations += 1
-        else:
-            door_invocations += 1
-        automatic_door_retry = True
-        raise AssertionError("viewer cleanup must not invoke Door/Gate")
-
-    monkeypatch.setattr(controller, "async_press_door", forbidden_door_press)
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_door1"
-        )
-        await controller.async_attached_viewer_event(
-            token, session, action="close", viewer_id="viewer_door1"
-        )
-        assert controller._miniapp_attached_resource is None
-        assert coordinator.requests == []
-
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_door2"
-        )
-        lease = controller._attached_viewers[(token, "viewer_door2")]
-        lease.task.cancel()
-
-        async def instant_sleep(_delay):
-            return None
-
-        monkeypatch.setattr(controller_mod.asyncio, "sleep", instant_sleep)
-        await controller._expire_attached_viewer(
-            token,
-            "viewer_door2",
-            lease.expires_at,
-        )
-
-    asyncio.run(run())
-
-    assert coordinator.requests == []
-    assert door_invocations == 0
-    assert gate_invocations == 0
-    assert automatic_door_retry is False
-    assert door_last_operation_id is None
-    assert hass.services.calls == []
-
-
-def test_attached_viewer_shutdown_clears_leases_tasks_and_is_idempotent(monkeypatch):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run_shutdown_path():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_sda1"
-        )
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_sdb2"
-        )
-        saved_tasks = [lease.task for lease in controller._attached_viewers.values()]
-        await controller.async_close_attached_viewers_for_shutdown()
-        assert controller._attached_viewers == {}
-        assert all(task.done() for task in saved_tasks)
-        pending = [
-            task
-            for task in asyncio.all_tasks()
-            if task is not asyncio.current_task()
-            and (
-                task.get_name() == "Comelit attached viewer lease expiry"
-                or "_expire_attached_viewer" in repr(task.get_coro())
-            )
-        ]
-        assert pending == []
-        await controller.async_close_attached_viewers_for_shutdown()
-
-    asyncio.run(run_shutdown_path())
-    assert coordinator.requests == ["shutdown"]
-
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run_close_path():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_close1"
-        )
-        task = controller._attached_viewers[(token, "viewer_close1")].task
-        await controller.async_attached_viewer_event(
-            token, session, action="close", viewer_id="viewer_close1"
-        )
-        await _wait_for(task.done)
-        await controller.async_close_attached_viewers_for_shutdown()
-
-    asyncio.run(run_close_path())
-    assert coordinator.requests == []
-
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run_expiry_path():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_exp1"
-        )
-        lease = controller._attached_viewers[(token, "viewer_exp1")]
-        lease.task.cancel()
-
-        async def instant_sleep(_delay):
-            return None
-
-        monkeypatch.setattr(controller_mod.asyncio, "sleep", instant_sleep)
-        await controller._expire_attached_viewer(
-            token,
-            "viewer_exp1",
-            lease.expires_at,
-        )
-        await controller.async_close_attached_viewers_for_shutdown()
-
-    asyncio.run(run_expiry_path())
-    assert coordinator.requests == []
-
-
-def test_attached_viewer_endpoint_reports_lease_constants():
-    controller, hass = _controller(surveillance_label="Outside")
-    _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, _session = controller.sessions.create(424242, 12345678)
-    view = views_mod.MiniAppAttachedViewerView(controller)
-
-    async def run():
-        response = await view.post(
-            _FakeRequest(
-                {"action": "open", "viewer_id": "viewer_const1"},
-                token=token,
-            )
-        )
-        await controller.async_close_attached_viewers_for_shutdown()
-        return response
-
-    response = asyncio.run(run())
-    assert controller_mod.ATTACHED_VIEWER_HEARTBEAT_INTERVAL_SECONDS == 5
-    assert controller_mod.ATTACHED_VIEWER_LEASE_EXPIRY_SECONDS == 15
-    assert response.data["heartbeat_interval_seconds"] == 5
-    assert response.data["lease_expiry_seconds"] == 15
-
-
-def test_attached_viewer_heartbeat_and_silent_expiry_use_server_clock(monkeypatch):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    clock = types.SimpleNamespace(now=1_800_000_000.0)
-    token, session = controller.sessions.create(
-        424242,
-        12345678,
-        now=int(clock.now),
-    )
-    created: list[tuple[str, float, asyncio.Task]] = []
-    sleep_delays: list[float] = []
-    monkeypatch.setattr(controller_mod.time, "time", lambda: clock.now)
-
-    async def dormant_expiry_task():
-        await asyncio.Event().wait()
-
-    def create_dormant_task(session_token, viewer_id, expires_at):
-        task = asyncio.create_task(
-            dormant_expiry_task(),
-            name="Comelit attached viewer lease expiry",
-        )
-        created.append((viewer_id, expires_at, task))
-        return task
-
-    monkeypatch.setattr(
-        controller,
-        "_create_attached_viewer_expiry_task",
-        create_dormant_task,
-    )
-
-    async def run():
-        loop = asyncio.get_running_loop()
-        opened_at = loop.time()
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_clock"
-        )
-        first_task = created[-1][2]
-        assert created[-1][1] == pytest.approx(opened_at + 15, abs=0.1)
-
-        clock.now += 5
-        heartbeat_at = loop.time()
-        await controller.async_attached_viewer_event(
-            token, session, action="heartbeat", viewer_id="viewer_clock"
-        )
-        await _wait_for(first_task.cancelled)
-        assert created[-1][1] == pytest.approx(heartbeat_at + 15, abs=0.1)
-        assert coordinator.requests == []
-
-        clock.now += 16
-        created[-1][2].cancel()
-
-        async def instant_sleep(delay):
-            sleep_delays.append(delay)
-            return None
-
-        monkeypatch.setattr(controller_mod.asyncio, "sleep", instant_sleep)
-        await controller._expire_attached_viewer(
-            token,
-            "viewer_clock",
-            created[-1][1],
-        )
-
-    asyncio.run(run())
-    assert sleep_delays == pytest.approx([15], abs=0.1)
-    assert coordinator.requests == []
-
-
-def test_attached_viewer_session_expiry_bounds_lease_and_rejects_heartbeat(monkeypatch):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    clock = types.SimpleNamespace(now=1_800_000_000.0)
-    token, session = controller.sessions.create(
-        424242,
-        12345678,
-        now=int(clock.now),
-    )
-    session.expires_at = int(clock.now) + 3
-    created: list[tuple[str, float, asyncio.Task]] = []
-    sleep_delays: list[float] = []
-    monkeypatch.setattr(controller_mod.time, "time", lambda: clock.now)
-
-    async def dormant_expiry_task():
-        await asyncio.Event().wait()
-
-    def create_dormant_task(session_token, viewer_id, expires_at):
-        task = asyncio.create_task(
-            dormant_expiry_task(),
-            name="Comelit attached viewer lease expiry",
-        )
-        created.append((viewer_id, expires_at, task))
-        return task
-
-    monkeypatch.setattr(
-        controller,
-        "_create_attached_viewer_expiry_task",
-        create_dormant_task,
-    )
-
-    async def run():
-        loop = asyncio.get_running_loop()
-        opened_at = loop.time()
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_sess1"
-        )
-        assert created[-1][1] == pytest.approx(opened_at + 3, abs=0.1)
-        created[-1][2].cancel()
-
-        async def instant_sleep(delay):
-            sleep_delays.append(delay)
-            return None
-
-        monkeypatch.setattr(controller_mod.asyncio, "sleep", instant_sleep)
-        await controller._expire_attached_viewer(
-            token,
-            "viewer_sess1",
-            created[-1][1],
-        )
-
-        clock.now = float(session.expires_at)
-        with pytest.raises(controller_mod.MiniAppOperationError, match="expired"):
-            await controller.async_attached_viewer_event(
-                token,
-                session,
-                action="heartbeat",
-                viewer_id="viewer_sess1",
-            )
-
-    asyncio.run(run())
-    assert sleep_delays == pytest.approx([3], abs=0.1)
-    assert coordinator.requests == []
-
-
-def test_attached_viewer_close_does_not_log_ring_stop(caplog):
-    controller, hass = _controller(surveillance_label="Outside")
-    _install_attached_ring_coordinator(hass, requested=False, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_log1"
-        )
-        with caplog.at_level(
-            logging.INFO,
-            logger="custom_components.comelit.miniapp.controller",
-        ):
-            await controller.async_attached_viewer_event(
-                token, session, action="close", viewer_id="viewer_log1"
-            )
-
-    asyncio.run(run())
-    messages = [record.getMessage() for record in caplog.records]
-    assert any("Comelit attached_viewer_close viewer_count=0" in message
-               for message in messages)
-    assert not any("ring_media_stop_requested" in message for message in messages)
-    assert not any("ring_media_stop_completed" in message for message in messages)
+    index = next(view for view in registered if view.url == views_mod.MiniAppIndexView.url)
+    response = asyncio.run(index.get(None))
+    assert response.content_type == "text/html"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "script-src 'self' https://telegram.org" in response.headers[
+        "Content-Security-Policy"
+    ]
+    assets = re.findall(r'(?:href|src)="([^"]+)"', response.text)
+    assert {url for url in assets if not url.startswith("https://telegram.org/")} == {
+        modules[0],
+        f"{frontend_url}/miniapp/styles.css",
+        f"{frontend_url}/miniapp/vendor/hls.min.js",
+        f"{frontend_url}/miniapp/webcodecs.js",
+        f"{frontend_url}/miniapp/host.js",
+    }
 
 
 class _FakeRingManager:
@@ -4344,6 +3765,7 @@ def test_transport_deactivate_swallow_stopped_recovery_shim_runtime_error():
 class _FakeAttachedTransport:
     def __init__(self):
         self.active = False
+        self.owner = None
         self.local_sdp_ready = False
         self.local_sdp_path = Path("/run/comelit-attached/local.sdp")
         self.miniapp_local_sdp_ready = False
@@ -4357,13 +3779,15 @@ class _FakeAttachedTransport:
         self.miniapp_sink_active = False
         self.events: list[str] = []
 
-    async def async_start(self, panel):
+    async def async_start(self, panel, *, owner=None):
         self.start_calls += 1
         if self.fail_next_start is not None:
             reason = self.fail_next_start
             self.fail_next_start = None
             raise _attached_media_mod().ComelitAttachedMediaError(reason)
         assert panel == "entrance"
+        if owner is not None:
+            self.owner = owner
         self.active = True
         self.local_sdp_ready = True
         self.miniapp_local_sdp_ready = True
@@ -4375,7 +3799,8 @@ class _FakeAttachedTransport:
         self.miniapp_local_sdp_ready = False
         self.miniapp_sink_active = False
 
-    async def async_activate_miniapp_output(self):
+    async def async_activate_miniapp_output(self, *, owner, still_current):
+        assert self.owner is owner and still_current()
         if self.fail_next_activate is not None:
             reason = self.fail_next_activate
             self.fail_next_activate = None
@@ -4384,7 +3809,9 @@ class _FakeAttachedTransport:
         self.activate_miniapp_output_calls += 1
         self.miniapp_sink_active = True
 
-    async def async_deactivate_miniapp_output(self):
+    async def async_deactivate_miniapp_output(self, *, owner):
+        if owner is not self.owner:
+            return
         self.deactivate_miniapp_output_calls += 1
         self.miniapp_sink_active = False
 
@@ -4611,9 +4038,6 @@ def _attached_camera_lifecycle(tmp_path, hass):
     domain_data.setdefault(controller_mod.DATA_ATTACHED_MEDIA_SESSIONS, {})[
         "entry-1"
     ] = attached_session
-    domain_data.setdefault(controller_mod.DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS, {})[
-        "entry-1"
-    ] = _FakeAttachedStreamProvider()
     return coordinator, recorder, camera, attached_session, attached_transport, attached_provider
 
 
@@ -4692,7 +4116,7 @@ def test_camera_setup_entry_does_not_wire_ring_media_release_callback(
     assert attached_provider.release_calls == ["ring_media", "camera_view"]
 
 
-def test_setup_entry_keeps_miniapp_attached_hls_on_distinct_sdp(monkeypatch):
+def test_setup_entry_keeps_only_public_ha_attached_stream(monkeypatch):
     _controller_obj, hass = _controller(surveillance_label="Outside")
     integration_mod = _integration_mod()
     camera_mod = _camera_mod()
@@ -4704,6 +4128,9 @@ def test_setup_entry_keeps_miniapp_attached_hls_on_distinct_sdp(monkeypatch):
         def __init__(self, _hass, source, **_kwargs):
             self.source = source
             created_sources.append(source)
+
+        def set_update_callback(self, _callback):
+            pass
 
         def stop(self):
             return None
@@ -4750,7 +4177,7 @@ def test_setup_entry_keeps_miniapp_attached_hls_on_distinct_sdp(monkeypatch):
     domain_data.setdefault(camera_mod.DATA_ATTACHED_MEDIA_TRANSPORTS, {})[
         entry.entry_id
     ] = attached_transport
-    ring_provider, miniapp_provider = integration_mod._register_attached_media_providers(
+    ring_provider = integration_mod._register_attached_media_providers(
         hass,
         domain_data,
         entry,
@@ -4763,43 +4190,20 @@ def test_setup_entry_keeps_miniapp_attached_hls_on_distinct_sdp(monkeypatch):
         await camera_mod.async_setup_entry(hass, entry, added.extend)
         camera = added[0]
         assert camera._attached_provider is ring_provider
-        ring_stream = await ring_provider.async_get_stream()
-        miniapp_stream = await miniapp_provider.async_get_stream()
-        return ring_stream, miniapp_stream
+        camera.hass = hass
+        camera.stream = None
+        camera._create_stream_lock = None
+        camera._automatic_start_ready = True
+        await attached_session.async_acquire(panel="entrance", reason="ring_media")
+        stream = await camera.async_create_stream()
+        await camera._async_end_camera_view("test")
+        await attached_session.async_release(reason="ring_media")
+        return stream
 
-    ring_stream, miniapp_stream = asyncio.run(run())
-
-    assert (
-        domain_data[camera_mod.DATA_ATTACHED_MEDIA_PROVIDERS][entry.entry_id]
-        is ring_provider
-    )
-    assert (
-        domain_data[controller_mod.DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS][
-            entry.entry_id
-        ]
-        is miniapp_provider
-    )
-    assert miniapp_provider._local_sdp_path_attr == "miniapp_local_sdp_path"
-    assert miniapp_provider._local_sdp_ready_attr == "miniapp_local_sdp_ready"
+    ring_stream = asyncio.run(run())
+    assert domain_data[camera_mod.DATA_ATTACHED_MEDIA_PROVIDERS][entry.entry_id] is ring_provider
     assert ring_stream.source == "/run/comelit-p2p/attached-local-rtp.sdp"
-    assert miniapp_stream.source == "/run/comelit-p2p/attached-miniapp-rtp.sdp"
-    assert ring_stream is not miniapp_stream
-    assert created_sources == [
-        "/run/comelit-p2p/attached-local-rtp.sdp",
-        "/run/comelit-p2p/attached-miniapp-rtp.sdp",
-    ]
-
-    broken_miniapp_provider = ring_media_mod.HAStreamMediaProvider(
-        hass,
-        attached_session,
-        attached_transport,
-        local_sdp_path_attr="local_sdp_path",
-        local_sdp_ready_attr="local_sdp_ready",
-        stream_label="comelit_miniapp_attached",
-    )
-    broken_stream = asyncio.run(broken_miniapp_provider.async_get_stream())
-    assert broken_stream.source == "/run/comelit-p2p/attached-local-rtp.sdp"
-    assert broken_stream.source != miniapp_stream.source
+    assert created_sources == ["/run/comelit-p2p/attached-local-rtp.sdp"]
 
 
 def test_camera_setup_entry_without_ring_media_still_adds_camera():
@@ -4841,35 +4245,36 @@ async def _start_attached_ring_with_camera_view(
     assert status["active"] is True
 
 
+async def _join_recording_viewer(controller, hass, coordinator, transport):
+    owner = transport.owner
+    if owner is None:
+        owner = _bind_attached_call(hass, coordinator, transport)
+    return await controller.acquire_attached_webcodecs_entrance(
+        controller.get_webcodecs_camera_target("camera.comelit_entrance"),
+        coordinator.active_event_id, owner, lambda: True,
+    )
+
+
 def test_attached_ring_close_preserves_camera_view_then_stops_once(tmp_path):
     controller, hass = _controller(surveillance_label="Outside")
     coordinator, recorder, camera, session, transport, provider = (
         _attached_camera_lifecycle(tmp_path, hass)
     )
-    token, miniapp_session = controller.sessions.create(424242, 12345678)
 
     async def run():
         await _start_attached_ring_with_camera_view(
             coordinator, recorder, camera, session
         )
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="open", viewer_id="viewer_full1"
-        )
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="close", viewer_id="viewer_full1"
-        )
+        lease = await _join_recording_viewer(controller, hass, coordinator, transport)
+        await lease.release()
         assert coordinator.running
         assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
         assert transport.stop_calls == 0
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="open", viewer_id="viewer_full2"
-        )
+        lease = await _join_recording_viewer(controller, hass, coordinator, transport)
         assert session.status()["leases"] == {
             "ring_media": 1, "camera_view": 1, "miniapp_attached_view": 1
         }
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="close", viewer_id="viewer_full2"
-        )
+        await lease.release()
         assert coordinator.running and transport.stop_calls == 0
         # Stop the coordinator explicitly, independently of the viewer.
         assert await coordinator.async_request_stop("shutdown")
@@ -4893,27 +4298,14 @@ def test_attached_miniapp_close_preserves_concurrent_camera_view_acquire(tmp_pat
     coordinator, recorder, camera, session, transport, provider = (
         _attached_camera_lifecycle(tmp_path, hass)
     )
-    token, miniapp_session = controller.sessions.create(424242, 12345678)
 
     async def run():
         assert await coordinator.async_start_for_ring(
             {"door": "entrance", "event_id": "evt_attached_race"}
         )
         await asyncio.wait_for(recorder.started.wait(), timeout=1)
-        await controller.async_attached_viewer_event(
-            token,
-            miniapp_session,
-            action="open",
-            viewer_id="viewer_race1",
-        )
-        close_task = asyncio.create_task(
-            controller.async_attached_viewer_event(
-                token,
-                miniapp_session,
-                action="close",
-                viewer_id="viewer_race1",
-            )
-        )
+        lease = await _join_recording_viewer(controller, hass, coordinator, transport)
+        close_task = asyncio.create_task(lease.release())
         await camera._async_acquire_camera_view_media()
         await close_task
         assert coordinator.running
@@ -4957,56 +4349,6 @@ def test_ring_media_viewer_stop_preserves_original_camera_view_lease(
     assert provider.release_calls == ["ring_media", "camera_view"]
 
 
-def test_attached_ring_lease_expiry_preserves_camera_view_and_stops_once(
-    tmp_path,
-    monkeypatch,
-):
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator, recorder, camera, session, transport, provider = (
-        _attached_camera_lifecycle(tmp_path, hass)
-    )
-    token, miniapp_session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await _start_attached_ring_with_camera_view(
-            coordinator, recorder, camera, session
-        )
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="open", viewer_id="viewer_expfull"
-        )
-        lease = controller._attached_viewers[(token, "viewer_expfull")]
-        lease.task.cancel()
-        original_sleep = controller_mod.asyncio.sleep
-
-        async def instant_sleep(_delay):
-            return None
-
-        monkeypatch.setattr(controller_mod.asyncio, "sleep", instant_sleep)
-        await controller._expire_attached_viewer(
-            token,
-            "viewer_expfull",
-            lease.expires_at,
-        )
-        monkeypatch.setattr(controller_mod.asyncio, "sleep", original_sleep)
-        assert coordinator.running
-        assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
-        assert transport.stop_calls == 0
-        # Stop the coordinator explicitly, independently of the viewer.
-        assert await coordinator.async_request_stop("shutdown")
-        await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
-
-    asyncio.run(run())
-    assert session.status()["leases"] == {"camera_view": 1}
-    assert session.status()["active"] is True
-    assert transport.stop_calls == 0
-    assert provider.release_calls == ["ring_media"]
-    asyncio.run(camera._async_release_camera_view_media())
-    assert session.status()["leases"] == {}
-    assert session.status()["active"] is False
-    assert transport.stop_calls == 1
-    assert provider.release_calls == ["ring_media", "camera_view"]
-
-
 def test_attached_ring_close_defers_camera_view_release_for_other_provider_consumer(
     tmp_path,
 ):
@@ -5014,19 +4356,14 @@ def test_attached_ring_close_defers_camera_view_release_for_other_provider_consu
     coordinator, recorder, camera, session, transport, provider = (
         _attached_camera_lifecycle(tmp_path, hass)
     )
-    token, miniapp_session = controller.sessions.create(424242, 12345678)
 
     async def run():
         await _start_attached_ring_with_camera_view(
             coordinator, recorder, camera, session
         )
         provider.consumers["ha_camera_consumer"] = 1
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="open", viewer_id="viewer_multi"
-        )
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="close", viewer_id="viewer_multi"
-        )
+        lease = await _join_recording_viewer(controller, hass, coordinator, transport)
+        await lease.release()
         assert coordinator.running
         assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
         assert transport.stop_calls == 0
@@ -5049,18 +4386,13 @@ def test_attached_ring_reopen_after_teardown_fails_closed_with_exact_reason(tmp_
     coordinator, recorder, camera, session, transport, _provider = (
         _attached_camera_lifecycle(tmp_path, hass)
     )
-    token, miniapp_session = controller.sessions.create(424242, 12345678)
 
     async def run():
         await _start_attached_ring_with_camera_view(
             coordinator, recorder, camera, session
         )
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="open", viewer_id="viewer_reopen"
-        )
-        await controller.async_attached_viewer_event(
-            token, miniapp_session, action="close", viewer_id="viewer_reopen"
-        )
+        lease = await _join_recording_viewer(controller, hass, coordinator, transport)
+        await lease.release()
         assert coordinator.running
         assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
         assert transport.stop_calls == 0
@@ -5088,22 +4420,6 @@ def test_ring_end_reason_is_not_constant_after_viewer_stop(tmp_path):
     source = _read_file("custom_components/comelit/ring_media.py")
     assert 'self._ring_end_reason = "hard_limit"' not in source
     assert "async_request_stop" in source
-
-
-def test_attached_call_handoff_requires_a_live_call():
-    controller, hass = _controller(surveillance_label="Outside")
-
-    class _Runtime:
-        def __init__(self, handoff):
-            self.attached_call_handoff = handoff
-
-    domain_data = hass.data.setdefault(controller_mod.DOMAIN, {})
-    runtimes = domain_data.setdefault(controller_mod.DATA_RUNTIMES, {})
-    runtimes["entry-1"] = _Runtime(True)
-    assert controller.attached_call_handoff_for_current_session() is True
-
-    runtimes["entry-1"] = _Runtime(False)
-    assert controller.attached_call_handoff_for_current_session() is False
 
 
 @pytest.mark.parametrize("scoped", [False, True])
@@ -5186,17 +4502,12 @@ def test_streaming_failure_without_a_ring_keeps_its_diagnostic(monkeypatch, scop
     assert texts[-1] == {"type": "error", "code": "source_open_failed"}
 
 
-@pytest.mark.parametrize("scoped", [False, True])
-def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypatch, scoped):
+@pytest.mark.parametrize("handoff", [False, True])
+def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypatch, handoff):
     controller, hass = _controller(surveillance_label="Outside")
     _install_webcodecs_entrance_runtime(hass)
     coordinator = _install_attached_ring_coordinator(hass)
-    domain_data = hass.data.setdefault(controller_mod.DOMAIN, {})
-    domain_data[controller_mod.DATA_RUNTIMES] = {
-        "entry-1": types.SimpleNamespace(attached_call_handoff=not scoped)
-    }
-    if scoped:
-        coordinator.attached_transport.owner = types.SimpleNamespace(call_handoff=True)
+    coordinator.attached_transport.owner.call_handoff = handoff
     token, _session = controller.sessions.create(424242, 12345678)
 
     async def closing_after_open(_source):
@@ -5221,7 +4532,7 @@ def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypa
     view = views_mod.MiniAppCameraWebCodecsView(controller)
     with _MSEWebSocketPatch(
         monkeypatch,
-        _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
+        _attached_command(),
         messages=("wait_forever",),
     ):
         asyncio.run(
@@ -5229,7 +4540,10 @@ def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypa
         )
 
     texts = _json_texts(_CaptureWebSocket.instances[-1])
-    assert texts[-1] == {"type": "eos", "reason": "call_handoff"}
+    assert texts[-1] == (
+        {"type": "eos", "reason": "call_handoff"} if handoff
+        else {"type": "error", "code": "attached_webcodecs_transport_closed"}
+    )
 
 
 # --- PR #357: client_close must always reach the lease release -----------------
@@ -5569,7 +4883,7 @@ def test_webcodecs_reopen_during_teardown_is_refused_without_second_owner(
     transport.active = True
     transport.local_sdp_ready = True
     monkeypatch.setattr(
-        controller_mod, "_WEBCODECS_HLS_FALLBACK_CLEANUP_SECONDS", 0.1
+        controller_mod, "_WEBCODECS_MANAGER_CLEANUP_SECONDS", 0.1
     )
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
@@ -5837,7 +5151,7 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
         raising=False,
     )
     monkeypatch.setattr(
-        controller_mod, "_WEBCODECS_HLS_FALLBACK_CLEANUP_SECONDS", 0.05
+        controller_mod, "_WEBCODECS_MANAGER_CLEANUP_SECONDS", 0.05
     )
 
     async def open_sdp(_source):
@@ -6038,164 +5352,6 @@ def test_webcodecs_cancellation_during_watcher_join_still_stops_the_producer(
         and "phase=handler_cancelled" in message
         for message in messages
     )
-
-
-def test_attached_hls_idle_listener_refuses_without_starting_native_bridge():
-    """#356: listener READY alone must never bootstrap an attached call."""
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_not_active",
-        ):
-            await controller.async_attached_viewer_event(
-                token, session, action="open", viewer_id="viewer_no_call"
-            )
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_not_active",
-        ):
-            await controller.async_create_camera_media(
-                token, session, "camera.comelit_entrance"
-            )
-
-    asyncio.run(run())
-    assert coordinator.attached_transport.start_calls == 0
-    assert coordinator.attached_transport.stop_calls == 0
-    assert coordinator.attached_session.status()["leases"] == {}
-    assert coordinator.attached_provider.consumers == {}
-    assert coordinator.attached_provider.events == []
-    assert controller._attached_viewers == {}
-    assert controller._miniapp_attached_resource is None
-    assert coordinator.requests == []
-
-
-def test_attached_hls_native_release_wins_acquire_race_no_rebootstrap():
-    """The join-only check must occur after the native owner's release lock."""
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass)
-    token, session = controller.sessions.create(424242, 12345678)
-    native = coordinator.attached_session
-
-    async def run():
-        await native.async_acquire(panel="entrance", reason="camera_view")
-        async with native._lock:
-            native_release = asyncio.create_task(
-                native.async_release(reason="camera_view")
-            )
-            await asyncio.sleep(0)
-            viewer_join = asyncio.create_task(
-                controller.async_attached_viewer_event(
-                    token, session, action="open", viewer_id="viewer_race1"
-                )
-            )
-            await asyncio.sleep(0)
-        await native_release
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_not_active",
-        ):
-            await viewer_join
-
-    asyncio.run(run())
-    assert coordinator.attached_transport.start_calls == 1
-    assert coordinator.attached_transport.stop_calls == 1
-    assert coordinator.attached_session.status()["leases"] == {}
-    assert coordinator.attached_provider.consumers == {}
-    assert controller._miniapp_attached_resource is None
-    assert controller._attached_viewers == {}
-
-
-def test_attached_hls_stale_remote_channel_rejects_new_viewer_and_heartbeat():
-    """A retained HLS refcount/SDP does not prove the native call stays open."""
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-
-    async def run():
-        await controller.async_attached_viewer_event(
-            token, session, action="open", viewer_id="viewer_owner1"
-        )
-        assert coordinator.attached_provider.consumers == {
-            "miniapp_attached_view": 1
-        }
-        coordinator.attached_transport.active = False
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_not_active",
-        ):
-            await controller.async_attached_viewer_event(
-                token, session, action="open", viewer_id="viewer_late1"
-            )
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_not_active",
-        ):
-            await controller.async_attached_viewer_event(
-                token, session, action="heartbeat", viewer_id="viewer_owner1"
-            )
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_not_active",
-        ):
-            await controller.async_create_camera_media(
-                token, session, "camera.comelit_entrance"
-            )
-        # Explicit viewer close still cleans up only its own lease.
-        await controller.async_attached_viewer_event(
-            token, session, action="close", viewer_id="viewer_owner1"
-        )
-
-    asyncio.run(run())
-    assert coordinator.attached_transport.start_calls == 0
-    assert coordinator.attached_provider.consumers == {}
-    assert coordinator.attached_provider.release_calls == ["miniapp_attached_view"]
-    assert controller._miniapp_attached_resource is None
-    assert controller._attached_viewers == {}
-
-
-def test_attached_hls_remote_close_during_activation_releases_miniapp_only(monkeypatch):
-    """An active call can end while stream/activation awaits finish."""
-    controller, hass = _controller(surveillance_label="Outside")
-    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
-    token, session = controller.sessions.create(424242, 12345678)
-    transport = coordinator.attached_transport
-    original_activate = transport.async_activate_miniapp_output
-
-    async def close_remote_during_activation():
-        await original_activate()
-        transport.active = False
-
-    monkeypatch.setattr(
-        transport, "async_activate_miniapp_output", close_remote_during_activation
-    )
-
-    async def run():
-        with pytest.raises(
-            controller_mod.MiniAppOperationError,
-            match="attached_media_not_active",
-        ):
-            await controller.async_attached_viewer_event(
-                token, session, action="open", viewer_id="viewer_remote_close"
-            )
-
-    asyncio.run(run())
-    assert transport.start_calls == 0
-    assert transport.activate_miniapp_output_calls == 1
-    assert transport.deactivate_miniapp_output_calls == 1
-    assert not transport.miniapp_sink_active
-    assert coordinator.attached_provider.release_calls == [
-        "miniapp_attached_view"
-    ]
-    assert coordinator.attached_provider.consumers == {}
-    assert coordinator.attached_session.status()["leases"] == {
-        "camera_view": 1
-    }
-    assert controller._attached_viewers == {}
-    assert controller._miniapp_attached_resource is None
 
 
 def test_p134_entrance_lease_keeps_handoff_on_its_original_owner():

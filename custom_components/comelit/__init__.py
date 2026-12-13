@@ -6,12 +6,14 @@ from pathlib import Path
 
 import voluptuous as vol
 
+from homeassistant.components.frontend import add_extra_js_url
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.loader import async_get_integration
 
 from . import ring_shadow
 from .attached_media import (
@@ -36,7 +38,6 @@ from .const import (
     DATA_MEDIA_PROVIDERS,
     DATA_MEDIA_SESSIONS,
     DATA_MEDIA_TRANSPORTS,
-    DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS,
     DATA_MINIAPP,
     DATA_RING_MEDIA,
     DATA_RUNTIMES,
@@ -72,8 +73,8 @@ def _register_attached_media_providers(
     entry: ConfigEntry,
     attached_session: ComelitAttachedRingMediaSession,
     attached_transport: ComelitAttachedRingMediaTransport,
-) -> tuple[HAStreamMediaProvider, HAStreamMediaProvider]:
-    """Register Ring Media and Mini App providers for the attached stream."""
+) -> HAStreamMediaProvider:
+    """Register the Ring Media provider for the attached stream."""
     ring_media_provider = HAStreamMediaProvider(
         hass,
         attached_session,
@@ -84,38 +85,29 @@ def _register_attached_media_providers(
         DATA_ATTACHED_MEDIA_PROVIDERS, {}
     )
     attached_providers[entry.entry_id] = ring_media_provider
-    miniapp_attached_provider = HAStreamMediaProvider(
-        hass,
-        attached_session,
-        attached_transport,
-        local_sdp_path_attr="miniapp_local_sdp_path",
-        local_sdp_ready_attr="miniapp_local_sdp_ready",
-        stream_label="comelit_miniapp_attached",
-    )
-    miniapp_attached_providers = domain_data.setdefault(
-        DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS, {}
-    )
-    miniapp_attached_providers[entry.entry_id] = miniapp_attached_provider
-    return ring_media_provider, miniapp_attached_provider
+    return ring_media_provider
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register direct Comelit services and the bundled Lovelace card."""
 
+    integration = await async_get_integration(hass, DOMAIN)
+    frontend_url = f"{_FRONTEND_URL}/{integration.version}"
     await hass.http.async_register_static_paths(
         [
             StaticPathConfig(
-                _FRONTEND_URL,
+                frontend_url,
                 str(_FRONTEND_DIR),
                 cache_headers=False,
             )
         ]
     )
+    add_extra_js_url(hass, f"{frontend_url}/comelit-card.js")
 
     domain_data = hass.data.setdefault(DOMAIN, {})
     miniapp = ComelitMiniAppController(hass, _FRONTEND_DIR)
     domain_data[DATA_MINIAPP] = miniapp
-    async_register_miniapp_views(hass, miniapp)
+    async_register_miniapp_views(hass, miniapp, frontend_url)
 
     async def handle_open_door(call: ServiceCall) -> dict[str, object]:
         domain_data = hass.data.get(DOMAIN, {})
@@ -296,14 +288,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # Physical CALL_INIT events use the already-live persistent call
         # transaction. No listener pause and no second cloud/P2P bootstrap.
-        ring_media_provider, _miniapp_attached_provider = (
-            _register_attached_media_providers(
-                hass,
-                domain_data,
-                entry,
-                attached_session,
-                attached_transport,
-            )
+        ring_media_provider = _register_attached_media_providers(
+            hass, domain_data, entry, attached_session, attached_transport
         )
         ring_media = RingMediaCoordinator(
             hass,
@@ -359,9 +345,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     media_providers = domain_data.get(DATA_MEDIA_PROVIDERS, {})
     attached_sessions = domain_data.get(DATA_ATTACHED_MEDIA_SESSIONS, {})
     attached_providers = domain_data.get(DATA_ATTACHED_MEDIA_PROVIDERS, {})
-    miniapp_attached_providers = domain_data.get(
-        DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS, {}
-    )
     attached_transports = domain_data.get(DATA_ATTACHED_MEDIA_TRANSPORTS, {})
     ring_media_lifecycles = domain_data.get(DATA_RING_MEDIA, {})
     synthetic_lifecycles = domain_data.get(DATA_SYNTHETIC_RING_MEDIA, {})
@@ -374,7 +357,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     media_provider = media_providers.get(entry.entry_id)
     attached_session = attached_sessions.get(entry.entry_id)
     attached_provider = attached_providers.get(entry.entry_id)
-    miniapp_attached_provider = miniapp_attached_providers.get(entry.entry_id)
     ring_media = ring_media_lifecycles.get(entry.entry_id)
     synthetic_ring_media = synthetic_lifecycles.get(entry.entry_id)
     shadow_controller = shadow_controllers.get(entry.entry_id)
@@ -432,7 +414,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for label, provider in (
         ("dispose on-demand HA Stream", media_provider),
         ("dispose attached HA Stream", attached_provider),
-        ("dispose Mini App attached HA Stream", miniapp_attached_provider),
     ):
         if provider is not None:
             dispose = getattr(provider, "async_dispose", None)
@@ -471,7 +452,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     media_providers.pop(entry.entry_id, None)
     attached_sessions.pop(entry.entry_id, None)
     attached_providers.pop(entry.entry_id, None)
-    miniapp_attached_providers.pop(entry.entry_id, None)
     attached_transports.pop(entry.entry_id, None)
     ring_media_lifecycles.pop(entry.entry_id, None)
     synthetic_lifecycles.pop(entry.entry_id, None)
@@ -494,8 +474,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         domain_data.pop(DATA_ATTACHED_MEDIA_TRANSPORTS, None)
     if not attached_providers:
         domain_data.pop(DATA_ATTACHED_MEDIA_PROVIDERS, None)
-    if not miniapp_attached_providers:
-        domain_data.pop(DATA_MINIAPP_ATTACHED_MEDIA_PROVIDERS, None)
     if not ring_media_lifecycles:
         domain_data.pop(DATA_RING_MEDIA, None)
     if not synthetic_lifecycles:
