@@ -2089,7 +2089,7 @@ def test_attached_webcodecs_waits_for_proven_random_access(monkeypatch, start_ki
     manager, _ = _install_webcodecs_entrance_runtime(hass)
     coordinator = _install_attached_ring_coordinator(hass)
     token, _ = controller.sessions.create(424242, 12345678)
-    h264 = _load(PKG_ROOT / "h264_recovery.py", "custom_components.comelit.h264_recovery")
+    h264 = _h264_recovery_mod()
     start = b"\x00\x00\x00\x01"
     parameter_sets = start + b"\x67\x64\x00\x29" + start + b"\x68\xee"
     delta = start + b"\x41\xc0"
