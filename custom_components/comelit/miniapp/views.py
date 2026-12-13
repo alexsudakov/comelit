@@ -21,7 +21,9 @@ from webrtc_models import RTCIceCandidateInit
 
 from ..const import DOOR_ENTRANCE, DOOR_GATE
 from .auth import TelegramAuthenticationError, validate_telegram_init_data
-from .controller import ComelitMiniAppController, MiniAppOperationError
+from .controller import (
+    ComelitMiniAppController, MiniAppOperationError, MiniAppWebCodecsTarget,
+)
 from .diagnostics import (
     MiniAppDiagnosticsRateLimiter,
     MiniAppDiagnosticsError,
@@ -118,15 +120,27 @@ class MiniAppIndexView(_MiniAppView):
     url = "/api/comelit/miniapp"
     name = "api:comelit:miniapp:index"
 
+    def __init__(
+        self, controller: ComelitMiniAppController, frontend_url: str
+    ) -> None:
+        super().__init__(controller)
+        self._frontend_url = frontend_url
+
     async def get(self, request: web.Request) -> web.StreamResponse:
         self._require_configured()
-        if not self.controller.index_path.is_file():
-            raise web.HTTPNotFound
+        try:
+            html = await self.controller.hass.async_add_executor_job(
+                self.controller.index_path.read_text, "utf-8"
+            )
+        except FileNotFoundError:
+            raise web.HTTPNotFound from None
 
-        response = web.FileResponse(self.controller.index_path)
-        response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
+        response = _security_headers(
+            web.Response(
+                text=html.replace("__COMELIT_FRONTEND_URL__", self._frontend_url),
+                content_type="text/html",
+            )
+        )
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             "script-src 'self' https://telegram.org; "
@@ -288,40 +302,6 @@ class MiniAppEntranceParkView(_MiniAppView):
         self._require_session(request)
         try:
             result = await self.controller.async_park_webcodecs_entrance()
-        except MiniAppOperationError as exc:
-            return _json_response(
-                {"error": str(exc)},
-                status=HTTPStatus.CONFLICT,
-            )
-        return _json_response(result)
-
-
-class MiniAppAttachedViewerView(_MiniAppView):
-    url = "/api/comelit/miniapp/attached-viewer"
-    name = "api:comelit:miniapp:attached_viewer"
-
-    async def post(self, request: web.Request) -> web.Response:
-        self._require_miniapp_marker(request)
-        token, session = self._require_session(request)
-        body = await request.content.read(1024)
-        try:
-            payload = json.loads(body)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            raise web.HTTPBadRequest from None
-        if not isinstance(payload, dict):
-            raise web.HTTPBadRequest
-        action = payload.get("action")
-        viewer_id = payload.get("viewer_id")
-        if not isinstance(action, str) or not isinstance(viewer_id, str):
-            raise web.HTTPBadRequest
-
-        try:
-            result = await self.controller.async_attached_viewer_event(
-                token,
-                session,
-                action=action,
-                viewer_id=viewer_id,
-            )
         except MiniAppOperationError as exc:
             return _json_response(
                 {"error": str(exc)},
@@ -781,15 +761,30 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         request: web.Request,
         entity_id: str,
     ) -> web.StreamResponse:
-        lease = None
         _token, session = self._require_session(request)
         if not entity_id.startswith("camera."):
             raise web.HTTPNotFound
-
         try:
             target = self.controller.get_webcodecs_camera_target(entity_id)
         except MiniAppOperationError as exc:
             return _json_response({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+        return await self._serve_webcodecs(request, target, expires_at=session.expires_at)
+
+    async def _serve_webcodecs(
+        self, request: web.Request, target: MiniAppWebCodecsTarget, *,
+        expires_at: float | None = None,
+    ) -> web.StreamResponse:
+        lease = None
+        entity_id = target.entity_id
+        max_seconds = (
+            webcodecs_mod.WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS
+            if target.kind == "entrance"
+            else webcodecs_mod.WEBCODECS_MAX_SESSION_SECONDS
+        )
+        duration = max_seconds
+        if expires_at is not None:
+            duration = min(duration, max(0.0, expires_at - time.time()))
+        deadline = time.monotonic() + duration
 
         websocket = web.WebSocketResponse(
             heartbeat=20,
@@ -812,6 +807,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         source_owner_finished: asyncio.Future[None] | None = None
         client_watch_task: asyncio.Task[None] | None = None
         entrance_lease = None
+        attached_watch_task: asyncio.Task[None] | None = None
         attached_webcodecs = False
         queued_bytes = 0
         queued_units = 0
@@ -933,23 +929,62 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     ):
                         await websocket.close()
 
+        async def watch_webcodecs_client_close() -> None:
+            try:
+                async for message in websocket:
+                    if server_closing:
+                        # The receive iterator may end because OUR
+                        # close() woke it. Do not forge a client event.
+                        return
+                    if message.type in {
+                        WSMsgType.CLOSE,
+                        WSMsgType.CLOSED,
+                        WSMsgType.ERROR,
+                    }:
+                        break
+                    # Any post-start command is an explicit client
+                    # termination request: no additional commands.
+                    break
+            except _WEBSOCKET_SEND_ERRORS:
+                pass
+            if server_closing:
+                return
+            # Receive-side termination, not the socket's generic
+            # closed state, is the evidence for client_close.
+            log_event("client_close")
+            client_closed.set()
+            await queue.put(("client_close", "client_close"))
+
+        def client_current() -> bool:
+            return not websocket.closed and not client_closed.is_set() and time.monotonic() < deadline
+
         try:
             try:
                 first = await websocket.receive(timeout=5)
             except TimeoutError:
                 await close_with_error("invalid_webcodecs_command")
                 return websocket
-            if (
-                first.type != WSMsgType.TEXT
-                or not webcodecs_mod.validate_webcodecs_command(first.data)
-            ):
+            command = (
+                webcodecs_mod.parse_webcodecs_command(first.data)
+                if first.type == WSMsgType.TEXT else None
+            )
+            if command is None:
                 await close_with_error("invalid_webcodecs_command")
                 return websocket
+            event_id = command.get("event_id")
+            if event_id is not None and target.kind != "entrance":
+                await close_with_error("invalid_webcodecs_command")
+                return websocket
+            owner = None
+            if event_id is not None:
+                owner = self.controller.attached_webcodecs_owner(event_id)
+                if owner is None:
+                    await close_with_error("attached_webcodecs_bootstrap_not_ready")
+                    return websocket
 
-            attached_webcodecs_candidate = (
-                target.kind == "entrance"
-                and await self.controller.attached_webcodecs_entrance_ready()
-            )
+                client_watch_task = self.controller.hass.async_create_task(
+                    watch_webcodecs_client_close()
+                )
 
             async def notify_session_closing() -> None:
                 if not await send_json({"type": "session_closing"}):
@@ -970,25 +1005,23 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     log_event("session_limit")
                     await close_with_error(
                         "attached_webcodecs_session_limit"
-                        if attached_webcodecs_candidate
+                        if event_id is not None
                         else "session_limit"
                     )
                 return websocket
 
             lease.defer_release()
-            attached_webcodecs_candidate = (
-                target.kind == "entrance"
-                and await self.controller.attached_webcodecs_entrance_ready()
-            )
             async with lease:
+                if not client_current():
+                    return websocket
                 log_event("session_open")
                 source_kind = "ordinary_rtsp"
                 source_opener = webcodecs_mod.open_h264_access_unit_source
                 if target.kind == "entrance":
                     try:
-                        if attached_webcodecs_candidate:
+                        if event_id is not None:
                             entrance_lease = await self.controller.acquire_attached_webcodecs_entrance(
-                                target
+                                target, event_id, owner, client_current
                             )
                             attached_webcodecs = True
                         else:
@@ -997,6 +1030,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             )
                     except MiniAppOperationError as exc:
                         await close_with_error(str(exc))
+                        return websocket
+                    if not client_current():
                         return websocket
                     source = str(entrance_lease.local_sdp_path)
                     source_kind = (
@@ -1029,39 +1064,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         await close_with_error("source_not_h264_rtsp")
                         return websocket
 
-                async def watch_webcodecs_client_close() -> None:
-                    try:
-                        async for message in websocket:
-                            if server_closing:
-                                # The receive iterator may end because OUR
-                                # close() woke it. Do not forge a client event.
-                                return
-                            if message.type in {
-                                WSMsgType.CLOSE,
-                                WSMsgType.CLOSED,
-                                WSMsgType.ERROR,
-                            }:
-                                break
-                            # Any post-start command is an explicit client
-                            # termination request: no additional commands.
-                            break
-                    except _WEBSOCKET_SEND_ERRORS:
-                        pass
-                    if server_closing:
-                        return
-                    # Receive-side termination, not the socket's generic
-                    # closed state, is the evidence for client_close.
-                    log_event("client_close")
-                    client_closed.set()
-                    await queue.put(("client_close", "client_close"))
-
-                # Exactly one receive-side owner is created after the initial
-                # WebCodecs command. This keeps ordinary RTSP sessions from
-                # waiting for a later send failure before noticing that the
-                # embedded viewer has left the DOM.
-                client_watch_task = self.controller.hass.async_create_task(
-                    watch_webcodecs_client_close()
-                )
+                if client_watch_task is None:
+                    client_watch_task = self.controller.hass.async_create_task(
+                        watch_webcodecs_client_close()
+                    )
                 log_event("source_resolved")
 
                 async def produce_units() -> None:
@@ -1174,16 +1180,21 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         if send_source_eof:
                             await queue.put(("eos", "source_eof"))
 
+                async def watch_attached_output() -> None:
+                    try:
+                        await entrance_lease.wait_activation()
+                    except Exception:
+                        await queue.put(("error", "attached_webcodecs_bootstrap_not_ready"))
+                        return
+                    await owner.inactive.wait()
+                    await queue.put(("error", "attached_webcodecs_transport_closed"))
+
+                if attached_webcodecs:
+                    attached_watch_task = self.controller.hass.async_create_task(
+                        watch_attached_output()
+                    )
                 source_task = self.controller.hass.async_create_task(produce_units())
-                target_session_max_seconds = (
-                    webcodecs_mod.WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS
-                    if target.kind == "entrance"
-                    else webcodecs_mod.WEBCODECS_MAX_SESSION_SECONDS
-                )
-                duration = min(
-                    target_session_max_seconds,
-                    max(0.0, float(session.expires_at) - time.time()),
-                )
+                duration = max(0.0, deadline - time.monotonic())
                 codec: str | None = None
                 sequence = 0
                 send_origin_ns: int | None = None
@@ -1192,6 +1203,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     async with asyncio.timeout(duration):
                         while not websocket.closed and not client_closed.is_set():
                             item = await queue.get()
+                            if attached_webcodecs and self.controller.attached_webcodecs_owner(
+                                event_id, check_sdp=False
+                            ) is not owner:
+                                await close_with_error("attached_webcodecs_transport_closed")
+                                break
                             if isinstance(item, tuple):
                                 kind, code = item
                                 if kind == "source_open":
@@ -1288,7 +1304,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     "entity_id": entity_id,
                                     "codec": codec,
                                     "max_unit_bytes": webcodecs_mod.WEBCODECS_MAX_UNIT_BYTES,
-                                    "session_max_seconds": target_session_max_seconds,
+                                    "session_max_seconds": max_seconds,
                                     "zero_transcode": True,
                                     "source_kind": source_kind,
                                     "comelit_entrance_open": target.kind == "entrance",
@@ -1347,9 +1363,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             # this task unwinds, and the detached release keeps running.
             if lease is not None:
                 await lease.mark_closing()
+            if attached_watch_task is not None:
+                attached_watch_task.cancel()
             teardown_children = [
                 task
-                for task in (client_watch_task, source_task)
+                for task in (client_watch_task, source_task, attached_watch_task)
                 if task is not None
             ]
             release_task: asyncio.Task[object] | None = None
@@ -1499,6 +1517,41 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         return websocket
 
 
+class HAEntranceWebCodecsView(MiniAppCameraWebCodecsView):
+    url = r"/api/comelit/entrance/{entity_id}/webcodecs"
+    name = "api:comelit:entrance_webcodecs"
+    requires_auth = True
+
+    def _require_entrance_access(
+        self, request: web.Request, entity_id: str
+    ) -> MiniAppWebCodecsTarget:
+        if request.headers.get("Origin") != f"{request.scheme}://{request.host}":
+            raise web.HTTPForbidden
+        user = request.get("hass_user")
+        if user is None or not user.permissions.check_entity(entity_id, "read"):
+            raise web.HTTPForbidden
+        try:
+            return self.controller.get_ha_entrance_target(entity_id)
+        except MiniAppOperationError:
+            raise web.HTTPNotFound from None
+
+    async def get(self, request: web.Request, entity_id: str) -> web.StreamResponse:
+        if "authSig" not in request.query or request.headers.get("Authorization"):
+            raise web.HTTPForbidden
+        target = self._require_entrance_access(request, entity_id)
+        return await self._serve_webcodecs(request, target)
+
+    async def post(self, request: web.Request, entity_id: str) -> web.Response:
+        if "authSig" in request.query:
+            raise web.HTTPForbidden
+        self._require_entrance_access(request, entity_id)
+        try:
+            result = await self.controller.async_park_webcodecs_entrance()
+        except MiniAppOperationError as exc:
+            return _json_response({"error": str(exc)}, status=HTTPStatus.CONFLICT)
+        return _json_response(result)
+
+
 class MiniAppCameraDiagnosticsView(_MiniAppView):
     url = r"/api/comelit/miniapp/camera/{entity_id}/diagnostics"
     name = "api:comelit:miniapp:camera_diagnostics"
@@ -1617,18 +1670,19 @@ class MiniAppMediaView(_MiniAppView):
 def async_register_miniapp_views(
     hass: HomeAssistant,
     controller: ComelitMiniAppController,
+    frontend_url: str,
 ) -> None:
     """Register embedded Mini App views on Home Assistant's HTTP server."""
-    hass.http.register_view(MiniAppIndexView(controller))
+    hass.http.register_view(MiniAppIndexView(controller, frontend_url))
     hass.http.register_view(MiniAppSessionView(controller))
     hass.http.register_view(MiniAppBootstrapView(controller))
     hass.http.register_view(MiniAppStateView(controller))
     hass.http.register_view(MiniAppDoorView(controller))
     hass.http.register_view(MiniAppEntranceParkView(controller))
-    hass.http.register_view(MiniAppAttachedViewerView(controller))
     hass.http.register_view(MiniAppCameraStreamView(controller))
     hass.http.register_view(MiniAppCameraMSEView(controller))
     hass.http.register_view(MiniAppCameraWebCodecsView(controller))
+    hass.http.register_view(HAEntranceWebCodecsView(controller))
     hass.http.register_view(MiniAppCameraWebRTCView(controller))
     hass.http.register_view(MiniAppCameraDiagnosticsView(controller))
     hass.http.register_view(MiniAppMediaView(controller))

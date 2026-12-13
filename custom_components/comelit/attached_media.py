@@ -296,9 +296,17 @@ class ComelitAttachedRingMediaTransport:
             self._video_recovery_shim = shim
             self._active = True
 
-    async def async_activate_miniapp_output(self) -> None:
+    async def async_activate_miniapp_output(
+        self, *, owner: NativeMediaReservation | None = None,
+        still_current: Callable[[], bool] | None = None,
+    ) -> None:
         async with self._lock:
-            if not self.active or self._video_recovery_shim is None:
+            if (
+                not self.active
+                or self._video_recovery_shim is None
+                or (owner is not None and owner is not self._owner)
+                or (still_current is not None and not still_current())
+            ):
                 raise ComelitAttachedMediaError("attached_media_not_active")
             shim = self._video_recovery_shim
         ready = await async_wait_for_udp_listener(
@@ -315,14 +323,21 @@ class ComelitAttachedRingMediaTransport:
             )
             raise ComelitAttachedMediaError("miniapp_attached_consumer_not_ready")
         async with self._lock:
-            if not self.active or self._video_recovery_shim is not shim:
+            if (
+                not self.active
+                or self._video_recovery_shim is not shim
+                or (owner is not None and owner is not self._owner)
+                or (still_current is not None and not still_current())
+            ):
                 raise ComelitAttachedMediaError("attached_media_not_active")
             await shim.async_activate_output_port(MEDIA_VIDEO_MINIAPP_RTP_PORT)
 
-    async def async_deactivate_miniapp_output(self) -> None:
+    async def async_deactivate_miniapp_output(
+        self, *, owner: NativeMediaReservation | None = None
+    ) -> None:
         async with self._lock:
             shim = self._video_recovery_shim
-            if shim is None:
+            if shim is None or (owner is not None and owner is not self._owner):
                 return
             try:
                 await shim.async_deactivate_output_port(MEDIA_VIDEO_MINIAPP_RTP_PORT)
@@ -452,6 +467,7 @@ class ComelitAttachedRingMediaSession:
     async def async_acquire(
         self, *, panel: str, reason: str, require_active: bool = False,
         owner: NativeMediaReservation | None = None,
+        still_current: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
         if panel != "entrance":
             raise ComelitAttachedMediaError("unsupported_attached_media_panel")
@@ -468,10 +484,13 @@ class ComelitAttachedRingMediaSession:
             # future call site forgets to request the explicit safety flag.
             if (require_active or reason == "miniapp_attached_view") and (
                 not self.active or not self._leases
+                or (still_current is not None and not still_current())
             ):
                 raise ComelitAttachedMediaError("attached_media_not_active")
             if self.active:
-                if owner is not None:
+                if owner is not None and (
+                    not require_active or owner is not self._transport.owner
+                ):
                     raise ComelitAttachedMediaError("attached_media_state_mismatch")
                 self._leases[reason] = self._leases.get(reason, 0) + 1
                 if reason == "miniapp_attached_view":
@@ -511,11 +530,17 @@ class ComelitAttachedRingMediaSession:
                 _LOGGER.info("miniapp_attached_lease_acquired")
             return self.status()
 
-    async def async_activate_miniapp_output(self) -> None:
-        await self._transport.async_activate_miniapp_output()
+    async def async_activate_miniapp_output(
+        self, *, owner: NativeMediaReservation, still_current: Callable[[], bool]
+    ) -> None:
+        await self._transport.async_activate_miniapp_output(
+            owner=owner, still_current=still_current
+        )
 
-    async def async_deactivate_miniapp_output(self) -> None:
-        await self._transport.async_deactivate_miniapp_output()
+    async def async_deactivate_miniapp_output(
+        self, *, owner: NativeMediaReservation
+    ) -> None:
+        await self._transport.async_deactivate_miniapp_output(owner=owner)
 
     async def async_wait_inactive(self, timeout: float) -> bool:
         """Wait for the authoritative inbound call media lifetime to end."""

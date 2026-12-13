@@ -101,6 +101,8 @@
       this._socket = null;
       this._decoder = null;
       this._running = false;
+      this._runGeneration = 0;
+      this._presentationBlocked = false;
       this._finalEmitted = false;
       this._timer = null;
       this._backlogSince = null;
@@ -183,6 +185,7 @@
       if (
         !this._embedded ||
         camera?.kind !== "intercom_entrance" ||
+        this.eventId ||
         !this._running ||
         !this.isConnected
       ) {
@@ -190,16 +193,41 @@
       }
 
       try {
+        if (!this._hass.comelitMiniApp) {
+          return await this._hass.callApi(
+            "POST", `comelit/entrance/${encodeURIComponent(this._selected)}/webcodecs`
+          );
+        }
         const response = await fetch("/api/comelit/miniapp/entrance/park", {
           method: "POST",
           headers: {"X-Comelit-MiniApp-Request": "1"},
           credentials: "same-origin",
           cache: "no-store",
         });
-        return response.ok;
+        return response.ok ? await response.json() : null;
       } catch (_) {
         return false;
       }
+    }
+
+    get liveSocket() {
+      return this._socket?.readyState === WebSocket.OPEN ? this._socket : null;
+    }
+
+    blockPresentation(blocked) {
+      this._presentationBlocked = blocked;
+      if (blocked) {
+        this._clearCanvas();
+      }
+    }
+
+    _clearCanvas() {
+      const canvas = this.shadowRoot?.querySelector("[data-canvas]");
+      canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+
+    close() {
+      this._stop("disconnect", false);
     }
 
     _maybeAutoStart() {
@@ -497,6 +525,7 @@
         this._notifyEmbeddedTerminal(reason);
         return;
       }
+      const generation = ++this._runGeneration;
       this._running = true;
       this._finalEmitted = false;
       this._terminalNotified = false;
@@ -514,11 +543,6 @@
       this._refreshCounters();
       this._setStatus("подключение");
 
-      const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-      const url = `${scheme}//${location.host}/api/comelit/miniapp/camera/${encodeURIComponent(entityId)}/webcodecs`;
-      const socket = new WebSocket(url);
-      socket.binaryType = "arraybuffer";
-      this._socket = socket;
       if (this._embedded) {
         this._timer = setTimeout(() => {
           if (this._running && !this._stats.firstDecodedAt) {
@@ -533,30 +557,66 @@
         );
       }
 
+      const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+      let socket;
+      try {
+        let path = `/api/comelit/miniapp/camera/${encodeURIComponent(entityId)}/webcodecs`;
+        if (this._selectedCamera()?.kind === "intercom_entrance" && !this._hass.comelitMiniApp) {
+          const endpoint = `/api/comelit/entrance/${encodeURIComponent(entityId)}/webcodecs`;
+          const signed = await this._hass.callWS({
+            type: "auth/sign_path", path: endpoint, expires: 10,
+          });
+          if (generation !== this._runGeneration || !this.isConnected) {
+            return;
+          }
+          path = signed.path;
+        }
+        if (this._presentationBlocked) {
+          this._stop("ws_closed", true);
+          return;
+        }
+        socket = new WebSocket(`${scheme}//${location.host}${path}`);
+      } catch (_) {
+        if (generation === this._runGeneration) {
+          this._stop("ws_error", true);
+        }
+        return;
+      }
+      socket.binaryType = "arraybuffer";
+      this._socket = socket;
       socket.onopen = () => {
+        if (socket !== this._socket) return;
+        if (this._presentationBlocked) {
+          this._stop("ws_closed", true);
+          return;
+        }
         this._stats.wsOpenAt = performance.now();
-        socket.send(JSON.stringify({type: "webcodecs", value: "h264"}));
+        const command = {type: "webcodecs", value: "h264"};
+        if (this.eventId) command.event_id = this.eventId;
+        socket.send(JSON.stringify(command));
         this._setStatus("ожидание источника");
       };
       socket.onerror = () => {
+        if (socket !== this._socket) return;
         this._stats.error = "ws_error";
         this._stop("ws_error", true);
       };
       socket.onclose = () => {
-        if (this._running) {
+        if (socket === this._socket && this._running) {
           this._stop("ws_closed", true);
         }
       };
       socket.onmessage = (event) => {
+        if (socket !== this._socket) return;
         if (typeof event.data === "string") {
-          this._handleText(event.data);
+          this._handleText(event.data, socket);
           return;
         }
         this._handleBinary(event.data);
       };
     }
 
-    async _handleText(raw) {
+    async _handleText(raw, socket) {
       let message;
       try {
         message = JSON.parse(raw);
@@ -585,6 +645,7 @@
         };
         try {
           const support = await VideoDecoder.isConfigSupported(config);
+          if (socket !== this._socket) return;
           if (!support.supported) {
             this._stats.unsupported = true;
             this._stats.error = "codec_unsupported";
@@ -592,14 +653,22 @@
             return;
           }
           this._decoder = new VideoDecoder({
-            output: (frame) => this._drawFrame(frame),
+            output: (frame) => {
+              if (socket === this._socket) {
+                this._drawFrame(frame);
+              } else {
+                frame.close();
+              }
+            },
             error: () => {
+              if (socket !== this._socket) return;
               this._stats.error = "decoder_error";
               this._stop(this._attachedTerminalReason("decoder_error"), true);
             },
           });
           this._decoder.configure(config);
         } catch (_) {
+          if (socket !== this._socket) return;
           this._stats.unsupported = true;
           this._stats.error = "codec_unsupported";
           this._stop(this._attachedTerminalReason("codec_unsupported"), true);
@@ -644,17 +713,17 @@
         return;
       }
       if (message.type === "session_closing") {
-      this._setStatus("Сессия завершается");
-      return;
-    }
-    if (message.type === "error") {
-        this._stats.error = String(message.code || "ws_error");
-        if (this._stats.error === "session_cleanup_timeout") {
-        this._stop("session_cleanup_timeout", false);
-        this._setStatus("Не удалось дождаться завершения сессии");
+        this._setStatus("Сессия завершается");
         return;
       }
-      this._stop(this._attachedTerminalReason(this._stats.error), true);
+      if (message.type === "error") {
+        this._stats.error = String(message.code || "ws_error");
+        if (this._stats.error === "session_cleanup_timeout") {
+          this._stop("session_cleanup_timeout", false);
+          this._setStatus("Не удалось дождаться завершения сессии");
+          return;
+        }
+        this._stop(this._attachedTerminalReason(this._stats.error), true);
         return;
       }
       if (message.type === "eos") {
@@ -718,11 +787,17 @@
       }
       this._pendingReceives.push(now);
       this._pendingDecodeStarts.push(now);
-      this._decoder.decode(new EncodedVideoChunk({
-        type: parsed.type,
-        timestamp: parsed.ptsValid ? parsed.pts : 0,
-        data: parsed.payload,
-      }));
+      try {
+        this._decoder.decode(new EncodedVideoChunk({
+          type: parsed.type,
+          timestamp: parsed.ptsValid ? parsed.pts : 0,
+          data: parsed.payload,
+        }));
+      } catch (_) {
+        this._stats.error = "decoder_error";
+        this._stop(this._attachedTerminalReason("decoder_error"), true);
+        return;
+      }
       this._stats.maxDecodeQueue = Math.max(
         this._stats.maxDecodeQueue,
         this._decoder.decodeQueueSize || 0,
@@ -761,7 +836,7 @@
       const context = canvas?.getContext("2d");
       const width = frame.displayWidth || frame.codedWidth || 1280;
       const height = frame.displayHeight || frame.codedHeight || 720;
-      if (canvas && context) {
+      if (canvas && context && !this._presentationBlocked) {
         if (canvas.width !== width) {
           canvas.width = width;
         }
@@ -790,11 +865,12 @@
       this._refreshCounters();
     }
 
-    async _stop(reason, emit) {
-      if (!this._running && (!emit || this._finalEmitted)) {
+    _stop(reason, emit) {
+      if (!this._running) {
         return;
       }
       this._running = false;
+      this._runGeneration += 1;
       this._stats.stopReason = reason;
       if (this._timer) {
         clearTimeout(this._timer);
@@ -807,37 +883,20 @@
       }
       const decoder = this._decoder;
       this._decoder = null;
-      if (decoder) {
-        try {
-          await decoder.flush();
-        } catch (_) {
-          // The final canary block records the stop reason.
-        }
-        try {
-          decoder.close();
-        } catch (_) {
-          // Already closed by the browser implementation.
-        }
+      if (decoder && decoder.state !== "closed") {
+        decoder.close();
       }
+      const entrance = this._selectedCamera()?.kind === "intercom_entrance";
+      if (entrance) this._clearCanvas();
       this._setStatus("остановлено");
-      if (emit) {
-        this._emitFinal(reason);
-        const selectedCamera = this._selectedCamera();
-        const entranceEmbedded = selectedCamera?.kind === "intercom_entrance";
-        const embeddedFallback =
-          this._embedded &&
-          !["manual_stop", "duration_60s"].includes(reason) &&
-          !(entranceEmbedded && reason === "duration_limit") &&
-          (
-            reason !== "source_eof" ||
-            !entranceEmbedded ||
-            this._stats.frames === 0
-          );
-        if (embeddedFallback) {
-          this._notifyEmbeddedTerminal(reason);
-        }
-      }
+      if (emit) this._emitFinal(reason);
       this._syncControls();
+      if (
+        (entrance && reason !== "disconnect") ||
+        (!entrance && emit && !["manual_stop", "duration_60s"].includes(reason))
+      ) {
+        this._notifyEmbeddedTerminal(reason);
+      }
     }
 
     _emitFinal(reason) {

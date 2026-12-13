@@ -89,7 +89,7 @@ def test_exit_error_is_normal_only_when_real_pyav_handoff_is_confirmed():
     )
 
 
-def _webcodecs_get_ast():
+def _webcodecs_handler_ast():
     tree = ast.parse(
         (ROOT / "custom_components/comelit/miniapp/views.py").read_text(
             encoding="utf-8"
@@ -102,13 +102,13 @@ def _webcodecs_get_ast():
     )
     return next(
         node for node in klass.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "get"
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_serve_webcodecs"
     )
 
 
 def test_webcodecs_summary_runs_once_even_if_teardown_is_cancelled():
     """One summary belongs to the cleanup finally, not a successful join."""
-    method = _webcodecs_get_ast()
+    method = _webcodecs_handler_ast()
     calls = [
         node for node in ast.walk(method)
         if isinstance(node, ast.Call)
@@ -135,7 +135,7 @@ def test_webcodecs_summary_runs_once_even_if_teardown_is_cancelled():
 
 def test_webcodecs_cancel_reason_is_correct_in_stream_and_teardown():
     """Exercise both production cancellation guards with actual statements."""
-    method = _webcodecs_get_ast()
+    method = _webcodecs_handler_ast()
     guards = [
         stmt
         for candidate in ast.walk(method)

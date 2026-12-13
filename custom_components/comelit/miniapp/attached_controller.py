@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -47,19 +48,17 @@ def _consume_activation_result(task: asyncio.Task[None]) -> None:
 
 @dataclass(slots=True)
 class MiniAppAttachedWebCodecsEntranceLease:
-    """Own one direct PyAV consumer of the attached Mini App RTP sink.
-
-    Unlike the HLS attached-viewer resource, this lease deliberately does not
-    create or start a Home Assistant Stream on the Mini App SDP.  The output
-    activation task waits for PyAV to bind the UDP port, then the existing
-    attached-media transport replays the cached SPS/PPS/IDR bootstrap and
-    enables live RTP fan-out.
-    """
+    """Keep the native owner and the direct PyAV sink together through teardown."""
 
     session: Any
+    native_owner: Any
     local_sdp_path: Path
     activation_task: asyncio.Task[None]
     released: bool = False
+
+    @property
+    def call_handoff(self) -> bool:
+        return bool(self.native_owner.call_handoff)
 
     async def wait_activation(self) -> None:
         """Wait until consumer readiness and RTP output activation complete."""
@@ -81,100 +80,92 @@ class MiniAppAttachedWebCodecsEntranceLease:
             pass
 
         try:
-            await self.session.async_deactivate_miniapp_output()
+            await self.session.async_deactivate_miniapp_output(owner=self.native_owner)
         finally:
-            await self.session.async_release(reason=_MINIAPP_ATTACHED_VIEW_REASON)
+            await self.session.async_release(
+                reason=_MINIAPP_ATTACHED_VIEW_REASON, owner=self.native_owner
+            )
 
 
 class ComelitMiniAppController(_BaseComelitMiniAppController):
-    """Mini App controller with direct attached-WebCodecs UDP ownership.
+    """Join the Ring owner's SDP directly when the call can deliver video."""
 
-    HLS keeps the existing ref-counted HA Stream resource.  Attached WebCodecs
-    instead owns only the attached-session lease and reads the Mini App SDP
-    directly with PyAV, so HA Stream and PyAV never bind UDP 18099 together.
-    """
-
-    async def attached_webcodecs_entrance_ready(self) -> bool:
-        # A running HLS consumer already owns the Mini App UDP sink.  Do not
-        # select direct WebCodecs until that resource has been released.
-        if self._miniapp_attached_resource is not None:
-            return False
-        return await super().attached_webcodecs_entrance_ready()
+    def attached_webcodecs_owner(self, event_id: str, *, check_sdp: bool = True) -> Any:
+        session, runtime, coordinator = self._miniapp_attached_runtime()
+        if session is None or runtime is None or coordinator is None or not session.active:
+            return None
+        owner = session.owner
+        transport = session._transport
+        if (
+            owner is None
+            or owner is not runtime.attached_media_owner
+            or coordinator.active_event_id != event_id
+            or (check_sdp and (
+                not transport.miniapp_local_sdp_ready or not transport.miniapp_local_sdp_path
+            ))
+        ):
+            return None
+        call = runtime.call_status()
+        if (
+            call["state"] == "ringing"
+            and call["panel"] == "entrance"
+            and call["event_id"] == event_id
+            and call["media_attached"] is True
+        ):
+            return owner
+        return None
 
     async def acquire_attached_webcodecs_entrance(
         self,
         target: MiniAppWebCodecsTarget,
+        event_id: str,
+        owner: Any,
+        client_current: Callable[[], bool],
     ) -> MiniAppAttachedWebCodecsEntranceLease:
         if target.kind != "entrance":
             raise MiniAppOperationError("invalid_webcodecs_target")
 
-        async with self._attached_viewer_lock:
-            if self._miniapp_attached_resource is not None:
-                raise MiniAppOperationError("attached_webcodecs_session_limit")
+        def still_current() -> bool:
+            return (
+                owner is not None
+                and client_current()
+                and self.attached_webcodecs_owner(event_id) is owner
+            )
 
-            session, _provider = self._miniapp_attached_runtime()
-            if not getattr(session, "active", False):
+        async with self._attached_webcodecs_lock:
+            if not still_current():
                 raise MiniAppOperationError("attached_webcodecs_bootstrap_not_ready")
-
-            lease_acquired = False
+            session, _, _ = self._miniapp_attached_runtime()
             try:
                 await session.async_acquire(
                     panel="entrance",
                     reason=_MINIAPP_ATTACHED_VIEW_REASON,
                     require_active=True,
+                    owner=owner,
+                    still_current=still_current,
                 )
-                lease_acquired = True
-
-                # Read the already-generated Mini App SDP directly from the
-                # attached transport.  Do not call provider.async_get_stream(),
-                # Stream.add_provider(), or Stream.start(): those operations
-                # would bind the same UDP port before PyAV and reproduce the
-                # b4 source_open_failed collision.
-                transport = getattr(session, "_transport", None)
-                source_path = getattr(transport, "miniapp_local_sdp_path", None)
-                source_ready = bool(
-                    getattr(transport, "miniapp_local_sdp_ready", False)
-                )
-                if not source_ready or source_path is None:
-                    raise MiniAppOperationError(
-                        "attached_webcodecs_bootstrap_not_ready"
-                    )
-
-                path = Path(source_path)
-
-                # Start activation concurrently.  The transport's existing
-                # readiness gate waits until PyAV has bound UDP 18099 before it
-                # replays bootstrap packets and enables live output.
+            except ComelitAttachedMediaError as exc:
+                raise MiniAppOperationError(
+                    "attached_webcodecs_bootstrap_not_ready"
+                ) from exc
+            try:
+                if not still_current():
+                    raise MiniAppOperationError("attached_webcodecs_bootstrap_not_ready")
+                path = Path(session._transport.miniapp_local_sdp_path)
                 activation_task = self.hass.async_create_task(
-                    session.async_activate_miniapp_output()
+                    session.async_activate_miniapp_output(
+                        owner=owner, still_current=still_current
+                    )
                 )
-                set_name = getattr(activation_task, "set_name", None)
-                if callable(set_name):
-                    set_name("Comelit attached WebCodecs output activation")
                 activation_task.add_done_callback(_consume_activation_result)
-
                 return MiniAppAttachedWebCodecsEntranceLease(
                     session=session,
+                    native_owner=owner,
                     local_sdp_path=path,
                     activation_task=activation_task,
                 )
-            except MiniAppOperationError:
-                if lease_acquired:
-                    await session.async_release(reason=_MINIAPP_ATTACHED_VIEW_REASON)
+            except (asyncio.CancelledError, Exception):
+                await session.async_release(
+                    reason=_MINIAPP_ATTACHED_VIEW_REASON, owner=owner
+                )
                 raise
-            except ComelitAttachedMediaError as exc:
-                if lease_acquired:
-                    await session.async_release(reason=_MINIAPP_ATTACHED_VIEW_REASON)
-                code = str(exc)
-                if code in {
-                    "miniapp_attached_consumer_not_ready",
-                    "attached_media_not_active",
-                }:
-                    raise MiniAppOperationError(
-                        "attached_webcodecs_bootstrap_not_ready"
-                    ) from exc
-                raise MiniAppOperationError("attached_webcodecs_source_failed") from exc
-            except Exception as exc:
-                if lease_acquired:
-                    await session.async_release(reason=_MINIAPP_ATTACHED_VIEW_REASON)
-                raise MiniAppOperationError("attached_webcodecs_source_failed") from exc

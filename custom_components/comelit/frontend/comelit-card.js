@@ -63,10 +63,17 @@ class ComelitCard extends HTMLElement {
     this._webcodecsViewerElement = undefined;
     this._intercomViewerGeneration = 0;
     this._intercomViewerElement = undefined;
-    this._intercomViewerOpen = false;
-    this._intercomViewerMode = "webcodecs";
-    this._intercomViewerFallbackReason = undefined;
-    this._intercomEndedReason = undefined;
+    this._entranceIntent = undefined;
+    this._entranceParkUntil = 0;
+    this._entranceResumeGeneration = 0;
+    this._entranceBlocked = false;
+    this._entranceResuming = false;
+    this._onEntranceVisibility = () => {
+      if (document.hidden) this._pauseEntrance();
+      else this._resumeEntrance();
+    };
+    this._onEntrancePageHide = () => this._pauseEntrance();
+    this._onEntrancePageShow = () => this._resumeEntrance();
     this._selectedIntercomPanel = "entrance";
     this._doorActionInFlight = new Set();
     this._doorActionMessage = undefined;
@@ -85,6 +92,24 @@ class ComelitCard extends HTMLElement {
     };
   }
 
+  connectedCallback() {
+    document.addEventListener("visibilitychange", this._onEntranceVisibility);
+    window.addEventListener("pagehide", this._onEntrancePageHide);
+    window.addEventListener("pageshow", this._onEntrancePageShow);
+  }
+
+  disconnectedCallback() {
+    document.removeEventListener("visibilitychange", this._onEntranceVisibility);
+    window.removeEventListener("pagehide", this._onEntrancePageHide);
+    window.removeEventListener("pageshow", this._onEntrancePageShow);
+    this.endEntranceViewing();
+    this._entranceParkUntil = 0;
+  }
+
+  get _intercomViewerOpen() {
+    return Boolean(this._entranceIntent);
+  }
+
   setConfig(config) {
     if (!config || typeof config !== "object") {
       throw new Error("Comelit card configuration is required");
@@ -95,8 +120,6 @@ class ComelitCard extends HTMLElement {
         ? config.default_tab
         : "intercom";
     const webcodecsEnabled = config.webcodecs?.enabled === true;
-    const webcodecsIntercomPrimary =
-      config.webcodecs?.intercom_primary === true;
     const webcodecsSurveillancePrimary =
       config.webcodecs?.surveillance_primary === true;
 
@@ -105,7 +128,6 @@ class ComelitCard extends HTMLElement {
       webcodecs: {
         ...(config.webcodecs || {}),
         enabled: webcodecsEnabled,
-        intercom_primary: webcodecsIntercomPrimary,
         surveillance_primary: webcodecsSurveillancePrimary,
       },
       surveillance: {
@@ -124,9 +146,8 @@ class ComelitCard extends HTMLElement {
     this._selectedCamera = undefined;
     this._surveillanceViewerMode = "webcodecs";
     this._surveillanceViewerFallbackReason = undefined;
-    this._intercomViewerMode = "webcodecs";
-    this._intercomViewerFallbackReason = undefined;
-    this._intercomEndedReason = undefined;
+    this.endEntranceViewing();
+    this._entranceParkUntil = 0;
     this._forceFullRender = true;
     this._render();
   }
@@ -230,6 +251,8 @@ class ComelitCard extends HTMLElement {
   }
 
   _surveillanceEntities() {
+    // Resolve registry identity before an explicit include can create a player.
+    if (!this._registryLoaded) return [];
     const surveillance = this._config.surveillance || {};
     const labelId = this._resolveLabelId();
     const include = surveillance.include || [];
@@ -290,32 +313,11 @@ class ComelitCard extends HTMLElement {
   }
 
   _webcodecsEntities() {
-    const result = [...this._surveillanceEntities()];
-    const model = this._intercomModel();
-    const entry = model.entranceCamera.entry;
-    if (entry?.entity_id) {
-      const state = model.entranceCamera.state;
-      result.unshift({
-        entityId: entry.entity_id,
-        name:
-          state?.attributes?.friendly_name ||
-          entry.name ||
-          entry.original_name ||
-          "Камера подъезда",
-        state: state?.state || "unavailable",
-        available: Boolean(state) && state.state !== "unavailable",
-        kind: "intercom_entrance",
-      });
-    }
-    return result;
+    return this._surveillanceEntities();
   }
 
   _webcodecsEnabled() {
     return this._config.webcodecs?.enabled === true;
-  }
-
-  _webcodecsIntercomPrimary() {
-    return this._config.webcodecs?.intercom_primary === true;
   }
 
   _webcodecsSurveillancePrimary() {
@@ -391,10 +393,8 @@ class ComelitCard extends HTMLElement {
     this._activeTab = "intercom";
     // A new authoritative Ring ends the previous viewing intent, even on
     // the same panel. Do not mount HLS or another viewer automatically.
-    this._intercomViewerOpen = false;
-    this._intercomViewerMode = "webcodecs";
-    this._intercomViewerFallbackReason = undefined;
-    this._intercomEndedReason = undefined;
+    this.endEntranceViewing();
+    this._entranceParkUntil = 0;
     this._forceFullRender = true;
     if (call.panel === "entrance" || call.panel === "gate") {
       this._selectedIntercomPanel = call.panel;
@@ -410,8 +410,6 @@ class ComelitCard extends HTMLElement {
       this._activeTab === "intercom" &&
       this._intercomViewerOpen &&
       this._selectedIntercomPanel === "entrance" &&
-      this._intercomViewerMode === "webcodecs" &&
-      this._webcodecsIntercomPrimary() &&
       viewer?.tagName?.toLowerCase() === "miniapp-webcodecs-viewer" &&
       viewer.isConnected &&
       target?.contains(viewer)
@@ -457,9 +455,6 @@ class ComelitCard extends HTMLElement {
     this._viewerGeneration += 1;
     this._viewerElement = undefined;
     this._webcodecsViewerElement = undefined;
-    this._intercomViewerGeneration += 1;
-    this._intercomViewerElement = undefined;
-
     const cameras = this._hass ? this._surveillanceEntities() : [];
     if (
       this._selectedCamera &&
@@ -781,7 +776,8 @@ class ComelitCard extends HTMLElement {
 
     if (
       this._selectedIntercomPanel === "entrance" &&
-      this._intercomViewerOpen
+      this._entranceIntent &&
+      !this._intercomViewerElement
     ) {
       this._mountIntercomViewer();
     }
@@ -805,7 +801,9 @@ class ComelitCard extends HTMLElement {
     if (this._viewerElement) {
       this._viewerElement.hass = this._hass;
     }
-    if (this._intercomViewerElement) {
+    if (this._entranceIntent && !this._entranceIntentMatches()) {
+      this.endEntranceViewing("Видео вызова завершено.");
+    } else if (this._intercomViewerElement) {
       this._intercomViewerElement.hass = this._hass;
     }
     if (this._webcodecsViewerElement) {
@@ -875,11 +873,7 @@ class ComelitCard extends HTMLElement {
       cameraToggle.textContent =
         channelLabel !== null
           ? channelLabel
-          : this._intercomViewerMode === "ended"
-            ? "Открыть камеру заново"
-            : this._intercomViewerOpen
-              ? "Скрыть камеру"
-              : "Показать камеру";
+          : this._intercomViewerOpen ? "Скрыть камеру" : "Показать камеру";
     }
   }
 
@@ -975,9 +969,15 @@ class ComelitCard extends HTMLElement {
 
   _intercomChannelBusy(model) {
     const camera = this._cameraPresentation(model);
-    const ownsViewer =
-      this._intercomViewerMode !== "ended" && this._intercomViewerOpen;
-    return !["idle", "attached"].includes(camera.channelState) && !ownsViewer;
+    const call = model.callState?.state;
+    const canJoinPark =
+      Date.now() < this._entranceParkUntil &&
+      camera.channelPhase === "active" &&
+      call?.state === "idle" && call.attributes?.media_attached === false;
+    return !this._intercomViewerOpen && (
+      Boolean(this._intercomViewerElement) ||
+      (!["idle", "attached"].includes(camera.channelState) && !canJoinPark)
+    );
   }
 
   _intercomChannelBusyLabel(model) {
@@ -1105,18 +1105,12 @@ class ComelitCard extends HTMLElement {
             >${
               intercomChannelLabel !== null
                 ? intercomChannelLabel
-                : this._intercomViewerMode === "ended"
-                  ? "Открыть камеру заново"
-                  : this._intercomViewerOpen
-                    ? "Скрыть камеру"
-                    : "Показать камеру"
+                : this._intercomViewerOpen ? "Скрыть камеру" : "Показать камеру"
             }</button>
           </div>
           ${camera.available
-            ? this._intercomViewerOpen
-              ? '<div id="intercom-viewer"></div>'
-              : '<div class="notice compact">Видео запускается только после нажатия «Показать камеру».</div>'
-            : '<div class="notice compact">Камера подъезда сейчас недоступна.</div>'}
+            ? '<div id="intercom-viewer"></div>'
+            : '<div id="intercom-viewer" class="notice compact">Камера подъезда сейчас недоступна.</div>'}
         </div>
       `
       : `
@@ -1239,10 +1233,7 @@ class ComelitCard extends HTMLElement {
           return;
         }
         if (panel !== this._selectedIntercomPanel) {
-          this._intercomViewerOpen = false;
-          this._intercomViewerMode = "webcodecs";
-          this._intercomViewerFallbackReason = undefined;
-          this._intercomEndedReason = undefined;
+          this.endEntranceViewing();
         }
         this._selectedIntercomPanel = panel;
         this._doorActionMessage = undefined;
@@ -1257,31 +1248,27 @@ class ComelitCard extends HTMLElement {
       cameraToggle.addEventListener("click", () => {
         const model = this._intercomModel();
         const camera = this._cameraPresentation(model);
-        if (!camera.available || this._selectedIntercomPanel !== "entrance") {
-          return;
+        if (this._intercomViewerOpen) {
+          this.endEntranceViewing();
+        } else if (
+          camera.available &&
+          this._activeTab === "intercom" &&
+          this._selectedIntercomPanel === "entrance" &&
+          !document.hidden &&
+          !this._intercomChannelBusy(model)
+        ) {
+          const call = this._callPresentation();
+          this._entranceIntent = {
+            entityId: camera.entityId,
+            eventId: camera.channelState === "attached" ? call.eventId : null,
+            callState: call.state,
+            callEventId: call.eventId,
+            generation: ++this._intercomViewerGeneration,
+          };
+          this._entranceParkUntil = 0;
+          this._mountIntercomViewer();
         }
-        if (this._intercomChannelBusy(model)) {
-          // The upstream owner has not confirmed its release yet.  Never start
-          // a second session and never guess a delay: the button re-arms from
-          // the media manager's own state.
-          return;
-        }
-        if (this._intercomViewerMode === "ended") {
-          // One explicit click re-opens the camera after a call hand-off.
-          this._intercomViewerMode = "webcodecs";
-          this._intercomViewerFallbackReason = undefined;
-          this._intercomEndedReason = undefined;
-          this._intercomViewerOpen = true;
-          this._render();
-          return;
-        }
-        if (!this._intercomViewerOpen) {
-          this._intercomViewerMode = "webcodecs";
-          this._intercomViewerFallbackReason = undefined;
-          this._intercomEndedReason = undefined;
-        }
-        this._intercomViewerOpen = !this._intercomViewerOpen;
-        this._render();
+        this._updateDynamicState();
       });
     }
 
@@ -1292,38 +1279,31 @@ class ComelitCard extends HTMLElement {
     }
   }
 
-  async _parkAndDisconnectIntercomViewer() {
-    if (
-      !this._intercomViewerOpen ||
-      this._selectedIntercomPanel !== "entrance" ||
-      !this._intercomViewerElement
-    ) {
+  _leaveEntrance() {
+    const intent = this._entranceIntent;
+    const viewer = this._intercomViewerElement;
+    if (!intent || intent.eventId || !viewer?.liveSocket) {
+      this.endEntranceViewing();
       return;
     }
-
-    const viewer = this._intercomViewerElement;
-    if (
-      this._intercomViewerMode === "webcodecs" &&
-      viewer.tagName?.toLowerCase() === "miniapp-webcodecs-viewer" &&
-      typeof viewer.parkEntrance === "function"
-    ) {
-      // Acquire the bounded server-side warm lease before removing the viewer
-      // from the DOM. If parking fails we still disconnect: the existing WSS
-      // lease then tears the Comelit media session down normally, so return to
-      // Entrance is merely cold rather than leaving two browser video streams.
-      try {
-        await viewer.parkEntrance();
-      } catch (_) {
-        // Best-effort UX optimization only; normal teardown remains safe.
+    const socket = viewer.liveSocket;
+    // Keep the WSS lease until the preview park request settles.
+    viewer.blockPresentation(true);
+    this._entranceIntent = undefined;
+    const generation = ++this._intercomViewerGeneration;
+    viewer.parkEntrance().then((park) => {
+      if (
+        generation !== this._intercomViewerGeneration ||
+        viewer !== this._intercomViewerElement
+      ) {
+        return;
       }
-    }
-
-    this._intercomViewerGeneration += 1;
-    this._intercomViewerElement = undefined;
-    const target = this.shadowRoot.querySelector("#intercom-viewer");
-    if (target) {
-      target.replaceChildren();
-    }
+      if (socket === viewer.liveSocket && park?.parked === true) {
+        this._entranceParkUntil = Date.now() + park.timeout_seconds * 1000;
+      }
+      this.endEntranceViewing();
+      this._updateDynamicState();
+    });
   }
 
   async _setActiveTab(nextTab) {
@@ -1339,7 +1319,7 @@ class ComelitCard extends HTMLElement {
     }
 
     if (this._activeTab === "intercom" && nextTab !== "intercom") {
-      await this._parkAndDisconnectIntercomViewer();
+      this._leaveEntrance();
     }
 
     this._activeTab = nextTab;
@@ -1367,15 +1347,6 @@ class ComelitCard extends HTMLElement {
       const target = this.shadowRoot.querySelector("#viewer");
       if (target) {
         target.replaceChildren();
-      }
-
-      if (
-        nextTab === "intercom" &&
-        this._intercomViewerOpen &&
-        this._selectedIntercomPanel === "entrance" &&
-        !this._intercomViewerElement
-      ) {
-        this._mountIntercomViewer();
       }
     }
 
@@ -1469,242 +1440,137 @@ class ComelitCard extends HTMLElement {
     }
   }
 
+  endEntranceViewing(message) {
+    this._intercomViewerGeneration += 1;
+    this._entranceResumeGeneration += 1;
+    this._entranceIntent = undefined;
+    this._entranceBlocked = false;
+    this._entranceResuming = false;
+    const viewer = this._intercomViewerElement;
+    this._intercomViewerElement = undefined;
+    const target = this.shadowRoot?.querySelector("#intercom-viewer");
+    target?.replaceChildren();
+    viewer?.close?.();
+    viewer?.blockPresentation?.(true);
+    if (target && message) target.textContent = message;
+  }
+
+  _entranceIntentMatches(state = this._intercomModel().callState.state) {
+    const intent = this._entranceIntent;
+    const camera = this._intercomModel().entranceCamera;
+    if (
+      !intent ||
+      intent.generation !== this._intercomViewerGeneration ||
+      this._activeTab !== "intercom" ||
+      this._selectedIntercomPanel !== "entrance" ||
+      camera.entry?.entity_id !== intent.entityId ||
+      !camera.state || camera.state.state === "unavailable"
+    ) {
+      return false;
+    }
+    const attrs = state?.attributes;
+    if (!intent.eventId) {
+      return state?.state === intent.callState && attrs?.media_attached === false &&
+        (attrs.event_id || null) === intent.callEventId;
+    }
+    return state?.state === "ringing" && attrs?.panel === "entrance" &&
+      attrs.event_id === intent.eventId && attrs.media_attached === true;
+  }
+
+  _pauseEntrance() {
+    if (!this._entranceIntent) return;
+    this._entranceResumeGeneration += 1;
+    this._entranceBlocked = true;
+    this._entranceResuming = false;
+    this._intercomViewerElement?.blockPresentation(true);
+  }
+
+  async _resumeEntrance() {
+    if (document.hidden || !this._entranceBlocked || this._entranceResuming) return;
+    this._entranceResuming = true;
+    const generation = this._entranceResumeGeneration;
+    const intent = this._entranceIntent;
+    const viewer = this._intercomViewerElement;
+    const socket = viewer?.liveSocket;
+    const entityId = this._intercomModel().callState.entry?.entity_id;
+    let state;
+    try {
+      if (entityId) {
+        const hass = this._hass;
+        state = hass.readComelitCallState
+          ? await hass.readComelitCallState(entityId)
+          : await hass.callApi("GET", `states/${encodeURIComponent(entityId)}`);
+      }
+    } catch (_) {
+      // The frame stays blank unless a fresh read confirms this intent.
+    }
+    if (
+      generation !== this._entranceResumeGeneration ||
+      intent !== this._entranceIntent ||
+      viewer !== this._intercomViewerElement
+    ) return;
+    this._entranceResuming = false;
+    if (!state || !socket || viewer.liveSocket !== socket || !this._entranceIntentMatches(state)) {
+      this.endEntranceViewing("Видео недоступно.");
+      this._updateDynamicState();
+      return;
+    }
+    this._entranceBlocked = false;
+    viewer.blockPresentation(false);
+  }
+
+  async _loadEntranceWebCodecs() {
+    if (!customElements.get("miniapp-webcodecs-viewer")) {
+      await import("./miniapp/webcodecs.js");
+    }
+  }
+
   async _mountIntercomViewer() {
     const target = this.shadowRoot?.querySelector("#intercom-viewer");
-    if (
-      !target ||
-      !this._hass ||
-      !this._intercomViewerOpen ||
-      this._selectedIntercomPanel !== "entrance"
-    ) {
-      return;
-    }
+    const intent = this._entranceIntent;
+    if (!target || !this._entranceIntentMatches()) return;
 
-    if (this._intercomViewerMode === "ended") {
-      // The previous session ended on a call hand-off or because the media
-      // channel was still owned. Keep that state until the user explicitly
-      // opens the camera again.
-      if (!target.querySelector("[data-call-handoff]")) {
-        target.innerHTML = this._intercomEndedNotice();
-      }
-      return;
-    }
-
-    const model = this._intercomModel();
-    const camera = this._cameraPresentation(model);
-    if (!camera.entityId || !camera.available) {
-      target.innerHTML = '<div class="notice compact">Камера подъезда недоступна.</div>';
-      return;
-    }
-
-    const generation = ++this._intercomViewerGeneration;
-    target.innerHTML = '<div class="notice compact">Подключение камеры подъезда…</div>';
-
-    if (
-      this._webcodecsIntercomPrimary() &&
-      this._intercomViewerMode !== "legacy" &&
-      customElements.get("miniapp-webcodecs-viewer")
-    ) {
-      this._mountIntercomWebCodecsViewer(target, camera, generation);
-      return;
-    }
-
-    await this._mountLegacyIntercomViewer(target, camera, generation);
-  }
-
-  _mountIntercomWebCodecsViewer(target, camera, generation) {
-    const viewer = document.createElement("miniapp-webcodecs-viewer");
-    viewer.embedded = true;
-    viewer.cameras = [{
-      entityId: camera.entityId,
-      name: "Камера подъезда",
-      available: camera.available,
-      kind: "intercom_entrance",
-    }];
-    viewer.hass = this._hass;
-    viewer.autoStart = true;
-    viewer.addEventListener("comelit-webcodecs-terminal", (event) => {
-      if (
-        generation !== this._intercomViewerGeneration ||
-        !this._intercomViewerOpen ||
-        this._selectedIntercomPanel !== "entrance"
-      ) {
-        return;
-      }
-      this._intercomViewerFallbackReason =
-        String(event?.detail?.reason || "webcodecs_error");
-      if (this._intercomViewerFallbackReason === "call_handoff") {
-        this._showIntercomCallHandoff(generation);
-        return;
-      }
-      if (this._intercomViewerFallbackReason === "intercom_media_busy") {
-        // The channel was still owned when the reopen started. Never fall back
-        // to HLS here: that would open a second consumer on the same upstream.
-        this._showIntercomChannelBusy(generation);
-        return;
-      }
-      if (
-        this._intercomViewerFallbackReason ===
-        "attached_webcodecs_transport_closed"
-      ) {
-        return;
-      }
-      this._showIntercomLegacyFallback(generation);
-    });
-
-    if (
-      generation !== this._intercomViewerGeneration ||
-      !this._intercomViewerOpen ||
-      this._selectedIntercomPanel !== "entrance"
-    ) {
-      return;
-    }
-
-    this._intercomViewerElement = viewer;
-    target.replaceChildren(viewer);
-  }
-
-  _intercomEndedNotice() {
-    if (this._intercomEndedReason === "intercom_media_busy") {
-      return `
-        <div class="notice compact" data-call-handoff data-ended-reason="intercom_media_busy">
-          Канал камеры ещё освобождается. Открытие станет доступно после подтверждённого освобождения.
-        </div>
-      `;
-    }
-    return `
-      <div class="notice compact" data-call-handoff data-ended-reason="call_handoff">
-        Просмотр завершён из-за входящего вызова.
-      </div>
-    `;
-  }
-
-  _showIntercomCallHandoff(generation) {
-    if (
-      generation !== this._intercomViewerGeneration ||
-      !this._intercomViewerOpen ||
-      this._selectedIntercomPanel !== "entrance"
-    ) {
-      return;
-    }
-    const currentTarget = this.shadowRoot?.querySelector("#intercom-viewer");
-    if (!currentTarget) {
-      return;
-    }
-    // The native handoff ended the old source. Close the old viewing intent
-    // even if the authoritative Ring state update has not arrived yet.
-    this._intercomViewerOpen = false;
-    this._intercomViewerMode = "webcodecs";
-    this._intercomViewerFallbackReason = undefined;
-    this._intercomEndedReason = undefined;
-    this._forceFullRender = true;
-    this._render();
-  }
-
-  _showIntercomChannelBusy(generation) {
-    if (
-      generation !== this._intercomViewerGeneration ||
-      !this._intercomViewerOpen ||
-      this._selectedIntercomPanel !== "entrance"
-    ) {
-      return;
-    }
-    const currentTarget = this.shadowRoot?.querySelector("#intercom-viewer");
-    if (!currentTarget) {
-      return;
-    }
-    // The reopen raced the previous teardown. Stay ended and explain it; the
-    // legacy HLS fallback would start a second consumer of the same channel.
-    this._intercomViewerMode = "ended";
-    this._intercomEndedReason = "intercom_media_busy";
-    this._intercomViewerElement = undefined;
-    currentTarget.innerHTML = this._intercomEndedNotice();
-  }
-
-  _showIntercomLegacyFallback(generation) {
-    if (
-      generation !== this._intercomViewerGeneration ||
-      !this._intercomViewerOpen ||
-      this._selectedIntercomPanel !== "entrance"
-    ) {
-      return;
-    }
-    const currentTarget = this.shadowRoot?.querySelector("#intercom-viewer");
-    if (!currentTarget) {
-      return;
-    }
-
-    const reason = String(
-      this._intercomViewerFallbackReason || "webcodecs_error",
-    );
-    this._intercomViewerMode = "legacy";
-    this._intercomViewerElement = undefined;
-    currentTarget.innerHTML = `
-      <div class="notice compact">
-        WebCodecs недоступен (${escapeHtml(reason)}).
-        Переключение на резервный HLS…
-      </div>
-    `;
-
-    // Replacing the embedded viewer disconnects it first, which closes the WSS
-    // client. The Mini App HLS endpoint then waits for the server-side
-    // miniapp_webcodecs lease cleanup before it may create an HLS session.
-    queueMicrotask(() => {
-      if (
-        generation !== this._intercomViewerGeneration ||
-        !this._intercomViewerOpen ||
-        this._selectedIntercomPanel !== "entrance" ||
-        this._intercomViewerMode !== "legacy"
-      ) {
-        return;
-      }
-      this._intercomViewerFallbackReason = undefined;
-      this._intercomEndedReason = undefined;
-      this._mountIntercomViewer();
-    });
-  }
-
-  async _mountLegacyIntercomViewer(target, camera, generation) {
+    target.textContent = "Подключение камеры подъезда…";
     try {
-      if (typeof window.loadCardHelpers !== "function") {
-        throw new Error("loadCardHelpers unavailable");
-      }
-
-      const helpers = await window.loadCardHelpers();
-      const viewer = await helpers.createCardElement({
-        type: "picture-entity",
-        entity: camera.entityId,
-        camera_view: "live",
-        show_name: false,
-        show_state: false,
-      });
-
+      await this._loadEntranceWebCodecs();
       if (
-        generation !== this._intercomViewerGeneration ||
-        !this._intercomViewerOpen ||
-        this._selectedIntercomPanel !== "entrance"
-      ) {
+        intent !== this._entranceIntent ||
+        !this._entranceIntentMatches() ||
+        this._intercomViewerElement ||
+        target !== this.shadowRoot.querySelector("#intercom-viewer")
+      ) return;
+      if (this._entranceBlocked || document.hidden) {
+        this.endEntranceViewing();
+        this._updateDynamicState();
         return;
       }
-
+      const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.embedded = true;
+      viewer.eventId = intent.eventId;
+      viewer.cameras = [{
+        entityId: intent.entityId,
+        name: "Камера подъезда",
+        available: true,
+        kind: "intercom_entrance",
+      }];
       viewer.hass = this._hass;
+      viewer.autoStart = true;
+      viewer.addEventListener("comelit-webcodecs-terminal", (event) => {
+        if (this._intercomViewerElement !== viewer) return;
+        // A terminal for a preview being parked still invalidates its reply.
+        if (this._entranceIntent && intent !== this._entranceIntent) return;
+        const reason = event.detail?.reason;
+        this.endEntranceViewing(reason === "call_handoff"
+          ? "Просмотр завершён из-за входящего вызова."
+          : "Видео подъезда недоступно.");
+        this._updateDynamicState();
+      });
       this._intercomViewerElement = viewer;
-      const currentTarget = this.shadowRoot?.querySelector("#intercom-viewer");
-      if (currentTarget) {
-        currentTarget.replaceChildren(viewer);
-      }
-    } catch (error) {
-      if (generation !== this._intercomViewerGeneration) {
-        return;
-      }
-      const currentTarget = this.shadowRoot?.querySelector("#intercom-viewer");
-      if (currentTarget) {
-        currentTarget.innerHTML = `
-          <div class="notice compact error">
-            Не удалось открыть камеру подъезда:
-            ${escapeHtml(error instanceof Error ? error.message : error)}
-          </div>
-        `;
+      target.replaceChildren(viewer);
+    } catch (_) {
+      if (intent === this._entranceIntent) {
+        this.endEntranceViewing("Видео подъезда недоступно.");
+        this._updateDynamicState();
       }
     }
   }

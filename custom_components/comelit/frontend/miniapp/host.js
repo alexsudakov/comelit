@@ -13,6 +13,7 @@
   let actionNonce = null;
   let refreshTimer = null;
   let refreshInFlight = false;
+  let stateReadGeneration = 0;
   const MAX_DIAGNOSTICS_COUNTERS = 16;
   const MSE_NEGOTIATION_TIMEOUT_MS = 8000;
   const MSE_FIRST_CHUNK_TIMEOUT_MS = 8000;
@@ -64,8 +65,6 @@
     "live_latency_s",
     "fatal",
   ];
-  const ATTACHED_VIEWER_HEARTBEAT_MS = 5000;
-  const ATTACHED_VIEWER_ENDPOINT = "/api/comelit/miniapp/attached-viewer";
 
   // The shared comelit-card mounts this viewer inside its Shadow DOM.
   // Page-level styles.css cannot style descendants across that boundary.
@@ -178,10 +177,6 @@
       this._failed = false;
       this._requestGeneration = 0;
       this._diagnostics = null;
-      this._attachedViewerId = null;
-      this._attachedViewerOpen = false;
-      this._attachedViewerHeartbeatTimer = null;
-      this._attachedViewerPagehideHandler = null;
     }
 
     setConfig(config) {
@@ -205,7 +200,6 @@
         this._reportDiagnostics("mse_fallback", {reason: "navigate"});
       }
       this._requestGeneration += 1;
-      this._closeAttachedViewerLease(true);
       this._destroyPlayback();
       this._video = null;
       this._labelElement = null;
@@ -305,7 +299,6 @@
 
     _destroyPlayback() {
       this._playbackMode = null;
-      this._closeAttachedViewerLease(false);
       this._destroyMSE();
       this._destroyWebRTC();
 
@@ -319,97 +312,6 @@
         this._video.removeAttribute("src");
         this._video.load();
       }
-    }
-
-    _ensureAttachedViewerId() {
-      if (this._attachedViewerId) {
-        return this._attachedViewerId;
-      }
-      const random = new Uint32Array(4);
-      if (window.crypto?.getRandomValues) {
-        window.crypto.getRandomValues(random);
-        this._attachedViewerId = Array.from(random, (value) =>
-          value.toString(36),
-        ).join("");
-      } else {
-        this._attachedViewerId =
-          String(Date.now()) + Math.random().toString(36).slice(2);
-      }
-      return this._attachedViewerId;
-    }
-
-    _sendAttachedViewerEvent(action, keepalive = false) {
-      const viewerId = this._ensureAttachedViewerId();
-      const body = JSON.stringify({
-        action,
-        viewer_id: viewerId,
-      });
-      return fetch(ATTACHED_VIEWER_ENDPOINT, {
-        method: "POST",
-        credentials: "same-origin",
-        keepalive,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Comelit-MiniApp-Request": "1",
-        },
-        body,
-      }).catch(() => {});
-    }
-
-    async _startAttachedViewerLease(generation) {
-      if (this._attachedViewerOpen) {
-        return true;
-      }
-      this._attachedViewerOpen = true;
-      const response = await this._sendAttachedViewerEvent("open");
-      if (generation !== this._requestGeneration) {
-        // A later lifecycle (navigation/reconnect) owns the viewer lease now.
-        // Never let a late response clobber current state or its heartbeat.
-        if (response?.ok && !this._attachedViewerOpen) {
-          this._sendAttachedViewerEvent("close");
-        }
-        return false;
-      }
-      // The native attached channel may be absent. A failed lease request
-      // must NOT start HLS or a phantom local heartbeat.
-      if (!response?.ok) {
-        this._attachedViewerOpen = false;
-        return false;
-      }
-      if (!this._attachedViewerOpen) {
-        // Navigation/teardown raced with the network response. Re-issue
-        // close: the earlier close might have reached HA before this open.
-        this._sendAttachedViewerEvent("close");
-        return false;
-      }
-      this._attachedViewerHeartbeatTimer = setInterval(() => {
-        if (this._attachedViewerOpen && this.isConnected) {
-          this._sendAttachedViewerEvent("heartbeat");
-        }
-      }, ATTACHED_VIEWER_HEARTBEAT_MS);
-      this._attachedViewerPagehideHandler = () => {
-        this._closeAttachedViewerLease(true);
-      };
-      // Do not close on visibilitychange: Telegram overlays and tab switches can
-      // hide the WebView while the Entrance viewer is still alive.
-      window.addEventListener("pagehide", this._attachedViewerPagehideHandler);
-      return true;
-    }
-
-    _closeAttachedViewerLease(keepalive = false) {
-      if (!this._attachedViewerOpen) {
-        return;
-      }
-      this._attachedViewerOpen = false;
-      if (this._attachedViewerHeartbeatTimer) {
-        clearInterval(this._attachedViewerHeartbeatTimer);
-        this._attachedViewerHeartbeatTimer = null;
-      }
-      if (this._attachedViewerPagehideHandler) {
-        window.removeEventListener("pagehide", this._attachedViewerPagehideHandler);
-        this._attachedViewerPagehideHandler = null;
-      }
-      this._sendAttachedViewerEvent("close", keepalive);
     }
 
     _showPlaybackError(message) {
@@ -1751,6 +1653,10 @@
       }
 
       const entityId = this._config.entity;
+      if (isIntercomCameraEntity(entityId)) {
+        this._showPlaybackError("Видео подъезда доступно через WebCodecs.");
+        return;
+      }
       const state = this._hass?.states?.[entityId];
       const name = state?.attributes?.friendly_name || entityId;
       this._displayName = name;
@@ -1814,23 +1720,7 @@
       this._webrtcFallbackStarted = false;
       this._startDiagnostics(entityId, generation);
 
-      if (isIntercomCameraEntity(entityId)) {
-        this._startAttachedViewerLease(generation).then((opened) => {
-          if (generation !== this._requestGeneration || !this.isConnected) {
-            if (opened) {
-              this._closeAttachedViewerLease();
-            }
-            return;
-          }
-          if (!opened) {
-            this._showPlaybackError("Видео вызова сейчас недоступно.");
-            return;
-          }
-          this._openHls(entityId, generation);
-        });
-      } else {
-        this._openMSE(entityId, generation);
-      }
+      this._openMSE(entityId, generation);
     }
   }
 
@@ -1850,6 +1740,7 @@
   });
 
   function setFatal(message) {
+    card?.endEntranceViewing?.();
     if (refreshTimer) {
       clearInterval(refreshTimer);
       refreshTimer = null;
@@ -1902,6 +1793,12 @@
   function buildHassAdapter() {
     return {
       states: bootstrap.states || {},
+      comelitMiniApp: true,
+      readComelitCallState: async (entityId) => {
+        stateReadGeneration += 1;
+        const result = await fetchJson("/api/comelit/miniapp/state");
+        return result.states?.[entityId];
+      },
       callWS: async (message) => {
         if (message?.type === "config/entity_registry/list") {
           return bootstrap.entity_registry || [];
@@ -1953,19 +1850,25 @@
     };
   }
 
+  function applyState(result) {
+    if (hass) {
+      hass.states = result.states || {};
+      card.hass = hass;
+      startupStatus.classList.add("ready");
+    }
+  }
+
   async function refreshState() {
     if (refreshInFlight) {
       return;
     }
     refreshInFlight = true;
+    const generation = stateReadGeneration;
     try {
       const result = await fetchJson("/api/comelit/miniapp/state");
-      if (!hass) {
-        return;
+      if (generation === stateReadGeneration) {
+        applyState(result);
       }
-      hass.states = result.states || {};
-      card.hass = hass;
-      startupStatus.classList.add("ready");
     } finally {
       refreshInFlight = false;
     }
@@ -1999,7 +1902,6 @@
       default_tab: "intercom",
       webcodecs: {
         enabled: webcodecsDebug,
-        intercom_primary: true,
         surveillance_primary: true,
       },
       surveillance: {
