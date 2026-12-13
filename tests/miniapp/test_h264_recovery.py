@@ -132,7 +132,10 @@ def test_incomplete_fu_a_access_unit_is_not_cached():
 
     protocol.activate_output_port(18099)
 
-    assert [_seq(packet) for packet in late.packets] == [20, 21]
+    # The cache still knows the parameter sets, but they no longer reach
+    # the live tail (an unfinished IDR is already in flight).
+    assert [_seq(packet) for packet in protocol._bootstrap_cache.snapshot()] == [20, 21]
+    assert late.packets == []
 
     protocol, _rewriter, _ha, late = _protocol()
     for packet in (
@@ -242,7 +245,8 @@ def test_two_late_sinks_activate_independently():
     protocol.datagram_received(live_b, ("127.0.0.1", 1))
 
     assert late_a.packets == [bootstrap, live_a, live_b]
-    assert late_b.packets == [bootstrap, live_b]
+    # A late join must not jump from an obsolete IDR over missing live_a.
+    assert late_b.packets == [live_b]
 
 
 def test_bootstrap_cache_packet_and_byte_bounds_are_enforced():
@@ -257,7 +261,8 @@ def test_bootstrap_cache_packet_and_byte_bounds_are_enforced():
         protocol.datagram_received(packet, ("127.0.0.1", 1))
 
     protocol.activate_output_port(18099)
-    assert [_seq(packet) for packet in late.packets] == [70, 71]
+    assert [_seq(packet) for packet in protocol._bootstrap_cache.snapshot()] == [70, 71]
+    assert late.packets == []
 
     protocol, _rewriter, _ha, late = _protocol(bootstrap_max_bytes=30)
     oversized = _rtp_packet(80, 90_000, b"\x65" + (b"x" * 64), marker=True)
@@ -286,7 +291,10 @@ def test_access_unit_grouping_does_not_mix_timestamps_or_ssrcs():
 
     protocol.activate_output_port(18099)
 
-    assert [_seq(packet) for packet in late.packets] == [90, 92]
+    # AU grouping remains scoped to SSRC, but replay cannot bridge
+    # the missing sequence 91 in the cached SSRC's own sequence space.
+    assert [_seq(packet) for packet in protocol._bootstrap_cache.snapshot()] == [90, 92]
+    assert late.packets == []
 
 
 def test_shim_activation_api_replays_inactive_port_once():
@@ -566,3 +574,44 @@ def test_activation_markers_distinguish_ha_and_miniapp_ports(caplog):
 )
 def test_attached_random_access_requires_bitstream_evidence(nals, expected):
     assert h264.is_h264_random_access_unit(nals) is expected
+
+def test_stale_idr_is_not_replayed_after_current_delta_or_late_duplicate(caplog):
+    protocol, _rewriter, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    original = _rtp_packet(200, 90_000, b"\x65\x88", marker=True)
+    delta = _rtp_packet(201, 93_600, b"\x41\xc0", marker=True)
+    later = _rtp_packet(202, 97_200, b"\x41\xc0", marker=True)
+    for packet in (original, delta, original):
+        protocol.datagram_received(packet, addr)
+    with caplog.at_level(logging.INFO, logger="custom_components.comelit.h264_recovery"):
+        assert protocol.activate_output_port(18099)
+    assert late.packets == []
+    protocol.datagram_received(later, addr)
+    assert late.packets == [later]
+    assert ha.packets == [original, delta, original, later]
+    assert any("activation_result=activated_live_only" in msg for msg in caplog.messages)
+
+
+def test_current_bootstrap_contiguous_across_sequence_wrap():
+    protocol, _rewriter, ha, late = _protocol()
+    packets = [
+        _rtp_packet(65534, 90_000, b"\x67\x64", marker=True),
+        _rtp_packet(65535, 90_000, b"\x68\xee", marker=True),
+        _rtp_packet(0, 90_000, b"\x65\x88", marker=True),
+    ]
+    for packet in packets:
+        protocol.datagram_received(packet, ("127.0.0.1", 1))
+    assert protocol.activate_output_port(18099)
+    assert late.packets == packets
+    assert ha.packets == packets
+
+
+def test_bootstrap_does_not_replay_incomplete_fragment_with_marker():
+    protocol, _rewriter, ha, late = _protocol()
+    fragment = _rtp_packet(
+        300, 90_000, _fu_a(5, b"start", start=True), marker=True
+    )
+    protocol.datagram_received(fragment, ("127.0.0.1", 1))
+    assert protocol.activate_output_port(18099)
+    assert late.packets == []
+    assert ha.packets == [fragment]
