@@ -1,10 +1,10 @@
 # Comelit ViP — протокол, экспериментальные доказательства и правила интеграции
 
-**Дата среза:** 2026-12-13, обновлено по P136 LIVE b44 и read-only evidence (§19–22). Историческая консолидация 2026-12-08 сохранена. **Статус:** консолидированный технический справочник по исследованному подмножеству протокола, не официальная спецификация производителя и не декларация полной физической приёмки.
+**Дата среза:** 2026-12-14, обновлено по P136 LIVE b45, delayed terminal/rotation и official-client S1 (§23–25). Историческая консолидация 2026-12-08 сохранена. **Статус:** консолидированный технический справочник по исследованному подмножеству протокола, не официальная спецификация производителя и не декларация полной физической приёмки.
 
 **Исследованный source baseline:** [0b1eea1d063d879bc2685cedbdbe9449b1b5fce0](https://github.com/alexsudakov/comelit/commit/0b1eea1d063d879bc2685cedbdbe9449b1b5fce0), tree `46b66342747a6fffc1597ec31af26098d3f599fc`. Manifest: `1.7.32b31`; README обозначает стабильную ветку 1.7.31. Это разные понятия; ни одно само по себе не подтверждает установленную версию. P130 — диагностический, а не физически квалифицированный релиз. Фактический readback HA b31 и native SHA256, отрицательный LIVE-тест и ограничения наблюдения приведены в §18. История исследовательских фаз сохранена; этот документ её не переписывает и не разрешает повторное выполнение экспериментов.
 
-**Актуальная исследованная/установленная база:** `1.7.32b44`, [PR #387](https://github.com/alexsudakov/comelit/pull/387), main/tag `b3ffbf61f2d1b42e8cf6f5041c940ed85afbe8d5`. Доказанная identity и отрицательная часть физической приёмки описаны в §19–22. Старый baseline b31 выше относится к историческим §1–18, а не к текущей установленной версии. P136 NOT_ACCEPTED; P137 NOT_STARTED.
+**Актуальная исследованная/установленная база:** `1.7.32b45`, [PR #393](https://github.com/alexsudakov/comelit/pull/393), production component tree `088918656d22647b743c8fcd2427153fde382453`, qualification/merge identity in §23. HA integration was disabled by the owner for S1; re-enable/readback not yet established. §1–18 (b31 and earlier) and §19–22 (b44) are historical; their status statements do not override §23–25. P136 physical NOT_ACCEPTED; P137 NOT_STARTED.
 
 ## 1. Как читать доказательства
 
@@ -712,3 +712,60 @@ Scoped incoming video stream: 5260 PT99 packets, one SSRC, 1294 timestamp groups
 ### Remaining semantic and implementation gates
 
 The captured reason/profile is sufficient to support a scoped design for client-originated incoming RELEASE, not to authorize automatic Hangup. The current PROJECT_SPEC explicitly separates viewer, recording, call and media lifecycles; general Answer/Hangup is out of scope. An explicit full Mini App close must not be conflated with hiding/backgrounding, viewer close, Ignore, network loss, expiry or another client's media lease. Obtain owner disposition of current attached call and multiple-client authority before introducing call-ending behavior. Do not copy the approximately one-minute observation into a runtime timeout. D1 PR #389 remains an unqualified development candidate. D2 implementation and physical acceptance remain outstanding; P137 not started, #319 open. No HA/device operations, Hermes runs or raw input publication were performed.
+
+
+## 23. P136 / 1.7.32b45 — physical Test A, D2a, B and delayed terminal (14 December 2026)
+
+Source identity: [PR #393](https://github.com/alexsudakov/comelit/pull/393), qualified commit `18478a7cbfc3f3c1251edbc370f39ba6c3ec6580`, merge commit `59a7e5c5bbf5df6c076fc4d43da90a04e7c5c52e`, exact qualified/merge TREE `0555d0691b3fa2deeac06b149326540247fec3cb`, component TREE `088918656d22647b743c8fcd2427153fde382453`. Native comelit-v4 SHA256 `d1bc8b7684165a0164c7e16d90ff6dfd63bcd4d22ecff5ae904b5936f959d917`. Installation and b45 identity verified in prior owner-supplied operator reports; no installation in this documentation update. Sources: owner-supplied 14 December Hermes read-only/physical reports and P136 evening handoff. Raw host logs not independently re-read in this update; the S1 PCAP below was independently parsed locally.
+
+- Test A PASS: two ordinary previews, moving video, real WebCodecs/PyAV progress, normal terminal, same listener and no residual reservation.
+- D2a: owner functional PASS (moving video and automatic Mini App exit); server summary reason=cancelled, errors=0, one WSS open/close, idle and reservation absent. Original observer HOLD remains: exact app_exit_result not directly proven. No repeat permitted.
+- Test B: one physical Ring, one attributed event; authoritative ringing, one attached generation, owner-confirmed single Telegram message with photo and recording. Recording target 20 s, actual 25.805 s, MP4 decoded 610 frames, 24.36 s; latest JPEG valid. At least 169 snapshot updates; Door/Gate events zero. Observer reached 180 s bound while ringing and reported HOLD. No additional physical Ring or C/D1/D2b run.
+
+### 23.1 Test B lifecycle: media cap is independent of call release
+
+| UTC 2026-12-14 | Reported evidence |
+|---|---|
+| 19:09:03.674 | CALL_INIT / authoritative ringing |
+| 19:09:03.889–890 | P128_ATTACHED_OWNER=1 / ACTIVE=1 |
+| 19:09:29.698 | recording complete, not call terminal |
+| 19:11:03.674 | diagnostic watchdog 120 s, call unchanged |
+| 19:12:03 | original Test B HOLD at observer bound |
+| 19:19:03.899503 | last attached RTP, 63,102 packets, 599.496 s duration |
+| 19:19:03.910–19:19:04.035 | P137_RELDIAG_HARD_LIMIT rx=0 accepted=0 proof=0; STOP_SENT, P134_ATTACHED_STOP_FLUSHED=1, CLOSE_CONFIRMED=1, STOP_ACK=1 |
+| 19:19:13.898 | attached_media_stop_not_confirmed; hard_limit_stop_failed; reservation retained, ringing; no native terminal |
+| 19:58:18 | diagnostic watcher stopped on owner's decision; 487 saved ticks; no production mutation |
+| 20:00:58.611 | P136_LISTENER_ROTATION=DEFERRED |
+| 20:09:04.184 | scoped peer RELEASE accepted (opcode RELEASE, length THREE, flags DATA_FIN); P137_RELDIAG_ACK QUEUED/FLUSHED/SENT; P134_ATTACHED_CALL_ENDED=1, P134_ATTACHED_RELEASE_ACK_FLUSHED=1, P128_CALL_RELEASED=1, P128_ATTACHED_TERMINAL=1; idle, reservation released |
+| 20:09:04.205 | P136_LISTENER_ROTATION=DRAINED, not BOUND_EXPIRED |
+| 20:09:51.391 | replacement listener READY; one intermediate native_exit:6 / PSEUDOTCP_CLOSED, then successful reconnect; P135_TRANSPORT_GUARD=PASS, P135_RESERVATION_RECOVERY=NO_STALE |
+| 20:12:03 | postflight READY, idle, reservation absent, v4=1, media=0, reconnect_count=20 |
+
+The reported elapsed time from CALL_INIT to attributed release is 3600.510 s. This is a single physical observation, not a normative one-hour peer timer. A received, accepted peer RELEASE and flushed ACK are evidenced, not just a timeout or rotation. Earlier rx=0 on the covered dispatch path is not a proof of absence of bytes on the network. The late release refutes an assertion that the receiver never recognizes RELEASE in this scenario. It does not prove all receive paths correct. Native terminal required release proof plus channel close; Python stop timeout followed the incomplete gate, not failure to stop RTP. Inactive media flags and zero standalone media processes did not prove the attached native owner released before the later terminal. No stale-marker clear or forced recovery occurred. Rotation deferral and drained path LIVE_POSITIVE; abnormal grace expiry and actual P135 stale recovery NOT_TESTED here. Original Test B HOLD and hard-limit teardown failure preserved; late terminal is supplementary positive evidence, not retrospective overall PASS.
+
+## 24. S1 — official Android client, unanswered inbound call (14 December 2026)
+
+Owner isolated HA through UI disable; read-only checks 20:26:06–20:27:10Z confirmed disabled_by=user, no comelit-v4/comelit-media in HA/CT120/CT122, reservation absent on both checks. One additional research Ring, separate from the remaining P136 physical acceptance Ring. Owner started PCAPdroid and opened the official Comelit app, then pressed the physical Ring; explicitly confirmed no smartphone interaction after Ring and the incoming call disappeared autonomously at approximately one minute. Screen recording absent, exact physical press timestamp and official app build not supplied. The INVITE timestamp is a network observation, not a measured physical button timestamp.
+
+**CAPTURE_VALIDATED:** owner-supplied private S1 classic little-endian RAW IPv4 PCAP, LINKTYPE_RAW=101, SHA256 `a61ec240db9195f649587ffcab370d74c1b625c818ee568b31fcf33c8cb9930e`, 119209 bytes, 949 packets, 322.152 s, zero truncated records. Locally re-parsed 14 December with the existing corpus parser's structural ViP/CTP rules, per-direction PseudoTCP reassembly with conflicting-overlap and gap rejection, direction from registration markers, and scoped opposite-direction ACK with reversed logical roles/connection high bit and consumed sequence. A separate local single-capture adaptation was used, not execution of the unchanged frozen-corpus CLI; historical corpus/hash checks unchanged. No raw bytes, logical identifiers, addresses, media or credentials published. Scoped incoming transaction: one INVITE, one client RELEASE, no mapped RTP video/audio packets observed. INVITE 20:31:05.983039Z, 137.212 s after capture start.
+
+| Relative to incoming INVITE | Direction and structural evidence |
+|---|---|
+| 0.000 s | peer INVITE |
+| 0.912 s | client MEDIAREQ10 OPEN action 0x18; ACK 167 ms |
+| 20.223 / 39.917 / 59.228 s | client empty DATA, matching ACK 156 / 171 / 151 ms |
+| 59.522 s | client RTPC CLOSE request and client RELEASE (DATA 0x40, opcode 0x000e, length 3, reason 0x00) |
+| 59.626 s | channel-correlated peer CLOSE response status 0 |
+| 59.843 s | scoped empty RELEASE ACK (321 ms after RELEASE) |
+| 59.863 s | client MEDIAREQ10 STOP action 0x98, DATA+FIN 0x60 |
+| 60.004 s | matching STOP ACK (141 ms) |
+
+S1 plus owner-confirmed absence of actions supports app-internal/lifecycle-triggered client termination of an unanswered inbound call. Historical N04B 59.250 s, N04C 59.380 s, S19B 60.645 s and S1 59.522 s are consistent with an approximately one-minute client behavior (mean 59.699 s); prior samples lack action provenance. Exact timer location/trigger and universal vendor timeout NOT_PROVEN. S1 has no attached video; it does not physically qualify an automatic video-call teardown or b45 local RELEASE implementation. No inference of a required total wire order, firmware resource disposition from ACK alone, or authorization for retries.
+
+## 25. Owner-approved next behavior (b46 requirement, not implemented or qualified)
+
+Owner decision 14 December 2026: use **120 seconds** (not 60) for automatic protocol completion of an unanswered, unattended incoming call. This is a product policy, not a recovered protocol constant. It supersedes the earlier prohibition on implicit call termination only for this explicitly approved, scoped no-interaction condition; no generic Answer/Hangup, background/visibility/pagehide termination or physical action authority is introduced.
+
+Reuse the generation-scoped client RELEASE mechanism of b45 where appropriate. At the 120 s boundary, revalidate the current call identity and absence of an active attached viewer; do not interrupt active attached video solely due to the timeout. Repeated joins must preserve the same call/owner. Explicit authenticated full Mini App close remains scoped immediate release; peer release before timeout wins without duplicate sends. Recording completion and ordinary viewer closure are not call terminal. One logical RELEASE, reason 0, actual P12 flush and matching ACK; independent media STOP/CLOSE and terminal proof before reservation disposal. No automatic retry, fake idle, stale-generation send or concurrent upstream owner. Preserve 600 s absolute media cap, 60 s warm lease, diagnostic 120 s watchdog semantics (not proof), and P136 listener rotation 3300 s / 660 s grace. The interaction between deferred timeout and later viewer departure, warm lease, absolute cap, concurrent exit and remote release must be made explicit in the implementation contract without silently expanding authority; tests must cover relevant races and negative paths.
+
+Physical acceptance remains NOT_ACCEPTED; A PASS, D2a functional PASS/observer HOLD, original B HOLD with late terminal evidence, b45 C/D1/D2b NOT_RUN. Last acceptance Ring retained; S1 research Ring used once. #319 stays open, P137 NOT_STARTED. b46 development, qualification, publication, installation and live tests not started. HA last confirmed disabled for S1; restoration is separate owner action/readback. This documentation update grants no deployment, recovery, new physical test or production mutation authority.
