@@ -76,6 +76,37 @@ def archive(raw,expected):
         need(json.loads(z.read(prefix+'manifest.json'))['version']==NEW,'ZIP_VERSION')
         need(sha(z.read(prefix+'native/comelit-v4'))==V4[NEW] and sha(z.read(prefix+'native/comelit-media'))==MEDIA,'ZIP_HELPERS')
 
+def download_candidate(expected):
+    # Public immutable source archive; no gh credentials or release mutation.
+    # Reproduce the original CI ZIP, accepting only its exact pinned SHA256.
+    prefix='comelit-'+COMMIT+'/custom_components/comelit/'
+    url='https://codeload.github.com/'+REPO+'/zip/'+COMMIT
+    req=urllib.request.Request(url,headers={'User-Agent':'comelit-p136-cutover'})
+    try:
+        with urllib.request.urlopen(req,timeout=60) as response:
+            raw=response.read(64*1024*1024+1)
+    except Exception:
+        raise Hold('PUBLIC_SOURCE_DOWNLOAD_FAILED') from None
+    need(len(raw)<=64*1024*1024,'SOURCE_ARCHIVE_SIZE')
+    target=io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src:
+        members=[f for f in src.infolist() if f.filename.startswith(prefix) and not f.is_dir()]
+        need(len(members)==len(expected)==74 and {f.filename for f in members}=={prefix+p for p in expected},'SOURCE_COMPONENT_SET')
+        with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as dst:
+            for path,(h,mode) in sorted(expected.items()):
+                f=src.getinfo(prefix+path)
+                need(f.file_size<=16*1024*1024,'SOURCE_FILE_SIZE')
+                data=src.read(f)
+                need(blob(data)==h,'SOURCE_BLOB_MISMATCH')
+                e=zipfile.ZipInfo('custom_components/comelit/'+path,date_time=(2026,11,3,0,0,0))
+                e.compress_type=zipfile.ZIP_DEFLATED
+                e.external_attr=(0o100000|mode)<<16
+                dst.writestr(e,data,compress_type=zipfile.ZIP_DEFLATED,compresslevel=9)
+    package=target.getvalue()
+    archive(package,expected)
+    say('PUBLIC_SOURCE_PACKAGE_BYTE_IDENTITY=PASS')
+    return package
+
 BOARD=r'''
 import json,sqlite3,os
 from pathlib import Path
@@ -250,11 +281,7 @@ def main():
     PHASE='PRE_GATE'
     conflict_gate(); epoch=gate(ns,token,old)
     PHASE='DOWNLOAD'
-    raw=pct(122,['/bin/sh','-eu','-c',r'''umask 077
-D=$(mktemp -d /tmp/p136-b45-download.XXXXXXXX)
-trap 'rm -rf -- "$D"' EXIT
-gh run download 49168497004 -R alexsudakov/comelit -n comelit-ha-install-candidate -D "$D" >/dev/null 2>&1
-cat "$D/comelit-1.7.32b45-HA-install.zip"'''],timeout=120)
+    raw=download_candidate(new)
     archive(raw,new); say('B45_ARCHIVE_IDENTITY=PASS')
     PHASE='STAGE'
     d=shell('umask 077; mktemp -d "$1/.p136-b45.XXXXXXXX"',GUEST)
