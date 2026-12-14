@@ -18,7 +18,7 @@ def load(ref, path, expected):
     return ns
 
 BODY = r'''
-import sqlite3
+import sqlite3, re
 from datetime import datetime, timezone
 
 async def preflight():
