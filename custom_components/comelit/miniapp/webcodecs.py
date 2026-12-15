@@ -25,6 +25,10 @@ WEBCODECS_MAX_QUEUE_UNITS = 48
 WEBCODECS_MAX_QUEUE_BYTES = 3 * 1024 * 1024
 WEBCODECS_MAX_SESSION_SECONDS = 600
 WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS = 600
+# A foreground Mini App Entrance viewer renews its own WSS activity lease.
+# Leave approximately 20 s for existing release/cleanup; remote proof can
+# remain uncertain and must never be replaced with a timer.
+WEBCODECS_VIEWER_ACTIVITY_SECONDS = 100.0
 WEBCODECS_MAX_SESSIONS = 4
 WEBCODECS_REOPEN_WAIT_SECONDS = 8.0
 WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT = 6.0
@@ -964,6 +968,7 @@ def webcodecs_log_line(
 _WEBSOCKET_SESSION_REASONS = frozenset(
     {
         "client_close",
+        "viewer_inactive",
         "duration_limit",
         "source_eof",
         "call_handoff",

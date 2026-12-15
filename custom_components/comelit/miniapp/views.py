@@ -820,6 +820,21 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         # local signal is what guarantees every later send is refused.
         client_closed = asyncio.Event()
         app_exit_confirmed = False
+        # The activity lease belongs to this authenticated Mini App WSS only.
+        # It is independent of the call deadline, native media lifetime and
+        # the absolute WebCodecs/session-auth deadline above.
+        activity_required = expires_at is not None and target.kind == "entrance"
+        activity_deadline: float | None = None
+        stream_timeout: asyncio.Timeout | None = None
+
+        def effective_deadline() -> float:
+            return min(deadline, activity_deadline) if activity_deadline is not None else deadline
+
+        def activity_current() -> bool:
+            return activity_deadline is None or time.monotonic() < activity_deadline
+
+        def activity_deadline_first() -> bool:
+            return activity_deadline is not None and activity_deadline < deadline
         # websocket.closed is NOT a peer-close proof: aiohttp also sets it
         # when this handler initiates close(). Keep the direction locally.
         server_closing = False
@@ -935,6 +950,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         await websocket.close()
 
         async def watch_webcodecs_client_close() -> None:
+            nonlocal activity_deadline
             exit_queued = False
             try:
                 async for message in websocket:
@@ -962,6 +978,22 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             action = json.loads(message.data)
                         except (ValueError, TypeError):
                             action = None
+                        if action == {"type": "viewer_active"} and activity_required:
+                            now = time.monotonic()
+                            # Late activity must not revive an expired lease or
+                            # extend the original absolute/auth deadline.
+                            if (
+                                not exit_queued and activity_deadline is not None
+                                and now < effective_deadline()
+                                and (stream_timeout is None or not stream_timeout.expired())
+                            ):
+                                activity_deadline = now + webcodecs_mod.WEBCODECS_VIEWER_ACTIVITY_SECONDS
+                                if stream_timeout is not None:
+                                    stream_timeout.reschedule(
+                                        asyncio.get_running_loop().time()
+                                        + max(0.0, effective_deadline() - time.monotonic())
+                                    )
+                            continue
                         if action == {"type": "app_exit"}:
                             if not exit_queued:
                                 exit_queued = True
@@ -981,7 +1013,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             await queue.put(("client_close", "client_close"))
 
         def client_current() -> bool:
-            return not websocket.closed and not client_closed.is_set() and time.monotonic() < deadline
+            nonlocal reason
+            if websocket.closed or client_closed.is_set():
+                return False
+            if activity_deadline_first() and not activity_current():
+                if reason == "cancelled":
+                    reason = "viewer_inactive"
+                return False
+            return time.monotonic() < deadline
 
         try:
             try:
@@ -1000,6 +1039,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             if event_id is not None and target.kind != "entrance":
                 await close_with_error("invalid_webcodecs_command")
                 return websocket
+            if activity_required:
+                activity_deadline = time.monotonic() + webcodecs_mod.WEBCODECS_VIEWER_ACTIVITY_SECONDS
             owner = None
             if event_id is not None:
                 owner = self.controller.attached_webcodecs_owner(event_id)
@@ -1070,6 +1111,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         {
                             "type": "intercom_media_ready",
                             "server_elapsed_ms": webcodecs_mod.monotonic_ms(started),
+                            **({"viewer_activity": True} if activity_required else {}),
                         }
                     ):
                         return websocket
@@ -1219,15 +1261,23 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         watch_attached_output()
                     )
                 source_task = self.controller.hass.async_create_task(produce_units())
-                duration = max(0.0, deadline - time.monotonic())
+                duration = max(0.0, effective_deadline() - time.monotonic())
                 codec: str | None = None
                 sequence = 0
                 send_origin_ns: int | None = None
 
                 try:
-                    async with asyncio.timeout(duration):
+                    async with asyncio.timeout(duration) as stream_timeout:
                         while not websocket.closed and not client_closed.is_set():
+                            if activity_deadline_first() and not activity_current():
+                                reason = "viewer_inactive"
+                                server_closing = True
+                                break
                             item = await queue.get()
+                            if activity_deadline_first() and not activity_current():
+                                reason = "viewer_inactive"
+                                server_closing = True
+                                break
                             if attached_webcodecs and self.controller.attached_webcodecs_owner(
                                 event_id, check_sdp=False
                             ) is not owner:
@@ -1427,7 +1477,21 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 first_binary_logged = True
                                 log_event("first_binary")
                 except TimeoutError:
-                    await send_eos("duration_limit")
+                    if (
+                        activity_deadline_first()
+                        and (not activity_current() or (
+                            stream_timeout is not None and stream_timeout.expired()
+                        ))
+                    ):
+                        # Do not spend the remaining cleanup budget writing a
+                        # terminal frame to a lost viewer. The existing finally
+                        # retires its exact lease; aiohttp ends the response.
+                        reason = "viewer_inactive"
+                        server_closing = True
+                    else:
+                        await send_eos("duration_limit")
+                finally:
+                    stream_timeout = None
         except asyncio.CancelledError:
             # Cancellation can happen in the streaming loop, before teardown
             # starts. Keep an already-established termination cause, but do

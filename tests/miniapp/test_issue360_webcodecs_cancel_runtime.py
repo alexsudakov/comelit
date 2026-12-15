@@ -516,3 +516,130 @@ def test_peer_close_requests_source_stop_while_native_release_is_pending(
     for event in ("source_cancel_requested", "media_release_returned",
                   "source_task_joined", "session_close"):
         assert sum("event=" + event + " " in line for line in logs) == 1
+
+
+class _ActivitySocket(_RaceSocket):
+    """A still-open socket whose native heartbeat says nothing about UI activity."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.activity_messages = asyncio.Queue()
+
+    async def __anext__(self):
+        self.watch_started.set()
+        return await self.activity_messages.get()
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_miniapp_entrance_activity_retires_only_the_current_viewer(
+    monkeypatch, caplog, renew
+):
+    source = _PausedSource()
+    view, token, manager, transport = _setup(monkeypatch, _ActivitySocket, source)
+    monkeypatch.setattr(
+        base.views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
+    )
+
+    async def run():
+        task = asyncio.create_task(
+            view.get(base._mse_request(view.controller, token), "camera.comelit_entrance")
+        )
+        await asyncio.wait_for(source.read_started.wait(), 2)
+        socket = _ActivitySocket.instances[-1]
+        await asyncio.wait_for(socket.watch_started.wait(), 2)
+        assert base._json_texts(socket)[0]["viewer_activity"] is True
+        if renew:
+            for _ in range(7):
+                socket.activity_messages.put_nowait(base._FakeWSMessage(
+                    base.views_mod.WSMsgType.TEXT, '{"type":"viewer_active"}'
+                ))
+                await asyncio.sleep(0.1)
+                assert not task.done()
+        await asyncio.wait_for(task, 2)
+        # No client CLOSE frame, no explicit app_exit, and no fabricated
+        # remote release: the existing owner-scoped release is the outcome.
+        assert not socket.closed
+        assert source.closed
+
+    with caplog.at_level(logging.INFO, logger="custom_components.comelit.miniapp.views"):
+        asyncio.run(run())
+    assert manager.release_calls == ["miniapp_webcodecs"]
+    assert manager.phase == "inactive"
+    assert transport.active is False
+    summaries = [
+        record.getMessage() for record in caplog.records
+        if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
+    ]
+    assert len(summaries) == 1
+    assert "reason=viewer_inactive" in summaries[0]
+    assert not any("event=client_close " in record.getMessage() for record in caplog.records)
+
+
+def test_activity_does_not_extend_absolute_webcodecs_deadline(monkeypatch, caplog):
+    source = _PausedSource()
+    view, token, manager, transport = _setup(monkeypatch, _ActivitySocket, source)
+    monkeypatch.setattr(
+        base.views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
+    )
+    monkeypatch.setattr(
+        base.views_mod.webcodecs_mod, "WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS", 0.85
+    )
+
+    async def run():
+        task = asyncio.create_task(
+            view.get(base._mse_request(view.controller, token), "camera.comelit_entrance")
+        )
+        await asyncio.wait_for(source.read_started.wait(), 2)
+        socket = _ActivitySocket.instances[-1]
+        await asyncio.wait_for(socket.watch_started.wait(), 2)
+        while not task.done():
+            socket.activity_messages.put_nowait(base._FakeWSMessage(
+                base.views_mod.WSMsgType.TEXT, '{"type":"viewer_active"}'
+            ))
+            await asyncio.sleep(0.1)
+        await task
+        assert source.closed
+
+    async def bounded():
+        await asyncio.wait_for(run(), 2)
+
+    with caplog.at_level(logging.INFO, logger="custom_components.comelit.miniapp.views"):
+        asyncio.run(bounded())
+    assert manager.release_calls == ["miniapp_webcodecs"]
+    assert manager.phase == "inactive"
+    assert transport.active is False
+    summaries = [
+        record.getMessage() for record in caplog.records
+        if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
+    ]
+    assert len(summaries) == 1
+    assert "reason=duration_limit" in summaries[0]
+
+
+def test_native_ha_entrance_does_not_require_miniapp_activity(monkeypatch):
+    source = _PausedSource()
+    view, _token, manager, transport = _setup(monkeypatch, _ActivitySocket, source)
+    monkeypatch.setattr(
+        base.views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.1
+    )
+    native = base.views_mod.HAEntranceWebCodecsView(view.controller)
+
+    async def run():
+        task = asyncio.create_task(
+            native.get(base._HAEntranceRequest(), "camera.comelit_entrance")
+        )
+        await asyncio.wait_for(source.read_started.wait(), 2)
+        socket = _ActivitySocket.instances[-1]
+        await asyncio.wait_for(socket.watch_started.wait(), 2)
+        assert "viewer_activity" not in base._json_texts(socket)[0]
+        await asyncio.sleep(0.25)
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert source.closed
+    assert manager.release_calls == ["miniapp_webcodecs"]
+    assert manager.phase == "inactive"
+    assert transport.active is False
