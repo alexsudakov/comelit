@@ -1076,6 +1076,76 @@ async function main() {
     assert.deepEqual(exitResult, {disconnected: false, same: true, released: true, sent: 1});
     console.log("P136_EXPLICIT_EXIT_BROWSER_MOCK=PASS");
 
+    // Activity is sent only on the negotiated current Mini App Entrance
+    // socket, and never while hidden, blocked, or Telegram-deactivated.
+    const activityResult = await page.evaluate(async () => {
+      const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.hass = {comelitMiniApp: true};
+      viewer.embedded = true;
+      viewer.cameras = [{entityId: "camera.comelit_entrance",
+        name: "Entrance", kind: "intercom_entrance"}];
+      document.body.append(viewer);
+      const oldTelegram = window.Telegram;
+      const hidden = Object.getOwnPropertyDescriptor(document, "hidden");
+      Object.defineProperty(document, "hidden", {configurable: true, value: false});
+      window.Telegram = {WebApp: {isActive: true}};
+      let tick = null;
+      let cleared = false;
+      const originalInterval = window.setInterval;
+      const originalClear = window.clearInterval;
+      window.setInterval = (callback, delay) => {
+        if (delay === 10000) { tick = callback; return 987654; }
+        return originalInterval(callback, delay);
+      };
+      window.clearInterval = (id) => {
+        if (id === 987654) cleared = true;
+        else originalClear(id);
+      };
+      try {
+        await viewer._start();
+        const socket = viewer._socket;
+        await new Promise(resolve => setTimeout(resolve, 20));
+        socket.emitText({type: "intercom_media_ready", viewer_activity: true});
+        const count = () => socket.sent.filter(raw => JSON.parse(raw).type === "viewer_active").length;
+        const initial = count();
+        tick();
+        const renewed = count();
+        window.Telegram.WebApp.isActive = false;
+        tick();
+        const inactive = count();
+        window.Telegram.WebApp.isActive = true;
+        Object.defineProperty(document, "hidden", {configurable: true, value: true});
+        tick();
+        const background = count();
+        Object.defineProperty(document, "hidden", {configurable: true, value: false});
+        viewer.blockPresentation(true);
+        tick();
+        const blocked = count();
+        viewer.blockPresentation(false);
+        const resumed = count();
+        socket.bufferedAmount = 1;
+        tick();
+        const backpressure = count();
+        socket.bufferedAmount = 0;
+        viewer.close();
+        tick();
+        return {initial, renewed, inactive, background, blocked, resumed,
+          backpressure, afterClose: count(), cleared,
+          exit: socket.sent.filter(raw => JSON.parse(raw).type === "app_exit").length};
+      } finally {
+        viewer.remove();
+        window.setInterval = originalInterval;
+        window.clearInterval = originalClear;
+        window.Telegram = oldTelegram;
+        if (hidden) Object.defineProperty(document, "hidden", hidden);
+        else delete document.hidden;
+      }
+    });
+    assert.deepEqual(activityResult, {initial: 1, renewed: 2, inactive: 2,
+      background: 2, blocked: 2, resumed: 3, backpressure: 3, afterClose: 3,
+      cleared: true, exit: 0});
+    console.log("P136_VIEWER_ACTIVITY_BROWSER=PASS");
+
     console.log("webcodecs mock canary: PASS");
   } finally {
     await browser.close();

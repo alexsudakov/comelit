@@ -12,6 +12,7 @@
   const MAX_DECODE_QUEUE = 8;
   const BACKLOG_STALL_MS = 2000;
   const EMBEDDED_STARTUP_TIMEOUT_MS = 15_000;
+  const VIEWER_ACTIVITY_MS = 10_000;
 
   function safeEntityId(value) {
     const entityId = String(value || "");
@@ -105,6 +106,7 @@
       this._presentationBlocked = false;
       this._finalEmitted = false;
       this._timer = null;
+      this._activityTimer = null;
       this._backlogSince = null;
       this._pendingReceives = [];
       this._pendingDecodeStarts = [];
@@ -246,10 +248,39 @@
       return this._appExitPromise;
     }
 
+    _sendViewerActivity(socket) {
+      if (!socket || socket !== this._socket || !this._running || !this.isConnected ||
+          socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0 ||
+          this._presentationBlocked || this._appExitPromise ||
+          document.hidden || window.Telegram?.WebApp?.isActive === false) {
+        return;
+      }
+      try {
+        socket.send(JSON.stringify({type: "viewer_active"}));
+      } catch (_) {
+        // No retries or new connection: the server's existing lease expires.
+      }
+    }
+
+    _startViewerActivity(socket) {
+      if (this._activityTimer !== null || !this._hass?.comelitMiniApp ||
+          this._selectedCamera()?.kind !== "intercom_entrance" ||
+          socket !== this._socket || !this._running) {
+        return;
+      }
+      this._sendViewerActivity(socket);
+      this._activityTimer = setInterval(
+        () => this._sendViewerActivity(socket), VIEWER_ACTIVITY_MS
+      );
+    }
+
     blockPresentation(blocked) {
       this._presentationBlocked = blocked;
       if (blocked) {
         this._clearCanvas();
+      } else if (this._activityTimer !== null) {
+        // The card has revalidated the same viewing intent after resume.
+        this._sendViewerActivity(this._socket);
       }
     }
 
@@ -719,6 +750,9 @@
         return;
       }
       if (message.type === "intercom_media_ready") {
+        if (message.viewer_activity === true) {
+          this._startViewerActivity(socket);
+        }
         if (this._stats.intercomMediaReadyAt === null) {
           this._stats.intercomMediaReadyAt = performance.now();
           const elapsed = Number(message.server_elapsed_ms);
@@ -904,6 +938,10 @@
     }
 
     _stop(reason, emit) {
+      if (this._activityTimer !== null) {
+        clearInterval(this._activityTimer);
+        this._activityTimer = null;
+      }
       this._finishAppExit?.(false);
       if (!this._running) {
         return;
