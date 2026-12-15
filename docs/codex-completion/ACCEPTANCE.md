@@ -49,7 +49,7 @@ Idle rotation, active preview with real teardown, call without media, foreign re
 | Media и reservation | Absolute cap 600 с. Проверить STOP/CLOSE, прекращение отсрочки для истёкшего media и отдельный call terminal. Очистка reservation только после независимых доказательств, с сохранением P135/P136 reconnect, reload, cancellation, bounded teardown, rotation 3300/660 и fail-closed. |
 | Регрессии | Compiled harness из generated native source и действующие Python/browser suites. Сохранить C/D1/D2a/D2b, Ring/recording/snapshot/Telegram, HACS, auth/allowlist и one-shot Door/Gate. Diagnostic watchdog 120 с сохраняет прежнюю семантику. |
 
-Offline evidence требует проверки точного упакованного b46, BUILD_INFO и результатов штатного native harness. Deployment b46 — NOT_STARTED. Physical acceptance b46 — NOT_ACCEPTED. Физическая проверка b46 проводится отдельно. Issue #319 остаётся OPEN, P137 — NOT_STARTED.
+Offline evidence требует проверки точного упакованного b46, BUILD_INFO и результатов штатного native harness. На 2026-12-15 b46 (PR #395, main `624132d7f936fe87c328b9b47f86a05ed44a2ec4`) установлен с подтверждением package/runtime identity, listener READY/idle. Test A (08:13:16 UTC): один открытый/закрытый preview через Telegram Mini App, 900 video units, 11 keyframes, 0 errors, 33 RTP growth samples, listener без смены epoch, reservation ABSENT, владелец подтвердил движущееся видео 30 с без обрывов и штатное закрытие встроенной кнопкой. B/C/D с физическим Ring на b46 не проводились; полная физическая приёмка остаётся NOT_ACCEPTED. Issue #319 остаётся OPEN, P137 — NOT_STARTED.
 
 ### Исторический физический b45
 

@@ -832,6 +832,9 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
 
         def activity_current() -> bool:
             return activity_deadline is None or time.monotonic() < activity_deadline
+
+        def activity_deadline_first() -> bool:
+            return activity_deadline is not None and activity_deadline < deadline
         # websocket.closed is NOT a peer-close proof: aiohttp also sets it
         # when this handler initiates close(). Keep the direction locally.
         server_closing = False
@@ -1013,7 +1016,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             nonlocal reason
             if websocket.closed or client_closed.is_set():
                 return False
-            if not activity_current():
+            if activity_deadline_first() and not activity_current():
                 if reason == "cancelled":
                     reason = "viewer_inactive"
                 return False
@@ -1266,12 +1269,12 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 try:
                     async with asyncio.timeout(duration) as stream_timeout:
                         while not websocket.closed and not client_closed.is_set():
-                            if not activity_current():
+                            if activity_deadline_first() and not activity_current():
                                 reason = "viewer_inactive"
                                 server_closing = True
                                 break
                             item = await queue.get()
-                            if not activity_current():
+                            if activity_deadline_first() and not activity_current():
                                 reason = "viewer_inactive"
                                 server_closing = True
                                 break
@@ -1475,8 +1478,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 log_event("first_binary")
                 except TimeoutError:
                     if (
-                        activity_deadline is not None and activity_deadline < deadline
-                        and not activity_current()
+                        activity_deadline_first()
+                        and (not activity_current() or (
+                            stream_timeout is not None and stream_timeout.expired()
+                        ))
                     ):
                         # Do not spend the remaining cleanup budget writing a
                         # terminal frame to a lost viewer. The existing finally

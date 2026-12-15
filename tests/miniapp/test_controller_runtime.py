@@ -2202,6 +2202,7 @@ def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeyp
     ({"type": "app_exit"}, "disconnect", False),
     ({"type": "close"}, "wait", False),
     ({"type": "app_exit", "generation": 1}, "wait", False),
+    ({"type": "viewer_active"}, "activity_timeout", False),
 ])
 def test_attached_app_exit_requires_exact_explicit_command(
     monkeypatch, caplog, message, followup, expected,
@@ -2213,6 +2214,10 @@ def test_attached_app_exit_requires_exact_explicit_command(
     runtime = hass.data[controller_mod.DOMAIN][controller_mod.DATA_RUNTIMES]["entry-1"]
     sent = []
     opened = asyncio.Event()
+    if followup == "activity_timeout":
+        monkeypatch.setattr(
+            views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
+        )
 
     async def end_call(owner):
         assert owner is runtime.attached_media_owner
@@ -2276,6 +2281,12 @@ def test_attached_app_exit_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         assert len(summaries) == 1 and "reason=client_close" in summaries[0]
+    if followup == "activity_timeout":
+        summaries = [
+            record.getMessage() for record in caplog.records
+            if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
+        ]
+        assert len(summaries) == 1 and "reason=viewer_inactive" in summaries[0]
     assert len(sent) == int(expected)
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
                if r["type"] == "app_exit_result"]
