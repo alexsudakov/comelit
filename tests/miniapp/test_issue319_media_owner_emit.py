@@ -96,7 +96,8 @@ def test_listener_delivers_ring_and_updates_call_state_during_preview_stop(monke
         runtime.set_ring_media_coordinator(
             types.SimpleNamespace(async_start_for_ring=start_media)
         )
-        await dispatch("P128_CONTROL_READY=true")
+        await dispatch("P135_TRANSPORT_GUARD=PASS", "P128_CONTROL_READY=true",
+                       "P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true")
         preview = runtime.request_preview(lambda line: None)
         await dispatch("P128_PREVIEW=1 active")
         assert preview.ready
@@ -283,11 +284,18 @@ def test_ring_observed_is_scoped_to_the_current_session():
 
 
 def test_preview_release_diagnostics_log_only_current_owner(caplog):
+    caplog.set_level("INFO")
+
     async def scenario():
         runtime, dispatch, _, _, _ = _listener()
-        await dispatch("P128_CONTROL_READY=true")
+        await dispatch("P135_TRANSPORT_GUARD=PASS", "P128_CONTROL_READY=true",
+                       "P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true")
         preview = runtime.request_preview(lambda line: None)
-        await dispatch("P128_PREVIEW=1 active", "P128_PREVIEW=1 stopping")
+        await dispatch("P128_PREVIEW=1 active",
+                       "P136_PREVIEW_CAUSE=2 LOCAL_STOP NONE NONE NONE OPEN_FLUSHED BEFORE_RTP",
+                       "P136_PREVIEW_CAUSE=1 PEER_RELEASE SCOPED_FIN LONG EXTENDED OPEN_FLUSHED BEFORE_RTP",
+                       "P128_PREVIEW=1 stopping",
+                       "P136_PREVIEW_CAUSE=1 LOCAL_STOP NONE NONE NONE OPEN_FLUSHED BEFORE_RTP")
         await dispatch(
             "P130_PREVIEW_RELEASE_DIAG=2 9 0 9 9",
             "P130_PREVIEW_RELEASE_DIAG=1 x 0 0 0",
@@ -303,6 +311,8 @@ def test_preview_release_diagnostics_log_only_current_owner(caplog):
         ]
         assert any("preview RELEASE unconfirmed" in msg for msg in messages)
         assert preview.finished.is_set() and not preview.released
+        assert preview.terminal_cause == "PEER_RELEASE"
+        assert sum("preview first terminal" in msg for msg in messages) == 1
         await dispatch()
 
     asyncio.run(scenario())

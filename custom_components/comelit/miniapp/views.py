@@ -811,7 +811,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         client_watch_task: asyncio.Task[None] | None = None
         entrance_lease = None
         release_task: asyncio.Task[object] | None = None
-        attached_watch_task: asyncio.Task[None] | None = None
+        owner_watch_task: asyncio.Task[None] | None = None
+        preview_owner = None
         attached_webcodecs = False
         queued_bytes = 0
         queued_units = 0
@@ -918,6 +919,9 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 "backlog_exceeded",
                 "source_open_failed",
                 "intercom_media_busy",
+                "intercom_transport_not_ready",
+                "intercom_media_uncertain",
+                "intercom_media_ended",
                 "intercom_media_start_failed",
                 "intercom_media_unavailable",
                 "invalid_webcodecs_command",
@@ -948,6 +952,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         webcodecs_mod.WEBCODECS_SEND_TIMEOUT_SECONDS
                     ):
                         await websocket.close()
+
+        def preview_end_reason() -> str | None:
+            if preview_owner is not None and preview_owner.inactive.is_set():
+                return "call_handoff" if preview_owner.call_handoff else "intercom_media_ended"
+            return None
 
         async def watch_webcodecs_client_close() -> None:
             nonlocal activity_deadline
@@ -1097,6 +1106,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     except MiniAppOperationError as exc:
                         await close_with_error(str(exc))
                         return websocket
+                    if not attached_webcodecs:
+                        preview_owner = getattr(entrance_lease, "native_owner", None)
+                    if terminal := preview_end_reason():
+                        await send_eos(terminal)
+                        return websocket
                     if not client_current():
                         return websocket
                     source = str(entrance_lease.local_sdp_path)
@@ -1188,6 +1202,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         raise
                     except webcodecs_mod.WebCodecsSourceError as exc:
                         send_source_eof = False
+                        if preview_end_reason():
+                            return
                         code = exc.code
                         if source_open_queued and entrance_lease is not None and (
                             webcodecs_mod.is_expected_pyav_handoff_exit(
@@ -1210,6 +1226,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         )
                     except Exception as exc:
                         send_source_eof = False
+                        if preview_end_reason():
+                            return
                         # On a proven call handoff PyAV may interrupt a
                         # blocked read when the upstream transport closes.
                         # It is a normal source terminal, not a camera fault.
@@ -1247,18 +1265,43 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         if send_source_eof:
                             await queue.put(("eos", "source_eof"))
 
-                async def watch_attached_output() -> None:
-                    try:
-                        await entrance_lease.wait_activation()
-                    except Exception:
-                        await queue.put(("error", "attached_webcodecs_bootstrap_not_ready"))
-                        return
-                    await owner.inactive.wait()
-                    await queue.put(("error", "attached_webcodecs_transport_closed"))
+                async def watch_native_output() -> None:
+                    if attached_webcodecs:
+                        # The sink may still be activating when its upstream
+                        # owner is lost. Both completions are independently
+                        # meaningful to this one viewer.
+                        inactive = asyncio.create_task(owner.inactive.wait())
+                        try:
+                            done, _ = await asyncio.wait(
+                                {inactive, entrance_lease.activation_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if inactive not in done:
+                                try:
+                                    await entrance_lease.wait_activation()
+                                except Exception:
+                                    await queue.put(("error", "attached_webcodecs_bootstrap_not_ready"))
+                                    return
+                                await inactive
+                        finally:
+                            inactive.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await inactive
+                        item = ("error", "attached_webcodecs_transport_closed")
+                    else:
+                        await preview_owner.inactive.wait()
+                        item = ("eos", "intercom_media_ended")
+                    if source_task is not None and not source_task.done() and not source_task.cancelling():
+                        source_task.cancel()
+                        log_event("source_cancel_requested")
+                    await queue.put(item)
 
-                if attached_webcodecs:
-                    attached_watch_task = self.controller.hass.async_create_task(
-                        watch_attached_output()
+                if terminal := preview_end_reason():
+                    await send_eos(terminal)
+                    return websocket
+                if attached_webcodecs or preview_owner is not None:
+                    owner_watch_task = self.controller.hass.async_create_task(
+                        watch_native_output()
                     )
                 source_task = self.controller.hass.async_create_task(produce_units())
                 duration = max(0.0, effective_deadline() - time.monotonic())
@@ -1274,6 +1317,9 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 server_closing = True
                                 break
                             item = await queue.get()
+                            if terminal := preview_end_reason():
+                                await send_eos(terminal)
+                                break
                             if activity_deadline_first() and not activity_current():
                                 reason = "viewer_inactive"
                                 server_closing = True
@@ -1500,6 +1546,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 reason = "cancelled"
             raise
         finally:
+            if terminal := preview_end_reason():
+                reason = terminal
+                _LOGGER.info("Comelit WebCodecs preview owner=%d terminal_cause=%s",
+                             preview_owner.generation, preview_owner.terminal_cause)
             _LOGGER.info(
                 webcodecs_mod.webcodecs_teardown_line(
                     entity_id,
@@ -1509,11 +1559,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             # One teardown body, one cancellation handler: whatever await is
             # interrupted, both child tasks are signalled synchronously before
             # this task unwinds, and the detached release keeps running.
-            if attached_watch_task is not None:
-                attached_watch_task.cancel()
+            if owner_watch_task is not None:
+                owner_watch_task.cancel()
             teardown_children = [
                 task
-                for task in (client_watch_task, source_task, attached_watch_task)
+                for task in (client_watch_task, source_task, owner_watch_task)
                 if task is not None
             ]
             try:
@@ -1521,7 +1571,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 # still deliver packets. Its PyAV owner remains the only
                 # thread that may close the container. Do not wait for the
                 # source before scheduling the independent lease release.
-                if source_task is not None and not source_task.done():
+                if source_task is not None and not source_task.done() and not source_task.cancelling():
                     source_task.cancel()
                     log_event("source_cancel_requested")
                 if release_task is None and entrance_lease is not None:

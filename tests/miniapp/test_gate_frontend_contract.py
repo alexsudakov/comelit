@@ -83,6 +83,10 @@ const model = (attributes) => ({
     state: Object.hasOwn(attributes, "_call") ? attributes._call :
       {state: "idle", attributes: {media_attached: false}},
   },
+  listenerStatus: {
+    state: Object.hasOwn(attributes, "_listener") ? attributes._listener :
+      {state: "ready", attributes: {preview_transport_ready: true}},
+  },
   entranceCamera: {
     entry: { entity_id: "camera.comelit_entrance" },
     state: { state: "idle", attributes },
@@ -175,6 +179,19 @@ def test_channel_gate_is_fail_closed_on_unconfirmed_state(tmp_path):
     for index in (8, 9, 10):
         assert result[index]["state"] == "unknown", (index, result[index])
         assert result[index]["closedBusy"] is True, (index, result[index])
+
+
+def test_channel_gate_requires_ready_listener_for_new_preview(tmp_path):
+    base = {"media_phase": "inactive", "media_active": False}
+    cases = [dict(base, _listener=None)]
+    cases += [dict(base, _listener={"state": state, "attributes": {"preview_transport_ready": True}})
+              for state in ("starting", "reconnecting", "error", "unknown")]
+    cases += [dict(base, _listener={"state": "ready", "attributes": {"preview_transport_ready": ready}})
+              for ready in (False, None, "true")]
+    for row in _channel_gate(cases, tmp_path):
+        assert row["closedBusy"] and not row["openBusy"]
+        assert row["state"] == "connecting"
+        assert row["closedLabel"] == "Подключение к домофону…"
 
 
 def test_channel_gate_distinguishes_live_attached_join_from_preview(tmp_path):

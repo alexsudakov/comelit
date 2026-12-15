@@ -353,6 +353,10 @@ def test_cancellation_during_open_closes_after_open_finishes(monkeypatch):
         )
         await asyncio.sleep(0)
         task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
         open_block.set()
         with pytest.raises(asyncio.CancelledError):
             await task

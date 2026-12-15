@@ -33,9 +33,11 @@ from ..const import (
     DOOR_ENTRANCE,
     DOOR_GATE,
     ENTRANCE_CAMERA_UNIQUE_ID,
+    LISTENER_STATUS_UNIQUE_ID,
     MAIN_ENTRANCE_UNIQUE_ID,
     MAIN_GATE_UNIQUE_ID,
 )
+from ..media_session import _await_shielded
 from .session import (
     MiniAppMediaGrantStore,
     MiniAppSession,
@@ -51,7 +53,7 @@ INTERCOM_UNIQUE_IDS = frozenset(
         "comelit_entrance_media_session",
         "comelit_main_entrance_open_door",
         "comelit_main_gate_open_door",
-        "comelit_listener_status",
+        LISTENER_STATUS_UNIQUE_ID,
         "comelit_call_state",
     }
 )
@@ -331,6 +333,9 @@ class ComelitMiniAppController:
                 and entry.get("unique_id") == ENTRANCE_CAMERA_UNIQUE_ID
             ):
                 allowed = SAFE_STATE_ATTRIBUTES | ENTRANCE_MEDIA_STATE_ATTRIBUTES
+            elif (entry.get("platform") == DOMAIN
+                  and entry.get("unique_id") == LISTENER_STATUS_UNIQUE_ID):
+                allowed = SAFE_STATE_ATTRIBUTES | {"preview_transport_ready"}
             payload[entity_id] = self._safe_state(
                 entity_id,
                 self.hass.states.get(entity_id),
@@ -694,18 +699,29 @@ class ComelitMiniAppController:
                 except Exception as exc:
                     raise MiniAppOperationError("intercom_media_busy") from exc
 
-                park_owner = self._webcodecs_entrance_park_owner
                 viewer_owner = owner
-                await self._cancel_webcodecs_entrance_park_timer_locked()
-                self._webcodecs_entrance_park_manager = None
-                self._webcodecs_entrance_park_owner = None
-                self._webcodecs_entrance_park_held = False
+
+                async def hand_back_park() -> None:
+                    await self._cancel_webcodecs_entrance_park_timer_locked()
+                    self._webcodecs_entrance_park_manager = None
+                    self._webcodecs_entrance_park_owner = None
+                    self._webcodecs_entrance_park_held = False
+                    await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_PARK_REASON, owner)
+
                 try:
-                    await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_PARK_REASON, park_owner)
-                except Exception as exc:
-                    # Avoid leaking a fresh viewer lease if the ownership
-                    # hand-off cannot be completed coherently.
-                    await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_VIEWER_REASON, viewer_owner)
+                    cancelled = await _await_shielded(asyncio.create_task(hand_back_park()))
+                    if cancelled is not None:
+                        raise cancelled
+                except (Exception, asyncio.CancelledError) as exc:
+                    # No lease has been returned to the handler yet. Finish
+                    # the scoped hand-back before its registry can retire.
+                    cancelled = await _await_shielded(asyncio.create_task(
+                        _release_preview_lease(manager, _WEBCODECS_ENTRANCE_VIEWER_REASON, viewer_owner)
+                    ))
+                    if cancelled is not None:
+                        raise cancelled
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
                     raise MiniAppOperationError("intercom_media_busy") from exc
 
                 if viewer_owner is not None and (getattr(transport, "preview_owner", None) is not viewer_owner or not manager.active):
@@ -732,25 +748,27 @@ class ComelitMiniAppController:
 
             try:
                 await self._await_webcodecs_manager_cleanup(manager)
-            except MiniAppOperationError as exc:
-                raise MiniAppOperationError("intercom_media_busy") from exc
-            if getattr(manager, "phase", None) != "inactive":
-                raise MiniAppOperationError("intercom_media_busy")
-
-            try:
+                if getattr(manager, "phase", None) != "inactive":
+                    raise MiniAppOperationError("intercom_media_busy")
                 await manager.async_acquire(
                     panel="entrance",
                     reason=_WEBCODECS_ENTRANCE_VIEWER_REASON,
                 )
             except Exception as exc:
-                code = (
-                    "intercom_media_busy"
-                    if str(exc) in {
-                        "attached_inbound_media_busy",
-                        "media_session_transition_busy",
-                    }
-                    else "intercom_media_start_failed"
-                )
+                code = {
+                    "listener_preview_not_ready": "intercom_transport_not_ready",
+                    "call_preview_admission_blocked": "intercom_media_uncertain",
+                    "media_teardown_not_confirmed": "intercom_media_uncertain",
+                    "media_teardown_unconfirmed": "intercom_media_uncertain",
+                    "webcodecs_cleanup_failed": "intercom_media_uncertain",
+                    "webcodecs_cleanup_conflict": "intercom_media_busy",
+                    "webcodecs_cleanup_timeout": "intercom_media_busy",
+                    "intercom_media_busy": "intercom_media_busy",
+                    "attached_inbound_media_busy": "intercom_media_busy",
+                    "media_preview_owner_busy": "intercom_media_busy",
+                    "media_preview_ended": "intercom_media_ended",
+                    "media_session_transition_busy": "intercom_media_busy",
+                }.get(str(exc), "intercom_media_start_failed")
                 raise MiniAppOperationError(code) from exc
 
             lease = MiniAppWebCodecsEntranceLease(

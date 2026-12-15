@@ -14,6 +14,11 @@ ssize_t harness_sendto(int, const void *, size_t, int,
 #define pseudo_tcp_socket_send harness_tcp_send
 #define pseudo_tcp_socket_get_error harness_tcp_error
 #define pseudo_tcp_socket_notify_packet harness_tcp_notify
+#define pseudo_tcp_socket_recv harness_tcp_recv
+#define pseudo_tcp_socket_close harness_tcp_close
+#define pseudo_tcp_socket_is_closed harness_tcp_is_closed
+#define pseudo_tcp_socket_get_next_clock harness_tcp_next_clock
+#define pseudo_tcp_socket_notify_clock harness_tcp_notify_clock
 #define g_get_monotonic_time harness_time
 #define socket harness_socket
 #define sendto harness_sendto
@@ -21,7 +26,12 @@ ssize_t harness_sendto(int, const void *, size_t, int,
 #undef sendto
 #undef socket
 #undef g_get_monotonic_time
+#undef pseudo_tcp_socket_notify_clock
 #undef pseudo_tcp_socket_get_error
+#undef pseudo_tcp_socket_get_next_clock
+#undef pseudo_tcp_socket_is_closed
+#undef pseudo_tcp_socket_close
+#undef pseudo_tcp_socket_recv
 #undef pseudo_tcp_socket_notify_packet
 #undef pseudo_tcp_socket_send
 #undef main
@@ -33,6 +43,47 @@ static unsigned notified;
 static gint64 time_us = G_USEC_PER_SEC;
 static int commands;
 static PseudoTcpSocket *const stream = (PseudoTcpSocket *)&sent_frame;
+
+static guint graceful_closes;
+static gboolean tcp_closed;
+static guint drain_reads;
+
+gint
+harness_tcp_recv(PseudoTcpSocket *socket, gchar *bytes, size_t len)
+{
+    assert(socket == stream && bytes && len);
+    ++drain_reads;
+    return 0;
+}
+
+void
+harness_tcp_close(PseudoTcpSocket *socket, gboolean force)
+{
+    assert(socket == stream && !force && pseudotcp_graceful_stop_started);
+    ++graceful_closes;
+}
+
+gboolean
+harness_tcp_is_closed(PseudoTcpSocket *socket)
+{
+    assert(socket == stream);
+    return tcp_closed;
+}
+
+gboolean
+harness_tcp_next_clock(PseudoTcpSocket *socket, guint64 *next)
+{
+    assert(socket == stream && next);
+    return !tcp_closed;
+}
+
+void
+harness_tcp_notify_clock(PseudoTcpSocket *socket)
+{
+    assert(socket == stream && pseudotcp_graceful_stop_started && !tcp_closed);
+    tcp_closed = TRUE;
+    pseudotcp_closed_cb(socket, 0, NULL);
+}
 
 gboolean
 harness_tcp_notify(PseudoTcpSocket *socket, const gchar *bytes, guint32 len)
@@ -495,13 +546,47 @@ p135_check_negative_recovery(void)
 }
 
 
+/* Each scenario models a fresh process with the same registered fixture.
+ * The test drives timeout callbacks explicitly using the shared fake clock. */
+static void
+reset_graceful_stop(void)
+{
+    tcp_closed = FALSE;
+    failed = FALSE;
+    pseudotcp_open = TRUE;
+    pseudotcp_graceful_stop_started = FALSE;
+    pseudotcp_graceful_stop_deadline_us = 0;
+    g_p116_native_exit_intentional_stop = FALSE;
+}
+
 static void
 p136_check_rotation(void)
 {
-    /* Idle cycle retains historical normal completion. */
     assert(!p136_rotation_busy());
     assert(absolute_timeout_cb(NULL) == G_SOURCE_REMOVE);
-    assert(!failed && !p136_rotation_deadline);
+    assert(!failed && !p136_rotation_deadline && pseudotcp_graceful_stop_started);
+    assert(graceful_closes == 1 && drain_reads == 1);
+    assert(pseudotcp_graceful_stop_poll_cb(NULL) == G_SOURCE_CONTINUE);
+    unsigned idle_sends = sends;
+    preview_open(1); /* Raced with the native shutdown boundary. */
+    v4_door_signal_pending = TRUE;
+    assert(v4_door_tick_cb(NULL) == G_SOURCE_REMOVE);
+    v4_door_signal_pending = FALSE;
+    assert(preview.stage == PREVIEW_IDLE && !p128_reserved && sends == idle_sends);
+    assert(absolute_timeout_cb(NULL) == G_SOURCE_REMOVE && graceful_closes == 1);
+    (void)pseudotcp_clock_cb(NULL); /* libnice completes the close inside notify_clock. */
+    assert(tcp_closed);
+    assert(!pseudotcp_open && !failed && p116_native_exit_is_intentional_stop(failed));
+    reset_graceful_stop();
+    preview_last_generation = 0;
+
+    assert(g_file_set_contents(STOP_FILE, "", 0, NULL));
+    assert(stop_check_cb(NULL) == G_SOURCE_CONTINUE && graceful_closes == 2);
+    assert(unlink(STOP_FILE) == 0);
+    tcp_closed = TRUE;
+    assert(pseudotcp_graceful_stop_poll_cb(NULL) == G_SOURCE_REMOVE);
+    assert(!failed && !pseudotcp_open);
+    reset_graceful_stop();
 
     /* A live preview drains via real existing protocol harness steps. */
     guint16 channel = open_preview("open 1\n");
@@ -518,7 +603,15 @@ p136_check_rotation(void)
     tick();
     rtpc_response(4, channel);
     assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+    time_us = deadline - 1;
     assert(p136_rotation_poll() && !failed && !p136_rotation_deadline);
+    assert(graceful_closes == 3 && pseudotcp_graceful_stop_deadline_us == deadline);
+    assert(pseudotcp_graceful_stop_poll_cb(NULL) == G_SOURCE_CONTINUE);
+    time_us = deadline;
+    tcp_closed = TRUE;
+    pseudotcp_closed_cb(stream, 0, NULL); /* Completion arrived after the shared bound. */
+    assert(failed);
+    reset_graceful_stop();
 
     /* CALL_INIT with no attached media must still defer. A foreign FIN
      * must not release this call. A local ACK blocked in the single writer
@@ -541,6 +634,10 @@ p136_check_rotation(void)
     block_write = FALSE;
     assert(p12_flush_tx());
     assert(p136_rotation_poll() && !failed && !p136_rotation_deadline);
+    assert(graceful_closes == 4);
+    tcp_closed = TRUE;
+    assert(pseudotcp_graceful_stop_poll_cb(NULL) == G_SOURCE_REMOVE && !failed);
+    reset_graceful_stop();
 
     /* A call with attached media at the absolute rotation bound is an
      * abnormal exit. Do not send a retry, clear the marker, or claim release. */
@@ -558,7 +655,13 @@ p136_check_rotation(void)
     assert(failed && !p136_rotation_deadline);
     assert(p128_attached_generation == 2 && p128_reserved &&
         access(p128_marker, F_OK) == 0 && !p134_current.release_seen);
-    assert(sends == before);
+    assert(sends == before && graceful_closes == 4);
+    reset_graceful_stop();
+    /* The existing controlled stop can be requested while an owner exists.
+     * An abnormal close callback still cannot certify its release. */
+    assert(p128_begin_graceful_stop(0, FALSE) == G_SOURCE_CONTINUE);
+    pseudotcp_closed_cb(stream, ETIMEDOUT, NULL);
+    assert(failed && p128_reserved && sends == before && graceful_closes == 5);
     printf("P136_NATIVE_ROTATION=PASS\n");
 }
 
@@ -622,6 +725,8 @@ main(int argc, char **argv)
                 check_rtp(TRUE);
             command(attempt == 1 ? "stop 1\n" : "stop 2\n");
             assert(preview.stop_requested && !preview.release_sent);
+            assert(strcmp(preview.terminal_cause, "LOCAL_STOP") == 0);
+            assert(p128_preview_first_rtp == (attempt == 2));
             check_preview_close(channel);
             tick();
             assert(preview.release_sent);
@@ -704,6 +809,40 @@ main(int argc, char **argv)
         peer_ctp(0, preview.ack, preview.release_ack, NULL, 0);
         tick();
         assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+        guint16 early = open_preview("open 6\n");
+        const guint8 extended_release[5] = {0, R37_OP_RELEASE, 7};
+        guint8 peer_sequence = preview.ack;
+        peer_message((preview.connection ^ 0x8000u) + 1u,
+            R37_CTP_FLAG_FIN, peer_sequence, preview.sequence,
+            extended_release, sizeof(extended_release));
+        assert(!preview.terminal_cause && !preview.stop_requested);
+        peer_ctp(R37_CTP_FLAG_FIN, peer_sequence, preview.sequence,
+            extended_release, sizeof(extended_release));
+        assert(strcmp(preview.terminal_cause, "PEER_RELEASE") == 0);
+        assert(preview.media_sent && !p128_preview_first_rtp);
+        command("stop 6\n");
+        tick();
+        check_preview_close(early);
+        tick();
+        rtpc_response(4, early);
+        assert(preview.stage == PREVIEW_IDLE && !p128_reserved);
+        guint16 next = open_preview("open 7\n");
+        assert(next != early && !preview.terminal_cause);
+        command("stop 6\n");
+        assert(preview.stage == PREVIEW_ACTIVE && !preview.stop_requested);
+        /* EOF terminates that owner. A negative scoped CLOSE leaves its
+         * reservation uncertain and keeps the first cause. */
+        assert(close(commands) == 0);
+        tick();
+        assert(strcmp(preview.terminal_cause, "STDIN_EOF") == 0);
+        check_preview_close(next);
+        write_le16(refusal, 0x01ef);
+        write_le16(refusal + 2, 4);
+        write_le16(refusal + 8, next);
+        receive(0, refusal, sizeof(refusal));
+        assert(preview.stage == PREVIEW_UNCERTAIN && p128_reserved);
+        assert(strcmp(preview.terminal_cause, "STDIN_EOF") == 0);
+        assert(unlink(p128_marker) == 0);
         return 0;
     }
 

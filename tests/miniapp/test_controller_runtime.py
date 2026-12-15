@@ -507,6 +507,14 @@ _entity_registry_module.async_get = lambda hass: hass.entity_registry
 _label_registry_module.async_get = lambda hass: hass.label_registry
 
 
+def _project_preview_readiness(hass, state, ready):
+    entity = "sensor.comelit_listener_status"
+    hass.entity_registry.entities[entity] = FakeRegistryEntry(
+        entity, "comelit", "comelit_listener_status"
+    )
+    hass.states._values[entity] = FakeState(state, {"preview_transport_ready": ready})
+
+
 def _controller(*, surveillance_label: str = ""):
     entries = [
         FakeRegistryEntry(
@@ -1994,6 +2002,67 @@ def test_webcodecs_entrance_live_path_uses_manager_local_sdp_and_releases(monkey
     assert manager.phase == "inactive"
     assert manager.active is False
     assert transport.active is False
+
+
+@pytest.mark.parametrize("during_open", [True, False])
+def test_webcodecs_preview_owner_loss_before_rtp_retires_exact_session(monkeypatch, during_open):
+    controller, hass = _controller(surveillance_label="Outside")
+    manager, transport = _install_webcodecs_entrance_runtime(hass)
+    token, _session = controller.sessions.create(424242, 12345678)
+    view = views_mod.MiniAppCameraWebCodecsView(controller)
+    registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
+    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.01)
+
+    async def run():
+        source_waiting = asyncio.Event()
+        allow_source_cleanup = asyncio.Event()
+        owner = types.SimpleNamespace(
+            generation=1, call_handoff=False, inactive=asyncio.Event(),
+            terminal_cause="PEER_RELEASE",
+        )
+        transport.preview_owner = owner
+
+        class Source(_EndlessUnitSource):
+            async def __anext__(self):
+                source_waiting.set()
+                await asyncio.Future()
+
+            async def aclose(self):
+                await allow_source_cleanup.wait()
+
+        async def open_sdp(_source):
+            if during_open:
+                source_waiting.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    await allow_source_cleanup.wait()
+            return Source()
+
+        monkeypatch.setattr(views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+        with _MSEWebSocketPatch(
+            monkeypatch,
+            _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
+            messages=("wait_forever",),
+        ):
+            task = asyncio.create_task(view.get(_mse_request(controller, token), "camera.comelit_entrance"))
+            try:
+                await asyncio.wait_for(source_waiting.wait(), timeout=1)
+                owner.inactive.set()
+                await asyncio.wait_for(asyncio.shield(task), timeout=1)
+                texts = _json_texts(_CaptureWebSocket.instances[-1])
+                assert texts[0]["type"] == "intercom_media_ready"
+                assert texts[-1] == {"type": "eos", "reason": "intercom_media_ended"}
+                assert len(manager.acquire_calls) == len(manager.release_calls) == 1
+                assert registry.active_count() == 1
+            finally:
+                allow_source_cleanup.set()
+                await asyncio.wait_for(task, timeout=1)
+                await registry.wait_until_released("camera.comelit_entrance", timeout=1)
+            assert registry.active_count() == 0
+
+    asyncio.run(run())
 
 
 def test_webcodecs_entrance_eos_reports_call_handoff_after_a_ring(monkeypatch):
@@ -4634,7 +4703,7 @@ def test_streaming_session_interrupted_by_a_call_is_explained_as_handoff(monkeyp
     manager, transport = _install_webcodecs_entrance_runtime(hass)
     transport.ring_observed = not scoped
     if scoped:
-        transport.preview_owner = types.SimpleNamespace(call_handoff=True)
+        transport.preview_owner = types.SimpleNamespace(call_handoff=True, inactive=asyncio.Event())
     token, _session = controller.sessions.create(424242, 12345678)
 
     async def streaming_then_failing(source):
@@ -4674,7 +4743,7 @@ def test_streaming_failure_without_a_ring_keeps_its_diagnostic(monkeypatch, scop
     _manager, transport = _install_webcodecs_entrance_runtime(hass)
     transport.ring_observed = scoped
     if scoped:
-        transport.preview_owner = types.SimpleNamespace(call_handoff=False)
+        transport.preview_owner = types.SimpleNamespace(call_handoff=False, inactive=asyncio.Event())
     token, _session = controller.sessions.create(424242, 12345678)
 
     async def streaming_then_failing(source):
@@ -5754,6 +5823,7 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
             assert attrs["media_phase"] == "inactive" and attrs["media_active"] is False
             hass.states._values["camera.comelit_entrance"] = FakeState("idle", attrs)
             hass.states._values["sensor.comelit_call_state"] = FakeState("idle", {"media_attached": False})
+            _project_preview_readiness(hass, "ready", runtime.preview_transport_ready)
             _, session = controller.sessions.create(424242, 12345678, now=1_800_000_000)
             case = {"name": mode, "bootstrap": controller.bootstrap(session), "state": controller.state_payload()}
             rows = projection_gate._run_card([case], tmp_path)
@@ -5799,9 +5869,12 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
         asyncio.run(scenario(mode))
 
 
-def test_p136_b01_admission_requires_ordered_exact_child_evidence():
+def test_p136_b01_admission_requires_ordered_exact_child_evidence(monkeypatch):
     _load_component_module = _load(ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_p136_optionf_replay")._load_component_module
     runtime_mod = _load_component_module(str(ROOT), "runtime")
+    def unexpected_signal(*args):
+        pytest.fail("Door signal sent during rotation")
+    monkeypatch.setattr(runtime_mod, "os", types.SimpleNamespace(kill=unexpected_signal))
     async def run():
         runtime = runtime_mod.ComelitRingRuntime(None, None, entry=None, device_uuid="", vip_token="", oauth=None)
         old_process = types.SimpleNamespace(returncode=1)
@@ -5822,12 +5895,16 @@ def test_p136_b01_admission_requires_ordered_exact_child_evidence():
         runtime._observe_media_control(old_process, "P135_TRANSPORT_GUARD=PASS")
         observe("P135_RESERVATION_RECOVERY=BLOCKED", "V4_RING_LISTENER_READY=true")
         assert not runtime.preview_local_recovery_confirmed(old)
-        p = types.SimpleNamespace(returncode=None, stdin=types.SimpleNamespace(is_closing=lambda: False, write=lambda data: None))
+        p = types.SimpleNamespace(pid=123, returncode=None, stdin=types.SimpleNamespace(is_closing=lambda: False, write=lambda data: None))
         runtime._process = p
         observe("P135_TRANSPORT_GUARD=PASS", "P128_CONTROL_READY=true", "P135_RESERVATION_RECOVERY=NO_STALE")
         assert not runtime.preview_local_recovery_confirmed(old)
+        assert not runtime.preview_transport_ready
         observe("V4_RING_LISTENER_READY=true")
         assert runtime.preview_local_recovery_confirmed(old)
+        assert runtime.preview_transport_ready
+        with pytest.raises(runtime_mod.ComelitRingRuntimeError, match="listener_preview_not_ready"):
+            runtime.request_preview(lambda _: None, expected_process=old_process)
         runtime._stop_unconfirmed = True
         assert not runtime.preview_local_recovery_confirmed(old)
         runtime._stop_unconfirmed = False
@@ -5839,8 +5916,31 @@ def test_p136_b01_admission_requires_ordered_exact_child_evidence():
         observe("V4_RING_LISTENER_READY=true")
         assert not runtime.preview_local_recovery_confirmed(new)
         assert not runtime.preview_local_recovery_confirmed(old)
-        with pytest.raises(runtime_mod.ComelitRingRuntimeError):
+        with pytest.raises(runtime_mod.ComelitRingRuntimeError, match="media_preview_owner_busy"):
             runtime.request_preview(lambda line: None)
+        runtime._observe_media_control(old_process, "P136_LISTENER_ROTATION=IDLE")
+        assert runtime.preview_transport_ready
+        door_jobs = []
+        async def door_job(fn, *args):
+            door_jobs.append((fn, args))
+            if fn is runtime_mod._write_door_target:
+                # The marker arrives while the target file is being prepared.
+                observe("P136_LISTENER_ROTATION=IDLE", "V4_RING_LISTENER_READY=true")
+        runtime._hass = types.SimpleNamespace(
+            async_add_executor_job=door_job, bus=types.SimpleNamespace(async_fire=lambda *_: None),
+        )
+        gate = await runtime.async_open_door("gate")
+        assert gate["state"] == "FAILED_SAFE" and not gate["one_shot_sequence_sent"]
+        assert door_jobs == [
+            (runtime_mod._write_door_target, ("gate",)), (runtime_mod._remove_door_target, ()),
+        ]
+        assert runtime._door_result_future is None
+        entrance = await runtime.async_open_door("entrance")
+        assert entrance["state"] == "FAILED_SAFE" and entrance["operation_id"] is None
+        assert len(door_jobs) == 2
+        assert not runtime.preview_transport_ready
+        with pytest.raises(runtime_mod.ComelitRingRuntimeError, match="listener_preview_not_ready"):
+            runtime.request_preview(lambda _: None)
     asyncio.run(run())
 
 def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(monkeypatch, tmp_path):
@@ -5963,7 +6063,8 @@ def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(mo
         supervisor = supervisor_mod.ComelitRuntimeSupervisor(hass, runtime, entry=entry)
         sensor = sensor_mod.ComelitCallStateSensor(runtime)
         transport = transport_mod.ComelitEntranceMediaTransport(
-            hass, None, entry=entry, device_uuid="", vip_token="", oauth=None, runtime=runtime
+            hass, None, entry=entry, device_uuid="", vip_token="", oauth=None, runtime=runtime,
+            preview_dispatch_ready=lambda: supervisor.preview_transport_ready,
         )
         async def shim_start():
             transport._video_recovery_shim = Shim()
@@ -6017,8 +6118,12 @@ def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(mo
             await supervisor.async_start()
             await until(lambda: len(children) >= 1 and children[0].negotiated.is_set())
             old = children[0]
+            assert sensor.native_value == "idle"
+            with pytest.raises(controller_mod.MiniAppOperationError, match="intercom_transport_not_ready"):
+                await controller.acquire_webcodecs_entrance(target)
+            assert opens() == 0 and transport._video_recovery_shim is None
             old.lines("P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true")
-            await until(lambda: runtime.listener_ready)
+            await until(lambda: supervisor.preview_transport_ready)
             if with_preview:
                 old_lease = await controller.acquire_webcodecs_entrance(target)
             ring(old, 1)
@@ -6052,6 +6157,8 @@ def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(mo
                        for k in ("panel", "event_id", "started_at"))
             assert "idle" not in states_seen[first_ring_index:]
             assert opens() == expected
+            await until(lambda: supervisor.preview_transport_ready)
+            _project_preview_readiness(hass, supervisor.state, supervisor.preview_transport_ready)
             _, session = controller.sessions.create(424242, 12345678, now=1_800_000_000)
             case = {"name": "recovered-call", "bootstrap": controller.bootstrap(session),
                     "state": controller.state_payload()}
@@ -6105,6 +6212,17 @@ def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(mo
             new.lines("P128_ATTACHED_TERMINAL=9")
             await until(lambda: manager.call_recovery_admission_confirmed)
             assert opens() == expected
+
+            async def begin_rotation_during_setup():
+                await shim_start()
+                runtime._observe_media_control(new, "P136_LISTENER_ROTATION=IDLE")
+
+            with monkeypatch.context() as race:
+                race.setattr(transport, "_async_start_video_recovery_shim", begin_rotation_during_setup)
+                with pytest.raises(controller_mod.MiniAppOperationError, match="intercom_transport_not_ready"):
+                    await controller.acquire_webcodecs_entrance(target)
+            assert opens() == expected and not manager.active
+            runtime._preview_admission_proof = proof  # Continue the READY fixture after the simulated race.
 
             lease = await controller.acquire_webcodecs_entrance(target)
             assert opens() == expected + 1 and manager.active

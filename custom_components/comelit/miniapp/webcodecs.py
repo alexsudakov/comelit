@@ -793,14 +793,23 @@ class H264AccessUnitSource:
                 pps=pps,
                 codec=codec,
             )
-        except asyncio.CancelledError:
-            await cls._close_owner(owner)
-            raise
-        except WebCodecsSourceError:
-            await cls._close_owner(owner)
-            raise
-        except Exception as exc:
-            await cls._close_owner(owner)
+        except (Exception, asyncio.CancelledError) as exc:
+            try:
+                await cls._close_owner(owner)
+            finally:
+                # The caller has no source handle yet. Keep its opening task
+                # as the registry barrier even if cancellation interrupts
+                # close while the worker is still opening the container.
+                cancelled = None
+                while not owner.finished.done():
+                    try:
+                        await _await_owner_future(owner.finished)
+                    except asyncio.CancelledError as interruption:
+                        cancelled = interruption
+                if cancelled is not None:
+                    raise cancelled
+            if isinstance(exc, (WebCodecsSourceError, asyncio.CancelledError)):
+                raise
             raise WebCodecsSourceError("source_open_failed") from exc
 
     @classmethod
@@ -984,6 +993,9 @@ _WEBSOCKET_SESSION_REASONS = frozenset(
         "attached_webcodecs_session_limit",
         "attached_webcodecs_browser_unsupported",
         "intercom_media_busy",
+        "intercom_transport_not_ready",
+        "intercom_media_uncertain",
+        "intercom_media_ended",
         "intercom_media_start_failed",
         "intercom_media_unavailable",
         "invalid_webcodecs_command",

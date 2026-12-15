@@ -41,13 +41,13 @@ typedef struct _PseudoTcpCallbacks {
 
 gpointer pseudo_tcp_socket_new();
 gboolean pseudo_tcp_socket_connect();
-gboolean pseudo_tcp_socket_close();
+void pseudo_tcp_socket_close(PseudoTcpSocket *, gboolean);
 gboolean pseudo_tcp_socket_is_closed();
 gint pseudo_tcp_socket_get_error();
 gint pseudo_tcp_socket_send();
-gint pseudo_tcp_socket_recv();
+gint pseudo_tcp_socket_recv(PseudoTcpSocket *, gchar *, size_t);
 void pseudo_tcp_socket_notify_mtu();
-void pseudo_tcp_socket_notify_clock();
+void pseudo_tcp_socket_notify_clock(PseudoTcpSocket *);
 gboolean pseudo_tcp_socket_get_next_clock();
 gboolean pseudo_tcp_socket_notify_packet();
 PseudoTcpState pseudo_tcp_socket_get_state();

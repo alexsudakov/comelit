@@ -210,6 +210,7 @@ async function checkEntranceLifecycle() {
   card._entityRegistry = [
     {entity_id: camera, platform: "comelit", unique_id: "comelit_entrance_camera"},
     {entity_id: callEntity, platform: "comelit", unique_id: "comelit_call_state"},
+    {entity_id: "sensor.listener", platform: "comelit", unique_id: "comelit_listener_status"},
   ];
   card._bindHandlers();
   const click = () => button.dispatchEvent(new Event("click"));
@@ -218,7 +219,11 @@ async function checkEntranceLifecycle() {
     card.hass = {
       ...card._hass,
       comelitMiniApp: true,
-      states: {[camera]: cameraState, [callEntity]: state},
+      states: {
+        [camera]: cameraState,
+        [callEntity]: state,
+        "sensor.listener": {state: "ready", attributes: {preview_transport_ready: true}},
+      },
     };
   };
   const open = async (eventId) => {
@@ -353,7 +358,7 @@ async function checkEntranceLifecycle() {
   assert.equal(draws, beforeBackground);
   const stateRead = deferred();
   let reads = 0;
-  card._hass.readComelitCallState = () => { reads++; return stateRead.promise; };
+  card._hass.callApi = () => { reads++; return stateRead.promise; };
   document.hidden = false;
   card._onEntranceVisibility();
   card._onEntrancePageShow();
@@ -371,7 +376,7 @@ async function checkEntranceLifecycle() {
     if (!card._intercomViewerOpen) socket = await open("ring-b");
     card._pauseEntrance();
     const read = deferred();
-    card._hass.readComelitCallState = () => read.promise;
+    card._hass.callApi = () => read.promise;
     const resume = card._resumeEntrance();
     if (outcome === "denied") read.reject(new Error("state read denied"));
     else if (outcome === "ended") read.resolve(idle);
