@@ -15,8 +15,9 @@
   let hass = null;
   let actionNonce = null;
   let refreshTimer = null;
-  let refreshInFlight = false;
+  let refreshInFlight = 0;
   let stateReadGeneration = 0;
+  const STATE_READ_TIMEOUT_MS = 8000;
   const MAX_DIAGNOSTICS_COUNTERS = 16;
   const MSE_NEGOTIATION_TIMEOUT_MS = 8000;
   const MSE_FIRST_CHUNK_TIMEOUT_MS = 8000;
@@ -1797,11 +1798,8 @@
     return {
       states: bootstrap.states || {},
       comelitMiniApp: true,
-      readComelitCallState: async (entityId) => {
-        stateReadGeneration += 1;
-        const result = await fetchJson("/api/comelit/miniapp/state");
-        return result.states?.[entityId];
-      },
+      comelitStateFresh: true,
+      refreshComelitState: () => refreshState({fresh: true}),
       callWS: async (message) => {
         if (message?.type === "config/entity_registry/list") {
           return bootstrap.entity_registry || [];
@@ -1841,9 +1839,9 @@
           // Never retry the Door action. Only refresh state and obtain a new
           // nonce for a later, explicit user click.
           try {
+            const generation = ++stateReadGeneration;
             await refreshBootstrap();
-            hass.states = bootstrap.states || {};
-            card.hass = hass;
+            if (generation === stateReadGeneration) applyState(bootstrap);
           } catch (_) {
             // Preserve the original action error.
           }
@@ -1857,24 +1855,35 @@
     if (exitInFlight || exitAttempted) return;
     if (hass) {
       hass.states = result.states || {};
+      hass.comelitStateFresh = true;
       card.hass = hass;
       startupStatus.classList.add("ready");
     }
   }
 
-  async function refreshState() {
-    if (refreshInFlight) {
-      return;
-    }
-    refreshInFlight = true;
-    const generation = stateReadGeneration;
+  async function refreshState({fresh = false} = {}) {
+    if (!fresh && refreshInFlight) return;
+    const generation = ++stateReadGeneration;
+    refreshInFlight = generation;
+    const request = new AbortController();
+    const timeout = setTimeout(() => request.abort(), STATE_READ_TIMEOUT_MS);
     try {
-      const result = await fetchJson("/api/comelit/miniapp/state");
-      if (generation === stateReadGeneration) {
-        applyState(result);
+      const result = await fetchJson("/api/comelit/miniapp/state", {
+        signal: request.signal,
+      });
+      if (generation !== stateReadGeneration || exitInFlight || exitAttempted) return;
+      applyState(result);
+      return result.states;
+    } catch (error) {
+      if (generation !== stateReadGeneration || exitInFlight || exitAttempted) return;
+      if (hass) {
+        hass.comelitStateFresh = false;
+        card.hass = hass;
       }
+      throw error;
     } finally {
-      refreshInFlight = false;
+      clearTimeout(timeout);
+      if (refreshInFlight === generation) refreshInFlight = 0;
     }
   }
 
@@ -1958,6 +1967,8 @@
     startupStatus.textContent = "Подключено";
     startupStatus.classList.add("ready");
     if (exitButton && typeof telegram?.close === "function") exitButton.hidden = false;
+    telegram.onEvent?.("deactivated", () => card._onEntrancePageHide());
+    telegram.onEvent?.("activated", () => card._onEntrancePageShow());
     scheduleRefresh();
   }
 

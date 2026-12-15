@@ -68,6 +68,8 @@ class ComelitCard extends HTMLElement {
     this._entranceResumeGeneration = 0;
     this._entranceBlocked = false;
     this._entranceResuming = false;
+    this._entranceChecking = false;
+    this._entranceNeedsRefresh = false;
     this._onEntranceVisibility = () => {
       if (document.hidden) this._pauseEntrance();
       else this._resumeEntrance();
@@ -932,8 +934,13 @@ class ComelitCard extends HTMLElement {
       // The backend still rechecks native ownership when OPEN is requested.
       const call = model.callState?.state;
       const callAttrs = call?.attributes || {};
+      const listener = model.listenerStatus?.state;
+      const previewReady =
+        this._hass?.comelitStateFresh !== false &&
+        listener?.state === "ready" &&
+        listener.attributes?.preview_transport_ready === true;
       if (call?.state === "idle" && callAttrs.media_attached === false) {
-        channelState = "idle";
+        channelState = previewReady ? "idle" : "connecting";
       } else if (
         call?.state === "ringing" &&
         callAttrs.panel === "entrance" &&
@@ -948,7 +955,7 @@ class ComelitCard extends HTMLElement {
           callAttrs.media_attached === false &&
           ["entrance", "gate"].includes(callAttrs.panel) &&
           typeof callAttrs.event_id === "string" && callAttrs.event_id.length > 0;
-        channelState = recovered ? "idle" : "error";
+        channelState = recovered ? (previewReady ? "idle" : "connecting") : "error";
       }
     } else if (
       ["starting", "active", "stopping"].includes(phase) ||
@@ -975,6 +982,7 @@ class ComelitCard extends HTMLElement {
       camera.channelPhase === "active" &&
       call?.state === "idle" && call.attributes?.media_attached === false;
     return !this._intercomViewerOpen && (
+      this._entranceChecking || this._entranceResuming ||
       Boolean(this._intercomViewerElement) ||
       (!["idle", "attached"].includes(camera.channelState) && !canJoinPark)
     );
@@ -985,6 +993,9 @@ class ComelitCard extends HTMLElement {
       return null;
     }
     const camera = this._cameraPresentation(model);
+    if (this._entranceChecking || this._entranceResuming || camera.channelState === "connecting") {
+      return "Подключение к домофону…";
+    }
     if (camera.channelState === "error") {
       return "Камера недоступна";
     }
@@ -1245,31 +1256,7 @@ class ComelitCard extends HTMLElement {
       "[data-intercom-camera-toggle]",
     );
     if (cameraToggle) {
-      cameraToggle.addEventListener("click", () => {
-        const model = this._intercomModel();
-        const camera = this._cameraPresentation(model);
-        if (this._intercomViewerOpen) {
-          this.endEntranceViewing();
-        } else if (
-          camera.available &&
-          this._activeTab === "intercom" &&
-          this._selectedIntercomPanel === "entrance" &&
-          !document.hidden &&
-          !this._intercomChannelBusy(model)
-        ) {
-          const call = this._callPresentation();
-          this._entranceIntent = {
-            entityId: camera.entityId,
-            eventId: camera.channelState === "attached" ? call.eventId : null,
-            callState: call.state,
-            callEventId: call.eventId,
-            generation: ++this._intercomViewerGeneration,
-          };
-          this._entranceParkUntil = 0;
-          this._mountIntercomViewer();
-        }
-        this._updateDynamicState();
-      });
+      cameraToggle.addEventListener("click", () => this._toggleEntrance());
     }
 
     for (const button of this.shadowRoot.querySelectorAll("[data-door-action]")) {
@@ -1279,7 +1266,60 @@ class ComelitCard extends HTMLElement {
     }
   }
 
+  _canOpenEntrance(model) {
+    return this._cameraPresentation(model).available &&
+      this._activeTab === "intercom" &&
+      this._selectedIntercomPanel === "entrance" &&
+      !document.hidden &&
+      (!this._hass?.comelitMiniApp || window.Telegram?.WebApp?.isActive !== false) &&
+      !this._intercomChannelBusy(model);
+  }
+
+  async _toggleEntrance() {
+    if (this._intercomViewerOpen) {
+      this.endEntranceViewing();
+      this._updateDynamicState();
+      return;
+    }
+    const initial = this._intercomModel();
+    if (!this._canOpenEntrance(initial)) return;
+    const requested = this._callPresentation();
+    const refresh = this._hass.refreshComelitState;
+    if (refresh && this._cameraPresentation(initial).channelState === "idle") {
+      const generation = ++this._entranceResumeGeneration;
+      this._entranceChecking = true;
+      this._updateDynamicState();
+      let states;
+      try {
+        states = await refresh();
+      } catch (_) {
+        // The adapter publishes the failed refresh in the current state.
+      }
+      if (generation !== this._entranceResumeGeneration) return;
+      this._entranceChecking = false;
+      this._updateDynamicState();
+      if (!states) return;
+    }
+    const model = this._intercomModel();
+    if (!this._canOpenEntrance(model)) return;
+    const camera = this._cameraPresentation(model);
+    const call = this._callPresentation();
+    if (call.state !== requested.state || call.eventId !== requested.eventId ||
+        call.mediaAttached !== requested.mediaAttached) return;
+    this._entranceIntent = {
+      entityId: camera.entityId,
+      eventId: camera.channelState === "attached" ? call.eventId : null,
+      callState: call.state,
+      callEventId: call.eventId,
+      generation: ++this._intercomViewerGeneration,
+    };
+    this._entranceParkUntil = 0;
+    this._mountIntercomViewer();
+    this._updateDynamicState();
+  }
+
   _leaveEntrance() {
+    if (this._entranceChecking) this.endEntranceViewing();
     const intent = this._entranceIntent;
     const viewer = this._intercomViewerElement;
     // A quick return and another tab switch must not interrupt a pending park.
@@ -1455,6 +1495,7 @@ class ComelitCard extends HTMLElement {
     this._entranceIntent = undefined;
     this._entranceBlocked = false;
     this._entranceResuming = false;
+    this._entranceChecking = false;
     const viewer = this._intercomViewerElement;
     this._intercomViewerElement = undefined;
     const target = this.shadowRoot?.querySelector("#intercom-viewer");
@@ -1487,28 +1528,43 @@ class ComelitCard extends HTMLElement {
   }
 
   _pauseEntrance() {
-    if (!this._entranceIntent) return;
     this._entranceResumeGeneration += 1;
-    this._entranceBlocked = true;
+    this._entranceNeedsRefresh = Boolean(this._hass?.refreshComelitState);
+    this._entranceChecking = false;
     this._entranceResuming = false;
-    this._intercomViewerElement?.blockPresentation(true);
+    if (this._entranceIntent) {
+      this._entranceBlocked = true;
+      this._intercomViewerElement?.blockPresentation(true);
+    }
   }
 
   async _resumeEntrance() {
-    if (document.hidden || !this._entranceBlocked || this._entranceResuming) return;
+    if (document.hidden || this._entranceResuming ||
+        (this._hass?.comelitMiniApp && window.Telegram?.WebApp?.isActive === false) ||
+        (!this._entranceBlocked && !this._entranceNeedsRefresh)) return;
     this._entranceResuming = true;
     const generation = this._entranceResumeGeneration;
     const intent = this._entranceIntent;
     const viewer = this._intercomViewerElement;
     const socket = viewer?.liveSocket;
-    const entityId = this._intercomModel().callState.entry?.entity_id;
-    let state;
+    const model = this._intercomModel();
+    const entityId = model.callState.entry?.entity_id;
+    const needsActivePreview = intent && !intent.eventId;
+    let state, cameraState;
+    this._updateDynamicState();
     try {
-      if (entityId) {
-        const hass = this._hass;
-        state = hass.readComelitCallState
-          ? await hass.readComelitCallState(entityId)
-          : await hass.callApi("GET", `states/${encodeURIComponent(entityId)}`);
+      const hass = this._hass;
+      if (hass.refreshComelitState) {
+        const states = await hass.refreshComelitState();
+        state = states?.[entityId];
+        cameraState = states?.[intent?.entityId];
+      } else if (entityId) {
+        [state, cameraState] = await Promise.all([
+          hass.callApi("GET", `states/${encodeURIComponent(entityId)}`),
+          needsActivePreview
+            ? hass.callApi("GET", `states/${encodeURIComponent(intent.entityId)}`)
+            : undefined,
+        ]);
       }
     } catch (_) {
       // The frame stays blank unless a fresh read confirms this intent.
@@ -1519,7 +1575,13 @@ class ComelitCard extends HTMLElement {
       viewer !== this._intercomViewerElement
     ) return;
     this._entranceResuming = false;
-    if (!state || !socket || viewer.liveSocket !== socket || !this._entranceIntentMatches(state)) {
+    this._entranceNeedsRefresh = false;
+    this._updateDynamicState();
+    if (!intent) return;
+    const previewActive = cameraState?.attributes?.media_phase === "active" &&
+      cameraState.attributes.media_active === true;
+    if (!state || !socket || viewer.liveSocket !== socket || !this._entranceIntentMatches(state) ||
+        (needsActivePreview && !previewActive)) {
       this.endEntranceViewing("Видео недоступно.");
       this._updateDynamicState();
       return;
@@ -1571,7 +1633,11 @@ class ComelitCard extends HTMLElement {
         const reason = event.detail?.reason;
         this.endEntranceViewing(reason === "call_handoff"
           ? "Просмотр завершён из-за входящего вызова."
-          : "Видео подъезда недоступно.");
+          : reason === "intercom_transport_not_ready" ? undefined : "Видео подъезда недоступно.");
+        if (reason === "intercom_transport_not_ready" && this._hass.refreshComelitState) {
+          this._entranceNeedsRefresh = true;
+          this._resumeEntrance();
+        }
         this._updateDynamicState();
       });
       this._intercomViewerElement = viewer;

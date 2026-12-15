@@ -11,6 +11,11 @@ const viewerPath = path.resolve(
   "../../custom_components/comelit/frontend/miniapp/webcodecs.js",
 );
 
+const hostPath = path.resolve(
+  __dirname,
+  "../../custom_components/comelit/frontend/miniapp/host.js",
+);
+
 async function main() {
   const browser = await chromium.launch({
     headless: true,
@@ -189,6 +194,10 @@ async function main() {
             state: "idle",
             attributes: {media_attached: false},
           },
+          "sensor.comelit_listener_status": {
+            state: "ready",
+            attributes: {preview_transport_ready: true},
+          },
           "camera.comelit_entrance": {
             state: "idle",
             // The integration publishes the media-manager state on every write;
@@ -204,6 +213,12 @@ async function main() {
         callWS: async (message) => {
           if (message?.type === "config/entity_registry/list") {
             return [
+              {
+                entity_id: "sensor.comelit_listener_status",
+                platform: "comelit",
+                unique_id: "comelit_listener_status",
+                labels: [],
+              },
               {
                 entity_id: "sensor.comelit_call_state",
                 platform: "comelit",
@@ -1145,6 +1160,197 @@ async function main() {
       background: 2, blocked: 2, resumed: 3, backpressure: 3, afterClose: 3,
       cleared: true, exit: 0});
     console.log("P136_VIEWER_ACTIVITY_BROWSER=PASS");
+
+    // Actual Mini App host plus shared card. Control when state requests
+    // finish, including an older successful poll resolving after foreground.
+    const hostBase = await page.evaluate(() => {
+      const fixture = document.getElementById("card");
+      const states = {...fixture._hass.states, "sensor.comelit_call_state": {
+        state: "idle", attributes: {media_attached: false},
+      }};
+      const registry = fixture._entityRegistry;
+      fixture.remove();
+      document.body.insertAdjacentHTML("beforeend", `
+        <div id="startupStatus"></div><div id="fatalError"></div>
+        <button id="exitMiniApp" hidden></button><comelit-card id="comelitCard"></comelit-card>
+      `);
+      const responses = [];
+      const events = {};
+      const originalInterval = window.setInterval;
+      window.setInterval = (callback, delay) => {
+        if (delay === 2000) {
+          window.__previewStatePoll = callback;
+          return 0;
+        }
+        return originalInterval(callback, delay);
+      };
+      window.Telegram = {WebApp: {
+        initData: "browser-fixture", ready() {}, expand() {}, close() {},
+        isActive: true, onEvent(name, callback) { events[name] = callback; },
+      }};
+      const ok = data => ({ok: true, json: async () => data});
+      window.fetch = async (url, options) => {
+        if (url.endsWith("/session")) return ok({});
+        if (url.endsWith("/bootstrap")) return ok({
+          states, entity_registry: registry, surveillance_entities: [],
+        });
+        if (url.endsWith("/state")) return new Promise((resolve, reject) => {
+          responses.push(resolve);
+          const signal = options?.signal;
+          signal?.addEventListener("abort", () => reject(signal.reason), {once: true});
+        });
+        throw new Error("Unexpected fetch " + url);
+      };
+      window.__previewState = {
+        responses, events,
+        resolve(index, state, active = false) {
+          const entrance = states["camera.comelit_entrance"];
+          responses[index](ok({states: {
+            ...states,
+            "sensor.comelit_listener_status": {
+              state, attributes: {preview_transport_ready: state === "ready"},
+            },
+            "camera.comelit_entrance": {...entrance, attributes: {
+              ...entrance.attributes,
+              media_phase: active ? "active" : "inactive", media_active: active,
+            }},
+          }}));
+        },
+      };
+      return window.__webcodecs.sockets.length;
+    });
+    await page.addScriptTag({path: hostPath});
+    const toggle = page.locator("#comelitCard").locator("[data-intercom-camera-toggle]");
+    await toggle.waitFor();
+    await page.waitForFunction(() => window.__previewStatePoll &&
+      document.querySelector("#comelitCard").shadowRoot.querySelector("[data-intercom-camera-toggle]")?.disabled === false);
+    await page.evaluate(() => {
+      window.__previewStatePoll(); // Older poll sees READY.
+      window.Telegram.WebApp.isActive = false;
+      window.__previewState.events.deactivated();
+      window.Telegram.WebApp.isActive = true;
+      window.__previewState.events.activated();
+      window.__previewState.resolve(1, "starting");
+    });
+    await page.waitForFunction(() => document.querySelector("#comelitCard")._hass.states[
+      "sensor.comelit_listener_status"].state === "starting");
+    await page.evaluate(() => window.__previewState.resolve(0, "ready"));
+    assert.equal(await toggle.isDisabled(), true);
+    for (const [index, state] of [[2, "reconnecting"], [3, "error"], [4, "unknown"], [5, "ready"]]) {
+      await page.evaluate(([i, value]) => {
+        window.__previewStatePoll();
+        window.__previewState.resolve(i, value);
+      }, [index, state]);
+      await page.waitForFunction(value => document.querySelector("#comelitCard")._hass.states[
+        "sensor.comelit_listener_status"].state === value, state);
+      assert.equal(await toggle.isDisabled(), state !== "ready");
+      assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase);
+    }
+
+    await toggle.click();
+    await page.evaluate(() => window.__previewState.resolve(6, "starting"));
+    await page.waitForFunction(() => document.querySelector("#comelitCard")._hass.states[
+      "sensor.comelit_listener_status"].state === "starting");
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase);
+    await page.evaluate(() => {
+      window.__previewStatePoll();
+      window.__previewState.resolve(7, "ready");
+    });
+    await toggle.click();
+    await page.evaluate(() => window.__previewState.resolve(8, "ready"));
+    await page.waitForFunction(index => window.__webcodecs.sockets[index]?.sent.length === 1, hostBase);
+    await page.evaluate(index => window.__webcodecs.sockets[index].emitText({
+      type: "error", code: "intercom_transport_not_ready",
+    }), hostBase);
+    await page.evaluate(() => window.__previewState.resolve(9, "reconnecting"));
+    assert.equal(await toggle.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 1);
+    await page.evaluate(() => {
+      window.__previewStatePoll();
+      window.__previewState.resolve(10, "ready");
+    });
+    await toggle.click();
+    await page.evaluate(() => window.__previewState.resolve(11, "ready"));
+    await page.waitForFunction(index => window.__webcodecs.sockets[index + 1]?.sent.length === 1, hostBase);
+    const liveResume = await page.evaluate(async index => {
+      const card = document.querySelector("#comelitCard");
+      const viewer = card._intercomViewerElement;
+      const socket = window.__webcodecs.sockets[index + 1];
+      socket.emitText({type: "intercom_media_ready", viewer_activity: true});
+      window.Telegram.WebApp.isActive = false;
+      window.__previewState.events.deactivated();
+      const blocked = viewer._presentationBlocked;
+      window.Telegram.WebApp.isActive = true;
+      const resumed = card._resumeEntrance();
+      window.__previewState.resolve(12, "ready", true);
+      await resumed;
+      return blocked && !viewer._presentationBlocked && viewer.liveSocket === socket;
+    }, hostBase);
+    assert.equal(liveResume, true);
+    const retiredResume = await page.evaluate(async () => {
+      const card = document.querySelector("#comelitCard");
+      const socket = card._intercomViewerElement.liveSocket;
+      window.__previewState.events.deactivated();
+      const resumed = card._resumeEntrance();
+      window.__previewState.resolve(13, "ready"); // Native owner is already gone.
+      await resumed;
+      return !card._intercomViewerOpen && socket.readyState === WebSocket.CLOSED;
+    });
+    assert.equal(retiredResume, true);
+    assert.equal(await toggle.isDisabled(), false);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 2);
+
+    // Let both foreground and click reads stall until the host deadline.
+    // A later poll can restore READY, without opening a socket on its own.
+    for (const foreground of [true, false]) {
+      const requestIndex = await page.evaluate(foreground => {
+        const fixture = window.__previewState;
+        const originalTimeout = window.setTimeout;
+        fixture.expireRead = null;
+        window.setTimeout = (callback, delay, ...args) => {
+          if (delay === 8000) {
+            fixture.expireRead = callback;
+            window.setTimeout = originalTimeout;
+          }
+          return originalTimeout(callback, delay, ...args);
+        };
+        if (foreground) {
+          fixture.events.deactivated();
+          fixture.events.activated();
+          return fixture.responses.length - 1;
+        }
+        return fixture.responses.length;
+      }, foreground);
+      if (!foreground) await toggle.click();
+      assert.equal(await toggle.isDisabled(), true);
+      await page.evaluate(index => {
+        const fixture = window.__previewState;
+        window.__previewStatePoll();
+        if (fixture.responses.length !== index + 1) throw new Error("Overlapping state poll");
+        fixture.expireRead();
+      }, requestIndex);
+      await page.waitForFunction(() => {
+        const card = document.querySelector("#comelitCard");
+        return !card._hass.comelitStateFresh && !card._entranceResuming && !card._entranceChecking;
+      });
+      assert.equal(await toggle.isDisabled(), true);
+      await page.evaluate(index => {
+        window.__previewStatePoll();
+        window.__previewState.resolve(index + 1, "ready");
+      }, requestIndex);
+      await page.waitForFunction(() => document.querySelector("#comelitCard")._hass.comelitStateFresh);
+      assert.equal(await toggle.isDisabled(), false);
+      assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 2);
+    }
+    await toggle.click();
+    await page.evaluate(() => {
+      const fixture = window.__previewState;
+      fixture.resolve(fixture.responses.length - 1, "ready");
+    });
+    await page.waitForFunction(index => window.__webcodecs.sockets[index]?.sent.length === 1,
+      hostBase + 2);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 3);
+    console.log("P136_PREVIEW_READINESS_BROWSER=PASS");
 
     console.log("webcodecs mock canary: PASS");
   } finally {

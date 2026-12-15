@@ -256,6 +256,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             oauth=oauth,
             ring_shadow=shadow_controller,
             runtime=runtime,
+            preview_dispatch_ready=lambda: supervisor.preview_transport_ready,
         )
         media_transports = domain_data.setdefault(DATA_MEDIA_TRANSPORTS, {})
         media_transports[entry.entry_id] = media_transport

@@ -123,6 +123,14 @@ class ComelitRuntimeSupervisor:
         )
 
     @property
+    def preview_transport_ready(self) -> bool:
+        return (
+            self.listener_dispatch_ready and not self._stopping
+            and not self._shutdown_requested and not self._media_paused
+            and getattr(self._runtime, "preview_transport_ready", False)
+        )
+
+    @property
     def attached_media_busy(self) -> bool:
         return self._runtime.attached_media_busy
 
@@ -163,6 +171,7 @@ class ComelitRuntimeSupervisor:
             "supervisor_running": self.running,
             "runtime_running": bool(runtime_status.get("running")),
             "listener_ready": bool(runtime_status.get("listener_ready")),
+            "preview_transport_ready": self.preview_transport_ready,
             "attached_media_busy": bool(
                 runtime_status.get("attached_media_busy")
             ),
@@ -313,12 +322,19 @@ class ComelitRuntimeSupervisor:
         except Exception:
             return None
 
-    def async_add_status_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+    def async_add_status_listener(
+        self, callback: Callable[[], None], *, include_runtime: bool = False,
+    ) -> Callable[[], None]:
         """Register an in-process HA status listener and return its remover."""
         self._status_listeners.add(callback)
+        remove_runtime = (
+            self._runtime.async_add_status_listener(callback) if include_runtime else None
+        )
 
         def remove() -> None:
             self._status_listeners.discard(callback)
+            if remove_runtime is not None:
+                remove_runtime()
 
         return remove
 

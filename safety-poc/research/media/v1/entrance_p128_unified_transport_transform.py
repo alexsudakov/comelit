@@ -224,13 +224,13 @@ r42_media_profile(guint16 channel)
                 if (p128_call_ambiguous &&
                     r35_read_be16(body + 2) == (preview.connection ^ 0x8000u) &&
                     preview.stage != PREVIEW_IDLE)
-                    preview_uncertain(); /* The same pair cannot demux both calls. */
+                    preview_uncertain("AMBIGUOUS_SCOPE"); /* The same pair cannot demux both calls. */
                 else {
                     if (preview.opened && !preview.stop_requested &&
                         preview.stage != PREVIEW_IDLE && preview.stage != PREVIEW_UNCERTAIN)
                         printf("P134_PREVIEW_HANDOFF=%llu\\n",
                             (unsigned long long)preview.generation);
-                    preview_stop();
+                    preview_stop("CALL_HANDOFF");
                 }
                 if (p128_attached_generation &&
                     r35_read_be16(body + 2) == (p128_attached_connection ^ 0x8000u))
@@ -273,16 +273,181 @@ r42_media_profile(guint16 channel)
                         printf("P128_CALL_RELEASED=%u\\n", g_r35_session.call_generation);"""),
         ("    r37_install_bounded_stop_control();",
          """    p128_control_init();"""),
-        ("""    if (!g_file_test(STOP_FILE, G_FILE_TEST_EXISTS))
-        return G_SOURCE_CONTINUE;""",
-         """    if (!g_file_test(STOP_FILE, G_FILE_TEST_EXISTS)) {
-        p128_tick();
+        ("""static gboolean
+stop_check_cb(gpointer data)
+{
+    (void)data;
+
+    if (!g_file_test(STOP_FILE, G_FILE_TEST_EXISTS))
         return G_SOURCE_CONTINUE;
+
+    if (pseudotcp_graceful_stop_started)
+        return G_SOURCE_CONTINUE;
+""",
+         """static void p128_tick(void);
+static void p128_preview_write_failed(void);
+
+static gboolean
+p128_begin_graceful_stop(gint64 bound, gboolean rotation)
+{
+    if (pseudotcp_graceful_stop_started)
+        return G_SOURCE_CONTINUE;
+    if (rotation) {
+        printf("P136_LISTENER_ROTATION=%s\\n", bound ? "DRAINED" : "IDLE");
+        fflush(stdout);
+    }
+"""),
+        ("""            g_main_loop_quit(loop);
+        return G_SOURCE_REMOVE;
+    }
+
+    guint drained = pseudotcp_drain_before_graceful_close();""",
+         """            g_main_loop_quit(loop);
+        if (rotation)
+            failed = TRUE;
+        return G_SOURCE_REMOVE;
+    }
+
+    guint drained = pseudotcp_drain_before_graceful_close();"""),
+        ("""    pseudo_tcp_socket_close(pseudo_tcp, FALSE);
+    printf("PSEUDOTCP_GRACEFUL_CLOSE_REQUESTED=true\\n");
+    printf("PSEUDOTCP_GRACEFUL_CLOSE_FORCE=false\\n");
+
+    pseudotcp_graceful_stop_deadline_us =
+        g_get_monotonic_time() +
+        ((gint64)PSEUDOTCP_GRACEFUL_STOP_TIMEOUT_MS * 1000);""",
+         """    pseudotcp_graceful_stop_deadline_us =
+        g_get_monotonic_time() +
+        ((gint64)PSEUDOTCP_GRACEFUL_STOP_TIMEOUT_MS * 1000);
+    if (bound && bound < pseudotcp_graceful_stop_deadline_us)
+        pseudotcp_graceful_stop_deadline_us = bound;
+    if (g_get_monotonic_time() >= pseudotcp_graceful_stop_deadline_us)
+        return pseudotcp_graceful_stop_poll_cb(NULL);
+
+    printf("PSEUDOTCP_GRACEFUL_CLOSE_REQUESTED=true\\n");
+    printf("PSEUDOTCP_GRACEFUL_CLOSE_FORCE=false\\n");
+    pseudo_tcp_socket_close(pseudo_tcp, FALSE);"""),
+        ("""        fprintf(stderr, "PSEUDOTCP_GRACEFUL_CLOSE_POLL_START=FAIL\\n");""",
+         """        failed = TRUE;
+        fprintf(stderr, "PSEUDOTCP_GRACEFUL_CLOSE_POLL_START=FAIL\\n");"""),
+        ("static guint16\nread_le16(",
+         """static gboolean
+stop_check_cb(gpointer data)
+{
+    (void)data;
+    if (pseudotcp_graceful_stop_started)
+        return G_SOURCE_CONTINUE;
+    if (g_file_test(STOP_FILE, G_FILE_TEST_EXISTS))
+        return p128_begin_graceful_stop(0, FALSE);
+    p128_tick();
+    return G_SOURCE_CONTINUE;
+}
+
+static guint16
+read_le16("""),
+        ("""    if (!pseudo_tcp) {
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=true\\n");
+        fflush(stdout);
+        if (loop)
+            g_main_loop_quit(loop);
+        return G_SOURCE_REMOVE;
+    }
+
+    guint64 next_clock = 0;
+    if (!pseudo_tcp_socket_get_next_clock(pseudo_tcp, &next_clock)) {
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=true\\n");
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_TIMEOUT=false\\n");
+        fflush(stdout);
+        if (loop)
+            g_main_loop_quit(loop);
+        return G_SOURCE_REMOVE;
+    }
+
+    if (g_get_monotonic_time() >= pseudotcp_graceful_stop_deadline_us) {
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=false\\n");
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_TIMEOUT=true\\n");
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_FORCE_RST_SENT=false\\n");
+        fflush(stdout);
+        if (loop)
+            g_main_loop_quit(loop);
+        return G_SOURCE_REMOVE;
+    }
+
+    return G_SOURCE_CONTINUE;""",
+         """    gboolean expired = g_get_monotonic_time() >= pseudotcp_graceful_stop_deadline_us;
+    guint64 next_clock = 0;
+    if (!expired && pseudo_tcp && !pseudo_tcp_socket_is_closed(pseudo_tcp) &&
+        pseudo_tcp_socket_get_next_clock(pseudo_tcp, &next_clock))
+        return G_SOURCE_CONTINUE;
+
+    if (expired || !pseudo_tcp) {
+        failed = TRUE;
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=false\\n");
+        if (expired)
+            printf("PSEUDOTCP_GRACEFUL_CLOSE_TIMEOUT=true\\n");
+    } else {
+        pseudotcp_open = FALSE;
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=true\\n");
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_TIMEOUT=false\\n");
+    }
+    fflush(stdout);
+    if (loop)
+        g_main_loop_quit(loop);
+    return G_SOURCE_REMOVE;"""),
+        ("""    printf("PSEUDOTCP_CLOSED_CALLBACK_ERROR=%u\\n", error);""",
+         """    printf("PSEUDOTCP_CLOSED_CALLBACK_ERROR=%u\\n", error);
+    if (pseudotcp_graceful_stop_started) {
+        if (error == 0) {
+            if (g_get_monotonic_time() >= pseudotcp_graceful_stop_deadline_us) {
+                (void)pseudotcp_graceful_stop_poll_cb(NULL);
+                return;
+            }
+            pseudotcp_open = FALSE;
+            printf("PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=true\\n");
+            fflush(stdout);
+            if (loop)
+                g_main_loop_quit(loop);
+            return;
+        }
+        printf("PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=false\\n");
     }"""),
-        ("static gboolean\nstop_check_cb(gpointer data)",
-         "static void p128_tick(void);\n\nstatic gboolean\nstop_check_cb(gpointer data)"),
+        ("""    if (!pseudotcp_open &&
+        pseudo_tcp_socket_is_closed(""",
+         """    /* notify_clock may have just completed a graceful close inline. */
+    if (!pseudotcp_graceful_stop_started && !pseudotcp_open &&
+        pseudo_tcp_socket_is_closed("""),
+        ("""    gchar buf[4096];
+
+    while (TRUE) {""",
+         """    if (pseudotcp_graceful_stop_started) {
+        (void)pseudotcp_drain_before_graceful_close();
+        return;
+    }
+    gchar buf[4096];
+
+    while (TRUE) {"""),
+        ("""            fprintf(
+                stderr,
+                "P12_PSEUDOTCP_SEND=FAIL error=%d\\n",""",
+         """            p128_preview_write_failed();
+            fprintf(
+                stderr,
+                "P12_PSEUDOTCP_SEND=FAIL error=%d\\n","""),
+        ("""    if (!try_send_echo_ack() ||
+        !try_send_uaut_open() ||""",
+         """    if (pseudotcp_graceful_stop_started)
+        return;
+    if (!try_send_echo_ack() ||
+        !try_send_uaut_open() ||"""),
+        ("""    if (v4_door_stage != V4_DOOR_IDLE &&
+        v4_door_deadline_us""",
+         """    if (pseudotcp_graceful_stop_started)
+        return G_SOURCE_REMOVE;
+    if (v4_door_stage != V4_DOOR_IDLE &&
+        v4_door_deadline_us"""),
         ("static gboolean\np80_try_forward_wrapped_rtp(",
          """static gboolean p128_preview_rtp;
+static gboolean p128_preview_first_rtp;
 
 /* In-flight media can arrive even if STOP preceded the first RTP packet.
  * A valid wrapper has a nonzero length in bytes 2..3, so its first four
@@ -304,6 +469,10 @@ p80_try_forward_wrapped_rtp("""),
         ("    if (p80_try_forward_wrapped_rtp((const guint8 *)buf, len))",
          """    if (p128_drop_stopped_rtp((const guint8 *)buf, len) ||
         p80_try_forward_wrapped_rtp((const guint8 *)buf, len))"""),
+        ("    p116_observe_rtp(inner, inner_len, payload_type);",
+         """    if (p128_preview_rtp)
+        p128_preview_first_rtp = TRUE;
+    p116_observe_rtp(inner, inner_len, payload_type);"""),
         ("""    guint16 port = payload_type == 99u
         ? P80_VIDEO_RTP_PORT : P80_AUDIO_RTP_PORT;
 
@@ -494,20 +663,15 @@ p80_try_forward_wrapped_rtp("""),
         "                p135_on_listener_ready();\n                v4_listener_ready =\n                    TRUE;")
     source = replace(source,
         "static gboolean\nabsolute_timeout_cb(gpointer data)",
-        "static gboolean p136_rotation_wait(void);\n\nstatic gboolean\nabsolute_timeout_cb(gpointer data)")
-    source = replace(source,
-        """    if (v4_listener_ready) {
-
-        printf(
-            "V4_LISTENER_TIMEOUT=true\\n"
-        );""",
-        """    if (v4_listener_ready) {
-        if (p136_rotation_wait())
-            return G_SOURCE_REMOVE;
-
-        printf(
-            "V4_LISTENER_TIMEOUT=true\\n"
-        );""")
+        "static void p136_rotation_wait(void);\n\nstatic gboolean\nabsolute_timeout_cb(gpointer data)")
+    rotation = source.index("    if (v4_listener_ready) {", source.index("\nabsolute_timeout_cb("))
+    end = source.index("\n    }", rotation) + len("\n    }")
+    source = source[:rotation] + """    if (v4_listener_ready) {
+        p136_rotation_wait();
+        return G_SOURCE_REMOVE;
+    }""" + source[end:]
+    source = replace(source, "    p116_emit_native_exit_summary(failed);",
+        "    preview_process_exit();\n    p116_emit_native_exit_summary(failed);")
     return source
 
 

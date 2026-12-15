@@ -509,8 +509,10 @@ class ComelitEntranceMediaTransport:
         oauth: ComelitOAuthManager,
         ring_shadow: RingShadowController | None = None,
         runtime: ComelitRingRuntime | None = None,
+        preview_dispatch_ready: Callable[[], bool] | None = None,
     ) -> None:
         self._runtime = runtime
+        self._preview_dispatch_ready = preview_dispatch_ready
         self._preview_owner: NativeMediaReservation | None = None
         self._preview_sdp_write: asyncio.Future[None] | None = None
         self._preview_sdp_cleanup: asyncio.Future[None] | None = None
@@ -1133,10 +1135,10 @@ class ComelitEntranceMediaTransport:
             and not self.preview_local_recovery_confirmed
         ):
             raise ComelitMediaTransportError(_MEDIA_TEARDOWN_UNCONFIRMED_REASON)
-        if getattr(self._runtime, "ordinary_preview_blocked", False) is True or (
-            self.call_recovery_required and not self.call_recovery_admission_confirmed
-        ):
+        assert self._runtime is not None
+        if self.call_recovery_required and not self.call_recovery_admission_confirmed:
             raise ComelitMediaTransportError("call_preview_admission_blocked")
+        process = self._runtime.require_preview_admission()
         self._preview_cleanup_complete = False
         self._preview_completed_owner = None
         self._last_error = None
@@ -1153,10 +1155,13 @@ class ComelitEntranceMediaTransport:
         self._preview_sdp_write = write
         await asyncio.shield(write)
 
-        assert self._runtime is not None
+        if self._preview_dispatch_ready is not None and not self._preview_dispatch_ready():
+            raise ComelitMediaTransportError("listener_preview_not_ready")
         previous = self._runtime.preview_media_owner
         try:
-            owner = self._runtime.request_preview(self._observe_preview_progress)
+            owner = self._runtime.request_preview(
+                self._observe_preview_progress, expected_process=process
+            )
         except Exception:
             # A failed stdin write can already have allocated a reservation.
             # Keep that exact identity; do not recover using an older owner.
@@ -1178,7 +1183,13 @@ class ComelitEntranceMediaTransport:
             self._last_error = "media_active_timeout"
             raise ComelitMediaTransportError(self._last_error) from exc
         if not self.active:
-            self._last_error = "media_start_not_confirmed"
+            self._last_error = {
+                "REJECTED_NOT_READY": "listener_preview_not_ready",
+                "REJECTED_BUSY": "media_preview_owner_busy",
+                "REJECTED_RESERVATION": "media_reservation_failed",
+                "REJECTED": "media_start_not_confirmed",
+            }.get(owner.terminal_cause, "media_preview_ended" if owner.inactive.is_set()
+                  else "media_start_not_confirmed")
             raise ComelitMediaTransportError(self._last_error)
 
     @property

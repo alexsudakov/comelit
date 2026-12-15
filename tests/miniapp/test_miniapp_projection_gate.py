@@ -53,6 +53,7 @@ def _projection(camera_attributes, *, call_state="idle", call_attributes=None):
     fixture = _runtime_fixture()
     controller, hass = fixture._controller(surveillance_label="Outside")
     hass.states._values[ENTRANCE] = fixture.FakeState("idle", dict(camera_attributes))
+    fixture._project_preview_readiness(hass, "ready", True)
     call_entity = "sensor.comelit_call_state"
     if call_state is None:
         hass.states._values.pop(call_entity, None)

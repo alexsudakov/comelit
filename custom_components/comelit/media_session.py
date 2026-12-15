@@ -440,6 +440,12 @@ class ComelitMediaSessionManager:
             if self._phase in {MEDIA_PHASE_STARTING, MEDIA_PHASE_STOPPING}:
                 raise ComelitMediaSessionError("media_session_transition_busy")
 
+            if (
+                not self._requires_listener_pause
+                and getattr(self._listener, "preview_transport_ready", None) is False
+            ):
+                raise ComelitMediaSessionError("listener_preview_not_ready")
+
             self._panel = panel
             self._leases = {reason: 1}
             self._last_error = None
@@ -504,6 +510,20 @@ class ComelitMediaSessionManager:
                     # waiting for it: propagate the cancellation, not a start
                     # error, so the WebSocket handler unwinds normally.
                     raise absorbed
+                if not self._requires_listener_pause:
+                    if str(exc) == "listener_preview_not_ready":
+                        # This attempt never sent OPEN. Preserve any older
+                        # uncertain ownership behind the recovery barrier.
+                        raise ComelitMediaSessionError("listener_preview_not_ready") from exc
+                    if self._teardown_unconfirmed:
+                        raise ComelitMediaSessionError("media_teardown_unconfirmed") from exc
+                    if str(exc) in {
+                        "media_preview_owner_busy",
+                        "attached_inbound_media_busy", "call_preview_admission_blocked",
+                        "media_teardown_not_confirmed", "media_reservation_failed",
+                        "media_preview_ended",
+                    }:
+                        raise ComelitMediaSessionError(str(exc)) from exc
                 raise ComelitMediaSessionError(self._last_error or "media_start_failed") from exc
             except BaseException as exc:
                 # Anything else (GeneratorExit, SystemExit, KeyboardInterrupt)

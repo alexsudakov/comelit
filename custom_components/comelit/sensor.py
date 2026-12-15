@@ -70,6 +70,7 @@ class ComelitListenerStatusSensor(SensorEntity):
             "supervisor_running": status["supervisor_running"],
             "runtime_running": status["runtime_running"],
             "listener_ready": status["listener_ready"],
+            "preview_transport_ready": status.get("preview_transport_ready", False),
             "media_paused": status["media_paused"],
             "reconnect_count": status["reconnect_count"],
             "consecutive_failures": status.get("consecutive_failures"),
@@ -101,7 +102,9 @@ class ComelitListenerStatusSensor(SensorEntity):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         self.async_on_remove(
-            self._supervisor.async_add_status_listener(self._handle_status_update)
+            self._supervisor.async_add_status_listener(
+                self._handle_status_update, include_runtime=True
+            )
         )
 
     def _handle_status_update(self) -> None:

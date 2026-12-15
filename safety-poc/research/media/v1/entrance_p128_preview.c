@@ -431,6 +431,7 @@ static struct {
     guint8 sequence;
     guint8 ack;
     gboolean stop_requested;
+    const char *terminal_cause;
     gboolean peer_caps_seen;
     gboolean local_caps_acked;
     gboolean released;
@@ -528,11 +529,42 @@ preview_report_release_wait(void)
     fflush(stdout);
 }
 
+/* Emit once before revoking readiness. These fields contain no wire values
+ * or identifiers other than our own process-local generation. */
 static void
-preview_uncertain(void)
+preview_note_terminal(const char *cause, const char *shape, const char *length,
+                      const char *reason)
+{
+    gboolean first = preview.terminal_cause == NULL;
+    if (first)
+        preview.terminal_cause = cause;
+    else if (strcmp(cause, "PEER_RELEASE") != 0)
+        return;
+    printf("%s=%llu %s %s %s %s %s %s\n",
+        first ? "P136_PREVIEW_CAUSE" : "P136_PREVIEW_PEER_RELEASE",
+        (unsigned long long)preview.generation, cause, shape, length, reason,
+        preview.media_sent ? "OPEN_FLUSHED" : "BEFORE_OPEN",
+        p128_preview_first_rtp ? "AFTER_RTP" : "BEFORE_RTP");
+    fflush(stdout);
+}
+
+static void
+preview_process_exit(void)
+{
+    if (preview.stage != PREVIEW_IDLE && preview.stage != PREVIEW_UNCERTAIN) {
+        preview_note_terminal("PROCESS_EXIT", "NONE", "NONE", "NONE");
+        preview_report("uncertain", preview.generation);
+    }
+}
+
+static void
+preview_uncertain(const char *failure)
 {
     if (preview.stage == PREVIEW_UNCERTAIN)
         return;
+    preview_note_terminal(failure, "NONE", "NONE", "NONE");
+    printf("P136_PREVIEW_FAILURE=%llu %s\n",
+        (unsigned long long)preview.generation, failure);
     r42_listener_rtp_arm(FALSE);
     p128_preview_rtp = FALSE;
     preview_report_release_wait();
@@ -541,12 +573,20 @@ preview_uncertain(void)
     preview_report("uncertain", preview.generation);
 }
 
+static void
+p128_preview_write_failed(void)
+{
+    if (p12_tx_kind == P12_TX_PREVIEW || p12_tx_kind == P12_TX_PREVIEW_CONTROL_ACK ||
+        p12_tx_kind == P12_TX_PREVIEW_RELEASE_ACK)
+        preview_uncertain("WRITE_FAILURE");
+}
+
 static gboolean
 preview_queue(guint16 channel, const guint8 *body, guint len)
 {
     if (!p12_queue_vip_frame(channel, body, len, P12_TX_PREVIEW) ||
         !p12_flush_tx()) {
-        preview_uncertain();
+        preview_uncertain("QUEUE_WRITE");
         return FALSE;
     }
     return TRUE;
@@ -592,7 +632,7 @@ preview_capabilities(void)
     if (!r45_serialize_capabilities(body, &runtime) ||
         !r45_build_packet(packet, &length, R35_CTP_FLAG_DATA, preview.connection,
             preview.sequence, preview.ack, body, sizeof(body), preview_local, preview_peer)) {
-        preview_uncertain();
+        preview_uncertain("QUEUE_WRITE");
         return;
     }
     (void)preview_queue(v4_ctpp_channel_id, packet, length);
@@ -609,7 +649,7 @@ preview_send_release(void)
     if (!r45_build_packet(packet, &length, R35_CTP_FLAG_DATA,
             preview.connection, preview.sequence, preview.ack,
             body, sizeof(body), preview_local, preview_peer)) {
-        preview_uncertain();
+        preview_uncertain("QUEUE_WRITE");
         return;
     }
     (void)preview_queue(v4_ctpp_channel_id, packet, length);
@@ -626,7 +666,7 @@ preview_media(gboolean stop)
     if (!valid || !r35_build_call_bound_packet(packet,
             preview.connection, preview.sequence, preview.ack,
             body, preview_local, preview_peer)) {
-        preview_uncertain();
+        preview_uncertain("QUEUE_WRITE");
         return;
     }
     if (stop)
@@ -635,11 +675,13 @@ preview_media(gboolean stop)
 }
 
 static void
-preview_stop(void)
+preview_stop(const char *cause)
 {
     if (preview.stage == PREVIEW_IDLE || preview.stage == PREVIEW_UNCERTAIN ||
         preview.stop_requested)
         return;
+    if (!preview.terminal_cause)
+        preview_note_terminal(cause, "NONE", "NONE", "NONE");
     preview.stop_requested = TRUE;
     preview.refresh_pending_at_stop = preview.refresh_pending;
     preview.refresh_pending = FALSE;
@@ -718,7 +760,7 @@ preview_try_terminal(void)
         (preview.channel && !preview.close_confirmed))
         return;
     if (!p128_release_reservation()) {
-        preview_uncertain();
+        preview_uncertain("RESERVATION");
         return;
     }
     preview.stage = PREVIEW_IDLE;
@@ -740,7 +782,7 @@ preview_flush_control_ack(void)
             preview.sequence, ack, NULL, 0, preview_local, preview_peer) ||
         !p12_queue_vip_frame(v4_ctpp_channel_id, packet, length,
             P12_TX_PREVIEW_CONTROL_ACK)) {
-        preview_uncertain();
+        preview_uncertain("QUEUE_WRITE");
         return;
     }
     if (empty)
@@ -753,7 +795,7 @@ preview_flush_control_ack(void)
     preview.control_ack_in_flight = ack;
     preview.control_ack_queued++;
     if (!p12_flush_tx())
-        preview_uncertain();
+        preview_uncertain("QUEUE_WRITE");
 }
 
 static void
@@ -858,7 +900,7 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
                  * was not acquired. The CTP transaction still needs release. */
                 preview.channel = 0;
                 preview_set_stage(PREVIEW_RELEASE);
-                preview_stop();
+                preview_stop("OPEN_REJECTED");
             } else {
                 preview_set_stage(PREVIEW_MEDIA_OPEN);
             }
@@ -868,7 +910,7 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
             preview.stage != PREVIEW_UNCERTAIN &&
             p12_parse_control_response(body, len, 4, preview.channel, FALSE, NULL, &word)) {
             if (word != 0)
-                preview_uncertain();
+                preview_uncertain("CLOSE_REJECTED");
             else {
                 preview.close_confirmed = TRUE;
                 preview_try_terminal();
@@ -926,6 +968,7 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
                 preview.peer_release_pending = TRUE;
             return TRUE;
         }
+        gboolean first_peer_release = !preview.peer_release_seen;
         preview.peer_release_seen = TRUE;
         preview.peer_release_sequence = view.sequence;
         preview.peer_release_flags = view.flags;
@@ -933,7 +976,17 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
         preview.ack = (guint8)(view.sequence + 1u);
         preview.released = TRUE;
         preview.peer_release_pending = TRUE;
-        preview_stop();
+        gboolean legacy = opcode != R37_OP_RELEASE;
+        const char *shape = legacy ? "SCOPED_LEGACY" :
+            view.flags == R35_CTP_FLAG_DATA ? "SCOPED_DATA" :
+            view.flags == R37_CTP_FLAG_FIN ? "SCOPED_FIN" : "SCOPED_DATA_FIN";
+        const char *length = legacy ? "LEGACY_14" :
+            view.inner_len == 2 ? "TWO" : view.inner_len == 3 ? "THREE" : "LONG";
+        const char *reason = legacy ? "LEGACY_SHAPE" : view.inner_len == 2 ? "ABSENT" :
+            view.inner_len > 3 ? "EXTENDED" : view.inner_body[2] == 0 ? "ZERO" : "OTHER";
+        if (first_peer_release)
+            preview_note_terminal("PEER_RELEASE", shape, length, reason);
+        preview_stop("PEER_RELEASE");
         return TRUE;
     }
 
@@ -990,11 +1043,11 @@ preview_drive(void)
         return;
     gint64 now = g_get_monotonic_time();
     if (now >= preview.hard_deadline)
-        preview_stop();
+        preview_stop("HARD_DEADLINE");
     if (!preview.stop_requested && preview.refresh_pending &&
         now >= preview.refresh_deadline) {
         printf("P128_PREVIEW_REFRESH_ACK=ABSENT\n");
-        preview_stop();
+        preview_stop("REFRESH_DEADLINE");
     }
     /* At TERMINAL all required local writes have flushed. Exact ACK/CLOSE
      * evidence can still arrive after the owner's local wait times out. */
@@ -1004,7 +1057,7 @@ preview_drive(void)
         if (preview.stage == PREVIEW_RELEASE && preview.release_sent)
             preview_report_release_wait();
         else {
-            preview_uncertain();
+            preview_uncertain("STEP_DEADLINE");
             return;
         }
     }
@@ -1025,7 +1078,7 @@ preview_drive(void)
                 NULL, 0, preview_local, preview_peer) ||
             !p12_queue_vip_frame(v4_ctpp_channel_id, packet, length, P12_TX_PREVIEW_RELEASE_ACK) ||
             !p12_flush_tx())
-            preview_uncertain();
+            preview_uncertain("QUEUE_WRITE");
         return;
     }
 
@@ -1034,7 +1087,7 @@ preview_drive(void)
         if (preview.channel && !preview.close_sent) {
             preview_set_stage(PREVIEW_RTPC_CLOSE);
             if (!p12_queue_close_channel(preview.channel, P12_TX_PREVIEW))
-                preview_uncertain();
+                preview_uncertain("QUEUE_WRITE");
         } else if (!preview.released) {
             /* CLOSE uses a separate channel-control sequence space. Keep the
              * scoped CTP RELEASE acknowledgement ahead of final CTP STOP. */
@@ -1058,7 +1111,7 @@ preview_drive(void)
         unsigned length;
         if (!r45_build_packet(packet, &length, 0, preview.connection,
                 preview.sequence, preview.ack, NULL, 0, preview_local, preview_peer))
-            preview_uncertain();
+            preview_uncertain("QUEUE_WRITE");
         else
             (void)preview_queue(v4_ctpp_channel_id, packet, length);
         break;
@@ -1067,7 +1120,7 @@ preview_drive(void)
         guint8 body[15] = {0xcd, 0xab, 1, 0, 7, 0, 0, 0, 'R', 'T', 'P', 'C'};
         preview.channel = p128_allocate_channel();
         if (!preview.channel) {
-            preview_uncertain();
+            preview_uncertain("QUEUE_WRITE");
             break;
         }
         write_le16(body + 12, preview.channel);
@@ -1084,7 +1137,7 @@ preview_drive(void)
             unsigned length;
             if (!r45_build_packet(packet, &length, R35_CTP_FLAG_DATA, preview.connection,
                     preview.sequence, preview.ack, NULL, 0, preview_local, preview_peer)) {
-                preview_uncertain();
+                preview_uncertain("QUEUE_WRITE");
                 break;
             }
             preview.keepalive_writing = TRUE;
@@ -1105,20 +1158,29 @@ preview_open(guint64 generation)
     if (generation <= preview_last_generation)
         return;
     preview_last_generation = generation;
-    if (preview.stage != PREVIEW_IDLE || !v4_listener_ready || !v4_registered ||
+    if (!v4_listener_ready || !v4_registered || !p128_control_open ||
         !pseudotcp_open || pseudotcp_graceful_stop_started ||
-        p12_stage != P12_STAGE_V4_LISTEN_RING || p12_tx_pending ||
+        p12_stage != P12_STAGE_V4_LISTEN_RING) {
+        preview_report("rejected_not_ready", generation);
+        return;
+    }
+    if (preview.stage != PREVIEW_IDLE || p128_reserved || p12_tx_pending ||
         v4_door_stage != V4_DOOR_IDLE || v4_door_signal_pending ||
-        r35_call_ready(&g_r35_session) || !p128_reserve()) {
-        preview_report("rejected", generation);
+        r35_call_ready(&g_r35_session)) {
+        preview_report("rejected_busy", generation);
+        return;
+    }
+    if (!p128_reserve()) {
+        preview_report("rejected_reservation", generation);
         return;
     }
 
     memset(&preview, 0, sizeof(preview));
+    p128_preview_first_rtp = FALSE;
     preview.generation = generation;
     preview.connection = p128_allocate_channel();
     if (!preview.connection) {
-        preview_uncertain();
+        preview_uncertain("QUEUE_WRITE");
         return;
     }
     (void)p128_note_ctp_pair(preview.connection);
@@ -1732,7 +1794,7 @@ p128_command(const char *line)
         preview_open(generation);
     else if (length == 4 && memcmp(line, "stop", 4) == 0 &&
              generation == preview.generation)
-        preview_stop();
+        preview_stop("LOCAL_STOP");
     else if (length == 13 && memcmp(line, "attached-stop", 13) == 0)
         p128_attached_stop(generation);
     else if (length == 13 && memcmp(line, "attached-exit", 13) == 0)
@@ -1756,7 +1818,9 @@ p128_read_commands(void)
         return;
     if (count <= 0) {
         p128_control_open = FALSE;
-        preview_stop();
+        printf("P136_PREVIEW_CONTROL_CLOSED=true\n");
+        fflush(stdout);
+        preview_stop(count == 0 ? "STDIN_EOF" : "STDIN_READ");
         p128_attached_stop(p128_attached_generation);
         return;
     }
@@ -1814,25 +1878,15 @@ p136_rotation_busy(void)
         v4_door_stage != V4_DOOR_IDLE || v4_door_signal_pending;
 }
 
-/* Return TRUE if the historical idle-timeout branch must not run. */
-static gboolean
+static void
 p136_rotation_wait(void)
 {
-    if (!p136_rotation_busy()) {
-        if (p136_rotation_deadline)
-            printf("P136_LISTENER_ROTATION=DRAINED\n");
-        p136_rotation_deadline = 0;
-        return FALSE;
-    }
+    if (pseudotcp_graceful_stop_started)
+        return;
     gint64 now = g_get_monotonic_time();
-    if (!p136_rotation_deadline) {
-        p136_rotation_deadline = now +
-            (gint64)P136_ROTATION_GRACE_SECONDS * G_USEC_PER_SEC;
-        printf("P136_LISTENER_ROTATION=DEFERRED\n");
-        fflush(stdout);
-    } else if (now >= p136_rotation_deadline) {
-        /* Leave ownership/marker untouched. This is abnormal transport
-         * loss, not a successful STOP, CLOSE or attributed call release. */
+    if (p136_rotation_deadline && now >= p136_rotation_deadline) {
+        /* Leave ownership/marker untouched. The close handshake shares
+         * this bound with the drain. */
         p136_rotation_deadline = 0;
         if (p128_attached_generation)
             p137_summary("ROTATION_LIMIT");
@@ -1841,8 +1895,16 @@ p136_rotation_wait(void)
         failed = TRUE;
         if (loop)
             g_main_loop_quit(loop);
+    } else if (!p136_rotation_busy()) {
+        gint64 bound = p136_rotation_deadline;
+        p136_rotation_deadline = 0;
+        (void)p128_begin_graceful_stop(bound, TRUE);
+    } else if (!p136_rotation_deadline) {
+        p136_rotation_deadline = now +
+            (gint64)P136_ROTATION_GRACE_SECONDS * G_USEC_PER_SEC;
+        printf("P136_LISTENER_ROTATION=DEFERRED\n");
+        fflush(stdout);
     }
-    return TRUE;
 }
 
 static gboolean
@@ -1858,7 +1920,7 @@ p136_rotation_poll(void)
 static void
 p128_tick(void)
 {
-    if (p136_rotation_poll())
+    if (pseudotcp_graceful_stop_started || p136_rotation_poll())
         return;
     p128_read_commands();
     gint64 now = g_get_monotonic_time();

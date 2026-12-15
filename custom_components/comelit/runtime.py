@@ -775,6 +775,7 @@ class NativeMediaReservation:
         self.ready = False
         self.stopping = False
         self.released = False
+        self.terminal_cause: str | None = None
         # Diagnostic provenance for this reservation, never admission proof.
         self.call_handoff = False
         # A distinct, explicit user operation; never retry an uncertain write.
@@ -2038,9 +2039,15 @@ class ComelitRingRuntime:
         """Consume only the existing ordered native startup evidence for this child."""
         proof = getattr(self, "_preview_admission_proof", None)
         stage = proof[1] if proof is not None and proof[0] is process else None
-        if line in {"P135_TRANSPORT_GUARD=BLOCKED", "P135_RESERVATION_RECOVERY=BLOCKED"}:
-            self._preview_admission_proof = (process, "blocked")
+        if line in {"P136_LISTENER_ROTATION=IDLE", "P136_LISTENER_ROTATION=DRAINED",
+                    "P136_LISTENER_ROTATION=BOUND_EXPIRED"}:
+            self._preview_admission_proof = (process, "rotation")
             self._notify_status()
+        elif line in {"P135_TRANSPORT_GUARD=BLOCKED", "P135_RESERVATION_RECOVERY=BLOCKED",
+                      "P136_PREVIEW_CONTROL_CLOSED=true", "ICE_HOLDER_STOP=true"}:
+            if stage != "rotation":
+                self._preview_admission_proof = (process, "blocked")
+                self._notify_status()
         elif line == "P135_TRANSPORT_GUARD=PASS" and stage is None:
             self._preview_admission_proof = (process, "guard")
         elif line == "P128_CONTROL_READY=true" and stage == "guard":
@@ -2051,7 +2058,7 @@ class ComelitRingRuntime:
         elif line == "V4_RING_LISTENER_READY=true" and stage == "admitted":
             self._preview_admission_proof = (process, "ready")
         elif line in {"P128_CONTROL_READY=true", "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED",
-                      "P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true"} and stage != "ready":
+                      "P135_RESERVATION_RECOVERY=NO_STALE", "V4_RING_LISTENER_READY=true"} and stage not in {"ready", "rotation"}:
             # Missing/out-of-order evidence cannot be repaired by a repeat READY.
             self._preview_admission_proof = (process, "blocked")
 
@@ -2101,18 +2108,31 @@ class ComelitRingRuntime:
             self.call_recovery_required and not self.call_recovery_admission_confirmed
         )
 
-    def request_preview(self, progress: Callable[[str], None]) -> NativeMediaReservation:
+    @property
+    def preview_transport_ready(self) -> bool:
+        process = getattr(self, "_process", None)
+        proof = getattr(self, "_preview_admission_proof", None)
+        return (
+            process is not None and proof is not None
+            and proof[0] is process and proof[1] == "ready"
+            and self._preview_control_ready(process)
+        )
+
+    def require_preview_admission(self) -> asyncio.subprocess.Process:
         process = self._process
-        if (
-            process is None or not self._preview_control_ready(process)
-        ):
+        if process is None or not self.preview_transport_ready:
             raise ComelitRingRuntimeError("listener_preview_not_ready")
+        if self.call_active:
+            raise ComelitRingRuntimeError("attached_inbound_media_busy")
         if self.ordinary_preview_blocked:
             raise ComelitRingRuntimeError("call_preview_admission_blocked")
         current = self._preview_owner
         if current is not None and not current.released:
             if not self.preview_local_recovery_confirmed(current):
-                raise ComelitRingRuntimeError("media_teardown_not_confirmed")
+                raise ComelitRingRuntimeError(
+                    "media_teardown_not_confirmed" if current.finished.is_set()
+                    else "media_preview_owner_busy"
+                )
         attached = self.attached_media_owner
         if self.attached_media_busy or (
             attached is not None and not attached.released
@@ -2120,12 +2140,23 @@ class ComelitRingRuntime:
         ):
             raise ComelitRingRuntimeError("attached_inbound_media_busy")
 
+        return process
+
+    def request_preview(
+        self, progress: Callable[[str], None], *,
+        expected_process: asyncio.subprocess.Process | None = None,
+    ) -> NativeMediaReservation:
+        process = self.require_preview_admission()
+        if expected_process is not None and process is not expected_process:
+            raise ComelitRingRuntimeError("listener_preview_not_ready")
+
         self._preview_generation += 1
         owner = NativeMediaReservation(process, self._preview_generation, progress)
         self._preview_owner = owner
         if not self._send_media_command(owner, "open"):
+            owner.terminal_cause = "CONTROL_WRITE"
             owner.finish(released=False)
-            raise ComelitRingRuntimeError("listener_preview_not_ready")
+            raise ComelitRingRuntimeError("media_teardown_not_confirmed")
         return owner
 
     async def async_stop_preview(self, owner: NativeMediaReservation) -> bool:
@@ -2248,8 +2279,38 @@ class ComelitRingRuntime:
                 owner.opened.set()
             elif state == "stopping":
                 owner.revoke_readiness()
-            elif state in {"released", "rejected", "uncertain"}:
+            elif state in {"released", "rejected", "rejected_not_ready", "rejected_busy",
+                            "rejected_reservation", "uncertain"}:
+                if owner.terminal_cause is None:
+                    owner.terminal_cause = state.upper()
                 owner.finish(released=state != "uncertain")
+                _LOGGER.info("Comelit preview terminal owner=%d cause=%s outcome=%s",
+                             owner.generation, owner.terminal_cause, state)
+        elif key in {"P136_PREVIEW_CAUSE", "P136_PREVIEW_PEER_RELEASE", "P136_PREVIEW_FAILURE"}:
+            generation, _, detail = value.partition(" ")
+            owner = self._preview_owner
+            if (owner is None or owner.process is not process or owner.finished.is_set()
+                or generation != str(owner.generation)):
+                return
+            cause = re.fullmatch(
+                r"(PEER_RELEASE|LOCAL_STOP|STDIN_EOF|STDIN_READ|HARD_DEADLINE|REFRESH_DEADLINE|"
+                r"STEP_DEADLINE|OPEN_REJECTED|QUEUE_WRITE|WRITE_FAILURE|CLOSE_REJECTED|"
+                r"RESERVATION|AMBIGUOUS_SCOPE|CALL_HANDOFF|PROCESS_EXIT) "
+                r"(NONE|SCOPED_(?:DATA|FIN|DATA_FIN|LEGACY)) (NONE|TWO|THREE|LONG|LEGACY_14) "
+                r"(NONE|ABSENT|ZERO|OTHER|EXTENDED|LEGACY_SHAPE) "
+                r"(OPEN_FLUSHED|BEFORE_OPEN) (AFTER_RTP|BEFORE_RTP)", detail,
+            ) if key != "P136_PREVIEW_FAILURE" else None
+            if cause is not None:
+                if key == "P136_PREVIEW_CAUSE" and owner.terminal_cause is None:
+                    owner.terminal_cause = cause[1]
+                    _LOGGER.info("Comelit preview first terminal owner=%d %s", owner.generation, detail)
+                elif key == "P136_PREVIEW_PEER_RELEASE" and cause[1] == "PEER_RELEASE":
+                    _LOGGER.info("Comelit preview crossed terminal owner=%d %s", owner.generation, detail)
+            elif key == "P136_PREVIEW_FAILURE" and detail in {
+                "QUEUE_WRITE", "WRITE_FAILURE", "CLOSE_REJECTED", "RESERVATION",
+                "STEP_DEADLINE", "AMBIGUOUS_SCOPE",
+            }:
+                _LOGGER.warning("Comelit preview teardown owner=%d failure=%s", owner.generation, detail)
         elif key in {"P134_PREVIEW_HANDOFF", "P134_ATTACHED_CALL_ENDED"}:
             owner = (
                 self._preview_owner if key == "P134_PREVIEW_HANDOFF"
@@ -2481,7 +2542,7 @@ class ComelitRingRuntime:
                 return self._finalize_door_operation(result, event_id=event_id)
 
             process = self._process
-            if process is None or process.returncode is not None:
+            if process is None or not self._door_dispatch_allowed(process):
                 result = {
                     "operation_id": None,
                     "door": door,
@@ -2520,9 +2581,14 @@ class ComelitRingRuntime:
             # boundary through a root-only, exact-vocabulary control file.
             # Native consumes and unlinks it before any CTPP Door write.
             await self._hass.async_add_executor_job(_write_door_target, door)
+            signalled = False
             try:
-                os.kill(process.pid, signal.SIGUSR1)
+                if self._door_dispatch_allowed(process):
+                    os.kill(process.pid, signal.SIGUSR1)
+                    signalled = True
             except ProcessLookupError:
+                pass
+            if not signalled:
                 await self._hass.async_add_executor_job(_remove_door_target)
                 self._door_result_future = None
                 result = {
@@ -2634,6 +2700,16 @@ class ComelitRingRuntime:
                 self.attached_media_open,
             )
             return self._finalize_door_operation(result, event_id=event_id)
+
+    def _door_dispatch_allowed(self, process: asyncio.subprocess.Process) -> bool:
+        # READY can remain set while the current child drains its transport.
+        proof = self._preview_admission_proof
+        return (
+            process is self._process and process.returncode is None
+            and self.listener_ready and not self._stopping
+            and not self._stop_unconfirmed
+            and not (proof is not None and proof[0] is process and proof[1] == "rotation")
+        )
 
     async def _async_run_once(self) -> None:
         try:
@@ -2799,6 +2875,9 @@ class ComelitRingRuntime:
                     type(exc).__name__,
                     rc,
                 )
+            proof = getattr(self, "_preview_admission_proof", None)
+            if proof is not None and proof[0] is process and proof[1] == "rotation":
+                _LOGGER.info("Comelit native rotation process outcome exit_code=%d", rc)
             if rc != 0 and not self._stopping:
                 self._capture_native_failure(rc)
                 raise ComelitRingRuntimeError(f"native_exit:{rc}")
@@ -2809,8 +2888,11 @@ class ComelitRingRuntime:
                 self._notify_status()
                 for owner in (self._preview_owner, self._attached_owner):
                     if owner is not None and owner.process is process and not owner.finished.is_set():
+                        if owner.terminal_cause is None:
+                            owner.terminal_cause = "PROCESS_EXIT"
                         owner.finish(released=False)
             if process.returncode is None:
+                self._stopping = True
                 stopped = await self._async_stop_native_process(process)
                 if not stopped:
                     self._last_native_failure_markers = list(self._native_marker_tail)
@@ -2842,6 +2924,12 @@ class ComelitRingRuntime:
             if not raw:
                 if getattr(self, "_process", None) is process:
                     self._call_auto_due = None
+                    self._observe_preview_admission(process, "P136_PREVIEW_CONTROL_CLOSED=true")
+                    owner = getattr(self, "_preview_owner", None)
+                    if owner is not None and owner.process is process and not owner.finished.is_set():
+                        if owner.terminal_cause is None:
+                            owner.terminal_cause = "OUTPUT_EOF"
+                        owner.finish(released=False)
                 self._shadow_hook.observe_line(shadow_previous_line)
                 return
             line = raw.decode("utf-8", errors="replace").strip()
@@ -2941,6 +3029,11 @@ class ComelitRingRuntime:
             if line in {
                 "P136_LISTENER_ROTATION=DEFERRED",
                 "P136_LISTENER_ROTATION=DRAINED",
+                "P136_LISTENER_ROTATION=IDLE",
+                "PSEUDOTCP_GRACEFUL_CLOSE_REQUESTED=true",
+                "PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=true",
+                "PSEUDOTCP_GRACEFUL_CLOSE_COMPLETE=false",
+                "PSEUDOTCP_GRACEFUL_CLOSE_TIMEOUT=true",
             }:
                 _LOGGER.info("Comelit native listener: %s", line)
                 continue
