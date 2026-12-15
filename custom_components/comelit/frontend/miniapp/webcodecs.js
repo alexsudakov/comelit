@@ -185,20 +185,20 @@
       if (
         !this._embedded ||
         camera?.kind !== "intercom_entrance" ||
-        this.eventId ||
         !this._running ||
         !this.isConnected
       ) {
         return false;
       }
 
+      const query = this.eventId ? `?event_id=${encodeURIComponent(this.eventId)}` : "";
       try {
         if (!this._hass.comelitMiniApp) {
           return await this._hass.callApi(
-            "POST", `comelit/entrance/${encodeURIComponent(this._selected)}/webcodecs`
+            "POST", `comelit/entrance/${encodeURIComponent(this._selected)}/webcodecs${query}`
           );
         }
-        const response = await fetch("/api/comelit/miniapp/entrance/park", {
+        const response = await fetch("/api/comelit/miniapp/entrance/park" + query, {
           method: "POST",
           headers: {"X-Comelit-MiniApp-Request": "1"},
           credentials: "same-origin",

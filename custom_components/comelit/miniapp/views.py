@@ -301,7 +301,10 @@ class MiniAppEntranceParkView(_MiniAppView):
         self._require_miniapp_marker(request)
         self._require_session(request)
         try:
-            result = await self.controller.async_park_webcodecs_entrance()
+            event_id = request.query.get("event_id")
+            result = await self.controller.async_park_webcodecs_entrance(
+                **({"event_id": event_id} if event_id is not None else {})
+            )
         except MiniAppOperationError as exc:
             return _json_response(
                 {"error": str(exc)},
@@ -816,6 +819,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         # keep reporting the response as open after the terminal frame, so a
         # local signal is what guarantees every later send is refused.
         client_closed = asyncio.Event()
+        app_exit_confirmed = False
         # websocket.closed is NOT a peer-close proof: aiohttp also sets it
         # when this handler initiates close(). Keep the direction locally.
         server_closing = False
@@ -1287,6 +1291,9 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                                 "Comelit explicit app exit unconfirmed type=%s",
                                                 type(exc).__name__,
                                             )
+                                    if confirmed:
+                                        app_exit_confirmed = True
+                                        reason = "client_close"
                                     await send_json({
                                         "type": "app_exit_result",
                                         "released": bool(confirmed),
@@ -1425,7 +1432,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             # Cancellation can happen in the streaming loop, before teardown
             # starts. Keep an already-established termination cause, but do
             # not fabricate a client_close when the client never closed.
-            if reason == "client_close" and not client_closed.is_set():
+            if reason == "client_close" and not (client_closed.is_set() or app_exit_confirmed):
                 reason = "cancelled"
             raise
         finally:
@@ -1438,8 +1445,6 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             # One teardown body, one cancellation handler: whatever await is
             # interrupted, both child tasks are signalled synchronously before
             # this task unwinds, and the detached release keeps running.
-            if lease is not None:
-                await lease.mark_closing()
             if attached_watch_task is not None:
                 attached_watch_task.cancel()
             teardown_children = [
@@ -1457,6 +1462,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     log_event("source_cancel_requested")
                 if release_task is None and entrance_lease is not None:
                     release_task = asyncio.ensure_future(entrance_lease.release())
+                if lease is not None:
+                    await lease.mark_closing()
                 if release_task is not None:
                     # Release first and never await it directly: `asyncio.wait`
                     # bounds the handler's wait without cancelling the release.
@@ -1534,7 +1541,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 # message. Preserve an already proven terminal reason, but
                 # do not misreport an unacknowledged cancellation as a
                 # deliberate viewer close.
-                if reason == "client_close" and not client_closed.is_set():
+                if reason == "client_close" and not (client_closed.is_set() or app_exit_confirmed):
                     reason = "cancelled"
                 # The release may still be running detached; retrieve its late
                 # result so a teardown failure cannot surface as an unhandled
@@ -1623,7 +1630,10 @@ class HAEntranceWebCodecsView(MiniAppCameraWebCodecsView):
             raise web.HTTPForbidden
         self._require_entrance_access(request, entity_id)
         try:
-            result = await self.controller.async_park_webcodecs_entrance()
+            event_id = request.query.get("event_id")
+            result = await self.controller.async_park_webcodecs_entrance(
+                **({"event_id": event_id} if event_id is not None else {})
+            )
         except MiniAppOperationError as exc:
             return _json_response({"error": str(exc)}, status=HTTPStatus.CONFLICT)
         return _json_response(result)

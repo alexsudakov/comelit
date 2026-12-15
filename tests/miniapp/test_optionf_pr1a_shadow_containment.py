@@ -41,6 +41,12 @@ class _FakeRuntime:
         self.ring_shadow = kwargs.get("ring_shadow")
         self.stop_calls = 0
 
+    def set_call_auto_deferral(self, check) -> None:
+        self.call_auto_deferral = check
+
+    def reconsider_call_auto_completion(self) -> None:
+        return None
+
     def set_ring_media_coordinator(self, coordinator) -> None:
         self.ring_media = coordinator
 
@@ -96,6 +102,12 @@ class _FakeAttachedTransport:
 class _FakeAttachedSession:
     def __init__(self, *args, **kwargs) -> None:
         self.shutdown_calls = 0
+
+    def defers_call_auto_completion(self, owner) -> bool:
+        return False
+
+    def set_call_auto_reconsider(self, callback) -> None:
+        self.call_auto_reconsider = callback
 
     def set_stop_failure_recovery(self, callback) -> None:
         self.recovery = callback

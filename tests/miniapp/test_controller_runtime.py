@@ -255,6 +255,8 @@ _install_module(
         {
             "__init__": lambda self, *args, **kwargs: None,
             "set_ring_media_coordinator": lambda self, coordinator: None,
+            "set_call_auto_deferral": lambda self, check: None,
+            "reconsider_call_auto_completion": lambda self: None,
             "set_synthetic_ring_media_coordinator": lambda self, coordinator: None,
         },
     ),
@@ -2196,11 +2198,14 @@ def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeyp
 @pytest.mark.parametrize("message,followup,expected", [
     ({"type": "app_exit"}, "wait", True),
     ({"type": "app_exit"}, "duplicate", True),
+    ({"type": "app_exit"}, "cancel_result", True),
     ({"type": "app_exit"}, "disconnect", False),
     ({"type": "close"}, "wait", False),
     ({"type": "app_exit", "generation": 1}, "wait", False),
 ])
-def test_attached_app_exit_requires_exact_explicit_command(monkeypatch, message, followup, expected):
+def test_attached_app_exit_requires_exact_explicit_command(
+    monkeypatch, caplog, message, followup, expected,
+):
     controller, hass = _controller(surveillance_label="Outside")
     _install_webcodecs_entrance_runtime(hass)
     coordinator = _install_attached_ring_coordinator(hass)
@@ -2229,6 +2234,13 @@ def test_attached_app_exit_requires_exact_explicit_command(monkeypatch, message,
         await opened.wait()
         return await original_next(socket)
 
+    original_send_json = _CaptureWebSocket.send_json
+
+    async def send_result_then_cancel(socket, payload):
+        await original_send_json(socket, payload)
+        if payload["type"] == "app_exit_result":
+            raise asyncio.CancelledError
+
     async def run():
         await coordinator.attached_session.async_acquire(
             panel="entrance", reason="camera_view",
@@ -2248,9 +2260,22 @@ def test_attached_app_exit_requires_exact_explicit_command(monkeypatch, message,
                 views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
             )
             view = views_mod.MiniAppCameraWebCodecsView(controller)
-            await view.get(_mse_request(controller, token), "camera.comelit_entrance")
+            request = _mse_request(controller, token)
+            if followup == "cancel_result":
+                monkeypatch.setattr(_CaptureWebSocket, "send_json", send_result_then_cancel)
+                with pytest.raises(asyncio.CancelledError):
+                    await view.get(request, "camera.comelit_entrance")
+            else:
+                await view.get(request, "camera.comelit_entrance")
 
-    asyncio.run(run())
+    with caplog.at_level(logging.INFO, logger="custom_components.comelit.miniapp.views"):
+        asyncio.run(run())
+    if expected:
+        summaries = [
+            record.getMessage() for record in caplog.records
+            if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
+        ]
+        assert len(summaries) == 1 and "reason=client_close" in summaries[0]
     assert len(sent) == int(expected)
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
                if r["type"] == "app_exit_result"]
@@ -2470,6 +2495,37 @@ def test_webcodecs_entrance_park_expires_after_60_seconds(monkeypatch):
         assert manager.active is False
         assert transport.active is False
         assert "miniapp_webcodecs_park" in manager.release_calls
+
+    asyncio.run(run())
+
+
+def test_attached_entrance_park_is_scoped_and_expires_without_extending(monkeypatch):
+    controller, hass = _controller(surveillance_label="Outside")
+    coordinator = _install_attached_ring_coordinator(hass)
+    session = coordinator.attached_session
+    monkeypatch.setattr(controller_mod, "_WEBCODECS_ENTRANCE_PARK_SECONDS", 0.0)
+
+    async def run():
+        await session.async_acquire(panel="entrance", reason="camera_view")
+        owner = session.owner
+        await session.async_acquire(
+            panel="entrance", reason="miniapp_attached_view", owner=owner, require_active=True,
+        )
+        with pytest.raises(controller_mod.MiniAppOperationError):
+            await controller.async_park_webcodecs_entrance(event_id="ring-foreign")
+        assert await controller.async_park_webcodecs_entrance(event_id="ring-1") == {
+            "parked": True, "timeout_seconds": 0,
+        }
+        expiry = controller._webcodecs_entrance_park_task
+        assert expiry is not None
+        await controller.async_park_webcodecs_entrance(event_id="ring-1")
+        assert controller._webcodecs_entrance_park_task is expiry
+        assert session.status()["leases"]["miniapp_webcodecs_park"] == 1
+        await session.async_release(reason="miniapp_attached_view", owner=owner)
+        await expiry
+        assert session.status()["leases"] == {"camera_view": 1}
+        assert session.owner is owner and coordinator.attached_transport.start_calls == 1
+        assert coordinator.attached_transport.stop_calls == 0
 
     asyncio.run(run())
 
@@ -4398,6 +4454,16 @@ def test_attached_ring_close_preserves_camera_view_then_stops_once(tmp_path):
         assert coordinator.running
         assert session.status()["leases"] == {"ring_media": 1, "camera_view": 1}
         assert transport.stop_calls == 0
+        session.set_camera_view_probe(camera._attached_hls_viewer_active)
+        outputs = {"recorder": object()}
+        camera.stream = types.SimpleNamespace(outputs=lambda: outputs)
+        assert not session.defers_call_auto_completion(transport.owner)
+        hls = types.SimpleNamespace(idle=False)
+        outputs[_camera_mod().HLS_PROVIDER] = hls
+        assert session.defers_call_auto_completion(transport.owner)
+        hls.idle = True
+        assert not session.defers_call_auto_completion(transport.owner)
+        camera.stream = None
         lease = await _join_recording_viewer(controller, hass, coordinator, transport)
         assert session.status()["leases"] == {
             "ring_media": 1, "camera_view": 1, "miniapp_attached_view": 1

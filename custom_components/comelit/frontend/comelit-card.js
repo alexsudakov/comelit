@@ -407,8 +407,8 @@ class ComelitCard extends HTMLElement {
     const target = this.shadowRoot?.querySelector("#intercom-viewer");
     return (
       this._rendered &&
-      this._activeTab === "intercom" &&
-      this._intercomViewerOpen &&
+      // During park the viewer stays connected after its intent is cleared.
+      (!this._entranceIntent || this._activeTab === "intercom") &&
       this._selectedIntercomPanel === "entrance" &&
       viewer?.tagName?.toLowerCase() === "miniapp-webcodecs-viewer" &&
       viewer.isConnected &&
@@ -1282,12 +1282,14 @@ class ComelitCard extends HTMLElement {
   _leaveEntrance() {
     const intent = this._entranceIntent;
     const viewer = this._intercomViewerElement;
-    if (!intent || intent.eventId || !viewer?.liveSocket) {
+    // A quick return and another tab switch must not interrupt a pending park.
+    if (!intent && viewer) return;
+    if (!intent || !viewer?.liveSocket) {
       this.endEntranceViewing();
       return;
     }
     const socket = viewer.liveSocket;
-    // Keep the WSS lease until the preview park request settles.
+    // Park admission needs the live WSS lease.
     viewer.blockPresentation(true);
     this._entranceIntent = undefined;
     const generation = ++this._intercomViewerGeneration;
@@ -1298,7 +1300,7 @@ class ComelitCard extends HTMLElement {
       ) {
         return;
       }
-      if (socket === viewer.liveSocket && park?.parked === true) {
+      if (!intent.eventId && socket === viewer.liveSocket && park?.parked === true) {
         this._entranceParkUntil = Date.now() + park.timeout_seconds * 1000;
       }
       this.endEntranceViewing();
@@ -1564,7 +1566,7 @@ class ComelitCard extends HTMLElement {
       viewer.autoStart = true;
       viewer.addEventListener("comelit-webcodecs-terminal", (event) => {
         if (this._intercomViewerElement !== viewer) return;
-        // A terminal for a preview being parked still invalidates its reply.
+        // A terminal for a viewer being parked still invalidates its reply.
         if (this._entranceIntent && intent !== this._entranceIntent) return;
         const reason = event.detail?.reason;
         this.endEntranceViewing(reason === "call_handoff"

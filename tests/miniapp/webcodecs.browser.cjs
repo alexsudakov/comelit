@@ -39,12 +39,16 @@ async function main() {
       };
 
       window.fetch = async (url, options = {}) => {
-        if (url === "/api/comelit/miniapp/entrance/park") {
+        const [endpoint, query] = url.split("?");
+        if (endpoint === "/api/comelit/miniapp/entrance/park") {
           window.__webcodecs.parkCalls.push({
             url,
             method: options.method,
             marker: options.headers?.["X-Comelit-MiniApp-Request"],
           });
+          if (query) {
+            await new Promise(resolve => { window.__webcodecs.resolvePark = resolve; });
+          }
           return { ok: true, status: 200, json: async () => ({parked: true, timeout_seconds: 60}) };
         }
         window.__webcodecs.unexpectedRequests.push(String(url));
@@ -1015,13 +1019,50 @@ async function main() {
       const card = document.getElementById("card");
       return card.requestMiniAppExit() === null;
     }), true);
+    assert.equal(await page.evaluate(() => window.__webcodecs.parkCalls.length), 1);
     await page.evaluate(() => document.getElementById("card").shadowRoot
       .querySelector("[data-intercom-camera-toggle]").click());
     await page.waitForFunction(base => window.__webcodecs.sockets.length === base + 3, beforeRing);
     await page.waitForFunction(base => window.__webcodecs.sockets[base + 2].sent.length === 1, beforeRing);
-    const exitResult = await page.evaluate(async base => {
+    const pendingPark = await page.evaluate(index => {
       const card = document.getElementById("card");
-      const socket = window.__webcodecs.sockets[base + 2];
+      const viewer = card._intercomViewerElement;
+      const socket = window.__webcodecs.sockets[index];
+      card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
+      window.__p136RepeatState();
+      card._render();
+      return {
+        activeTab: card._activeTab,
+        blocked: viewer._presentationBlocked,
+        connected: viewer.isConnected && viewer.liveSocket === socket,
+        commands: socket.sent.map(raw => JSON.parse(raw).type),
+        request: window.__webcodecs.parkCalls[1],
+      };
+    }, beforeRing + 2);
+    assert.deepEqual(pendingPark, {
+      activeTab: "surveillance",
+      blocked: true,
+      connected: true,
+      commands: ["webcodecs"],
+      request: {
+        url: "/api/comelit/miniapp/entrance/park?event_id=p136-synthetic-ring",
+        method: "POST",
+        marker: "1",
+      },
+    });
+    await page.evaluate(() => window.__webcodecs.resolvePark());
+    await page.waitForFunction(index => window.__webcodecs.sockets[index].readyState === WebSocket.CLOSED, beforeRing + 2);
+    const exitSocketIndex = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector('[data-tab="intercom"]').click();
+      const index = window.__webcodecs.sockets.length;
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+      return index;
+    });
+    await page.waitForFunction(index => window.__webcodecs.sockets[index]?.sent.length === 1, exitSocketIndex);
+    const exitResult = await page.evaluate(async index => {
+      const card = document.getElementById("card");
+      const socket = window.__webcodecs.sockets[index];
       socket.readyState = WebSocket.CLOSED;
       const disconnected = await card.requestMiniAppExit();
       socket.readyState = WebSocket.OPEN;
@@ -1031,7 +1072,7 @@ async function main() {
       socket.emitText({type: "app_exit_result", released: true});
       return {disconnected, same, released: await first,
         sent: socket.sent.filter(raw => JSON.parse(raw).type === "app_exit").length};
-    }, beforeRing);
+    }, exitSocketIndex);
     assert.deepEqual(exitResult, {disconnected: false, same: true, released: true, sent: 1});
     console.log("P136_EXPLICIT_EXIT_BROWSER_MOCK=PASS");
 

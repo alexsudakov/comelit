@@ -912,25 +912,25 @@ main(int argc, char **argv)
         partial_next_write = 12;
         command("attached-exit 6\n");
         assert(p12_tx_pending && p12_tx_kind == P12_TX_P136_CALL_RELEASE);
-        assert(p136_exit_phase == P136_EXIT_WRITING &&
+        assert(p134_current.exit_phase == P136_EXIT_WRITING &&
             p128_reserved && !p128_attached_release);
         peer_message(0x4305, 0, 9, (guint8)(exit_seq + 1u), NULL, 0);
         assert(!p128_attached_release);
         block_write = FALSE;
         assert(p12_flush_tx());
-        assert(p136_exit_phase == P136_EXIT_SENT);
+        assert(p134_current.exit_phase == P136_EXIT_SENT);
         assert(sent_length == 44 && sent_frame[8] == R35_CTP_FLAG_DATA &&
             r35_read_be16(sent_frame + 14) == 3 &&
             r35_read_be16(sent_frame + 16) == R37_OP_RELEASE &&
             sent_frame[18] == 0 && sent_frame[12] == exit_seq);
         before_exit = sends;
         command("attached-exit 6\n");
-        peer_message(0x4306, 0, 9, p136_exit_ack, NULL, 0);
-        peer_message(0x4305, 0, 3, p136_exit_ack, NULL, 0);
-        peer_message(0x4305, 0, 9, (guint8)(p136_exit_ack + 1u), NULL, 0);
+        peer_message(0x4306, 0, 9, p134_current.exit_ack, NULL, 0);
+        peer_message(0x4305, 0, 3, p134_current.exit_ack, NULL, 0);
+        peer_message(0x4305, 0, 9, (guint8)(p134_current.exit_ack + 1u), NULL, 0);
         assert(sends == before_exit && p128_reserved && !p128_attached_release);
-        peer_message(0x4305, 0, 9, p136_exit_ack, NULL, 0);
-        assert(p136_exit_phase == P136_EXIT_ACKED && p128_attached_release &&
+        peer_message(0x4305, 0, 9, p134_current.exit_ack, NULL, 0);
+        assert(p134_current.exit_phase == P136_EXIT_ACKED && p128_attached_release &&
             !r35_call_ready(&g_r35_session) && p128_reserved);
         tick();
         assert(p128_attached_stop_flushed == 6);
@@ -949,17 +949,17 @@ main(int argc, char **argv)
         assert(p128_attached_generation == 7 && p128_reserved);
         guint16 timeout_channel = p128_attached_channel;
         command("attached-exit 7\n");
-        assert(p136_exit_phase == P136_EXIT_SENT && !p128_attached_release);
-        guint8 timeout_ack = p136_exit_ack;
+        assert(p134_current.exit_phase == P136_EXIT_SENT && !p128_attached_release);
+        guint8 timeout_ack = p134_current.exit_ack;
         unsigned timeout_stops = stops;
         before_exit = sends;
-        time_us = p136_exit_deadline - 1;
+        time_us = p134_current.exit_wait_deadline - 1;
         tick();
         assert(sends == before_exit && p128_reserved);
-        time_us = p136_exit_deadline;
+        time_us = p134_current.exit_wait_deadline;
         tick();
         assert(stops == timeout_stops + 1 && p128_attached_stop_flushed == 7);
-        assert(p136_exit_phase == P136_EXIT_SENT && p136_exit_wait_reported &&
+        assert(p134_current.exit_phase == P136_EXIT_SENT && p134_current.exit_wait_reported &&
             !p128_attached_release && r35_call_ready(&g_r35_session));
         assert(p128_attached_sequence == timeout_ack);
         rtpc_response(4, timeout_channel);
@@ -971,7 +971,7 @@ main(int argc, char **argv)
         tick();
         assert(sends == before_exit && p128_reserved);
         peer_message(0x4306, 0, 9, timeout_ack, NULL, 0);
-        assert(p136_exit_phase == P136_EXIT_ACKED && !r35_call_ready(&g_r35_session) &&
+        assert(p134_current.exit_phase == P136_EXIT_ACKED && !r35_call_ready(&g_r35_session) &&
             !p128_reserved && !p128_attached_generation);
         printf("P136_NATIVE_EXIT_TIMEOUT_MEDIA_ONLY=PASS\n");
 
@@ -981,9 +981,14 @@ main(int argc, char **argv)
         incoming_capabilities(0x4307);
         assert(p128_attached_generation == 8 && p128_reserved);
         guint16 crossing_channel = p128_attached_channel;
+        time_us = p136_call_deadline;
+        tick();
+        assert(p136_call_due_reported && !p128_attached_stopping);
         partial_next_write = 12;
         command("attached-exit 8\n");
-        assert(p136_exit_phase == P136_EXIT_WRITING && p12_tx_pending);
+        assert(p134_current.exit_phase == P136_EXIT_WRITING && p12_tx_pending);
+        command("call-auto 8\n");
+        assert(p134_current.exit_phase == P136_EXIT_WRITING && p12_tx_pending);
         peer_message(0x4307, R37_CTP_FLAG_FIN, 9, 0, release, sizeof(release));
         assert(p134_current.release_seen && !p128_attached_release && p128_reserved);
         block_write = FALSE;
@@ -1003,7 +1008,7 @@ main(int argc, char **argv)
         guint16 exit_old_channel = p128_attached_channel;
         partial_next_write = 12;
         command("attached-exit 9\n");
-        assert(p136_exit_phase == P136_EXIT_WRITING && p12_tx_pending);
+        assert(p134_current.exit_phase == P136_EXIT_WRITING && p12_tx_pending);
         incoming_ring(0x4309, 0);
         assert(g_r35_session.call_generation == 10 && p134_old.generation == 9 &&
             p128_attached_generation == 9 && p128_reserved);
@@ -1012,7 +1017,7 @@ main(int argc, char **argv)
         tick();
         incoming_capabilities(0x4309);
         assert(p128_attached_generation == 9 && r35_call_ready(&g_r35_session));
-        peer_message(0x4308, 0, 9, p136_exit_ack, NULL, 0);
+        peer_message(0x4308, 0, 9, p134_old.exit_ack, NULL, 0);
         assert(p128_attached_release && g_r35_session.call_generation == 10 &&
             r35_call_ready(&g_r35_session));
         tick();
@@ -1028,6 +1033,112 @@ main(int argc, char **argv)
         rtpc_response(4, exit_new_channel);
         assert(!p128_reserved && !p128_attached_generation);
         printf("P136_NATIVE_EXIT_REPLACEMENT=PASS\n");
+
+        /* The native deadline is scoped to the adopted INVITE, even
+         * without peer video capabilities or a media reservation. */
+        gint64 call_start = time_us;
+        incoming_ring(0x4310, 0);
+        assert(p136_call_deadline == call_start + 120 * (gint64)G_USEC_PER_SEC);
+        assert(!p128_reserved && !p128_attached_generation);
+        guint8 cursor = (guint8)g_r35_session.call_ack;
+        time_us = p136_call_deadline - 1;
+        before_exit = sends;
+        command("call-auto 11\n");
+        assert(sends == before_exit && !p136_call_due_reported);
+        incoming_ring(0x4310, 1);
+        assert(p136_call_deadline == time_us + 1);
+        time_us = p136_call_deadline;
+        tick();
+        assert(p136_call_due_reported && sends == before_exit);
+        command("call-auto 10\n");
+        assert(sends == before_exit);
+        partial_next_write = 12;
+        command("call-auto 11\n");
+        assert(p12_tx_kind == P12_TX_P136_CALL_RELEASE && p12_tx_pending &&
+            p134_current.exit_phase == P136_EXIT_WRITING);
+        guint8 auto_ack = p134_current.exit_ack;
+        peer_message(0x4310, 0, cursor, auto_ack, NULL, 0);
+        assert(r35_call_ready(&g_r35_session) && sends == before_exit);
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        assert(sends == before_exit + 1 && sent_length == 44 &&
+            sent_frame[8] == R35_CTP_FLAG_DATA &&
+            r35_read_be16(sent_frame + 16) == R37_OP_RELEASE &&
+            sent_frame[18] == 0 && !p128_reserved);
+        const guint8 malformed_ack = 0;
+        peer_message(0x4310, 0, cursor, auto_ack, &malformed_ack, 1);
+        peer_message(0x4311, 0, cursor, auto_ack, NULL, 0);
+        assert(r35_call_ready(&g_r35_session));
+        peer_message(0x4310, 0, cursor, auto_ack, NULL, 0);
+        peer_message(0x4310, 0, cursor, auto_ack, NULL, 0);
+        command("call-auto 11\n");
+        assert(p134_current.exit_phase == P136_EXIT_ACKED && sends == before_exit + 1 &&
+            !r35_call_ready(&g_r35_session) && !p128_reserved);
+
+        /* The backend can withhold authorization past the fixed deadline.
+         * The absolute media cap still stops RTP with the call current. */
+        incoming_ring(0x4311, 0);
+        incoming_capabilities(0x4311);
+        guint16 cap_channel = p128_attached_channel;
+        assert(p128_attached_generation == 12 && p128_reserved);
+        gint64 cap = p128_attached_deadline;
+        time_us = p136_call_deadline;
+        before_exit = sends;
+        tick();
+        assert(p136_call_due_reported && sends == before_exit &&
+            !p128_attached_stopping && p80_media_forwarding_enabled);
+        time_us = cap;
+        tick();
+        assert(p128_attached_stopping && !p80_media_forwarding_enabled &&
+            p128_attached_stop_flushed == 12 && r35_call_ready(&g_r35_session));
+        rtpc_response(4, cap_channel);
+        guint8 cap_stop_ack = (guint8)(p128_attached_sequence + 1u);
+        assert(p128_reserved && p128_attached_close);
+        command("call-auto 12\n");
+        auto_ack = p134_current.exit_ack;
+        assert(auto_ack != cap_stop_ack && p134_current.exit_phase == P136_EXIT_SENT);
+        peer_message(0x4311, 0, 9, auto_ack, NULL, 0);
+        assert(!r35_call_ready(&g_r35_session) && p128_reserved);
+        peer_message(0x4311, 0, 9, cap_stop_ack, NULL, 0);
+        assert(!p128_reserved && !p128_attached_generation);
+
+        /* Early peer release suppresses automatic termination altogether. */
+        incoming_ring(0x4312, 0);
+        cursor = (guint8)g_r35_session.call_ack;
+        peer_message(0x4312, R37_CTP_FLAG_FIN, cursor, 0, release, sizeof(release));
+        time_us = p136_call_deadline;
+        before_exit = sends;
+        command("call-auto 13\n");
+        assert(!r35_call_ready(&g_r35_session) && !p136_call_due_reported &&
+            sends == before_exit);
+
+        /* A signaling-only replacement cannot inherit an old policy
+         * command or ACK. A late ACK for the new call can still prove its
+         * one flushed release after the diagnostic wait expires. */
+        incoming_ring(0x4313, 0);
+        time_us = p136_call_deadline;
+        command("call-auto 14\n");
+        guint8 old_cursor = p134_current.cursor;
+        guint8 old_auto_ack = p134_current.exit_ack;
+        assert(p134_current.exit_phase == P136_EXIT_SENT && !p128_reserved);
+        incoming_ring(0x4314, 0);
+        before_exit = sends;
+        command("call-auto 14\n");
+        peer_message(0x4313, 0, old_cursor, old_auto_ack, NULL, 0);
+        assert(r35_call_ready(&g_r35_session) && sends == before_exit);
+        time_us = p136_call_deadline;
+        command("call-auto 15\n");
+        assert(p134_current.generation == 15 && p134_current.exit_phase == P136_EXIT_SENT &&
+            sends == before_exit + 1);
+        time_us = p134_current.exit_wait_deadline;
+        tick();
+        command("call-auto 15\n");
+        peer_message(0x4313, 0, old_cursor, old_auto_ack, NULL, 0);
+        assert(p134_current.exit_wait_reported && r35_call_ready(&g_r35_session) &&
+            sends == before_exit + 1);
+        peer_message(0x4314, 0, p134_current.cursor, p134_current.exit_ack, NULL, 0);
+        assert(!r35_call_ready(&g_r35_session) && sends == before_exit + 1 && !p128_reserved);
+        printf("P136_NATIVE_CALL_AUTO=PASS\n");
         return 0;
     }
 

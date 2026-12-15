@@ -90,7 +90,10 @@ class FrontendBundleContractTest(unittest.TestCase):
         self.assertIn("viewer.parkEntrance()", source)
         self.assertIn("viewer.blockPresentation(true)", source)
         self.assertIn("target?.replaceChildren()", source)
-        self.assertIn("intent.eventId || !viewer?.liveSocket", source)
+        leave = source.split("_leaveEntrance() {", 1)[1].split("async _setActiveTab", 1)[0]
+        self.assertIn("if (!intent || !viewer?.liveSocket)", leave)
+        self.assertIn("viewer.parkEntrance().then((park) => {", leave)
+        self.assertIn("this.endEntranceViewing();", leave.split(".then((park) => {", 1)[1])
 
     def test_surveillance_viewer_is_released_when_leaving_surveillance(self) -> None:
         source = CARD.read_text(encoding="utf-8")
