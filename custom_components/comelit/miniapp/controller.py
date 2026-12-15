@@ -18,6 +18,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import label_registry as lr
 
+from ..attached_media import ComelitAttachedRingMediaSession
 from ..const import (
     CONF_MINIAPP_ALLOWED_USER_IDS,
     CONF_MINIAPP_BOT_ID,
@@ -538,11 +539,22 @@ class ComelitMiniAppController:
         except asyncio.CancelledError:
             pass
 
-    async def _expire_webcodecs_entrance_park(self, manager: Any, owner: Any) -> None:
-        try:
-            await asyncio.sleep(_WEBCODECS_ENTRANCE_PARK_SECONDS)
-        except asyncio.CancelledError:
-            raise
+    @staticmethod
+    async def _release_entrance_park(manager: Any, owner: Any) -> None:
+        if isinstance(manager, ComelitAttachedRingMediaSession):
+            await manager.async_release(reason=_WEBCODECS_ENTRANCE_PARK_REASON, owner=owner)
+        else:
+            await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_PARK_REASON, owner)
+
+    async def _expire_webcodecs_entrance_park(
+        self, manager: Any, owner: Any, *, warm_until: float | None = None,
+    ) -> None:
+        seconds = _WEBCODECS_ENTRANCE_PARK_SECONDS
+        if warm_until is not None:
+            seconds = max(0.0, warm_until - asyncio.get_running_loop().time())
+        await asyncio.sleep(seconds)
+        if warm_until is not None:
+            manager.reconsider_call_auto_completion()
 
         async with self._webcodecs_entrance_lock:
             if (
@@ -556,13 +568,15 @@ class ComelitMiniAppController:
             self._webcodecs_entrance_park_owner = None
             self._webcodecs_entrance_park_held = False
             try:
-                await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_PARK_REASON, owner)
+                await self._release_entrance_park(manager, owner)
             except Exception:
                 _LOGGER.exception(
                     "Comelit Mini App Entrance warm park release failed"
                 )
 
-    async def async_park_webcodecs_entrance(self) -> dict[str, object]:
+    async def async_park_webcodecs_entrance(
+        self, *, event_id: str | None = None,
+    ) -> dict[str, object]:
         """Keep the active Entrance media session warm for a bounded tab switch.
 
         The browser WSS/PyAV/VideoDecoder consumer is still disconnected.  Only
@@ -571,22 +585,44 @@ class ComelitMiniAppController:
         transport without another cold P2P/CTPP bootstrap.
         """
         async with self._webcodecs_entrance_lock:
-            manager, transport = self._webcodecs_entrance_runtime()
-            if (
-                not manager.status().get("leases", {}).get(_WEBCODECS_ENTRANCE_VIEWER_REASON)
-                or getattr(manager, "phase", None) != "active"
-                or not getattr(manager, "active", False)
-                or not getattr(transport, "active", False)
-                or not getattr(transport, "local_sdp_ready", False)
-            ):
-                raise MiniAppOperationError("intercom_media_unavailable")
+            warm_until = None
+            if event_id is not None:
+                manager, _, _ = self._miniapp_attached_runtime()
+                owner = self.attached_webcodecs_owner(event_id, check_sdp=False)
 
-            owner = getattr(transport, "preview_owner", None)
+                def still_current() -> bool:
+                    return (
+                        self.attached_webcodecs_owner(event_id, check_sdp=False) is owner
+                        and bool(manager.status()["miniapp_attached_viewers"])
+                    )
+
+                if owner is None or manager is None or not still_current():
+                    raise MiniAppOperationError("intercom_media_unavailable")
+                admission = {
+                    "owner": owner, "require_active": True, "still_current": still_current,
+                }
+            else:
+                manager, transport = self._webcodecs_entrance_runtime()
+                if (
+                    not manager.status().get("leases", {}).get(_WEBCODECS_ENTRANCE_VIEWER_REASON)
+                    or getattr(manager, "phase", None) != "active"
+                    or not getattr(manager, "active", False)
+                    or not getattr(transport, "active", False)
+                    or not getattr(transport, "local_sdp_ready", False)
+                ):
+                    raise MiniAppOperationError("intercom_media_unavailable")
+                owner = getattr(transport, "preview_owner", None)
+                admission = {"expected_owner": owner} if owner is not None else {}
+
             if (
                 self._webcodecs_entrance_park_held
                 and self._webcodecs_entrance_park_manager is manager
                 and self._webcodecs_entrance_park_owner is owner
             ):
+                if event_id is not None:
+                    # Repeated park requests for the same attached owner
+                    # preserve the already running warm lease deadline.
+                    return {"parked": True, "timeout_seconds": int(_WEBCODECS_ENTRANCE_PARK_SECONDS)}
                 await self._cancel_webcodecs_entrance_park_timer_locked()
             else:
                 if self._webcodecs_entrance_park_held:
@@ -598,18 +634,19 @@ class ComelitMiniAppController:
                     self._webcodecs_entrance_park_held = False
                     if stale_manager is not None:
                         try:
-                            await _release_preview_lease(
-                                stale_manager, _WEBCODECS_ENTRANCE_PARK_REASON, stale_owner
-                            )
+                            await self._release_entrance_park(stale_manager, stale_owner)
                         except Exception:
                             _LOGGER.exception(
                                 "Comelit Mini App stale Entrance park release failed"
                             )
+                if event_id is not None:
+                    warm_until = asyncio.get_running_loop().time() + _WEBCODECS_ENTRANCE_PARK_SECONDS
+                    admission["warm_until"] = warm_until
                 try:
                     await manager.async_acquire(
                         panel="entrance",
                         reason=_WEBCODECS_ENTRANCE_PARK_REASON,
-                        **({"expected_owner": owner} if owner is not None else {}),
+                        **admission,
                     )
                 except Exception as exc:
                     raise MiniAppOperationError("intercom_media_busy") from exc
@@ -618,7 +655,7 @@ class ComelitMiniAppController:
                 self._webcodecs_entrance_park_held = True
 
             self._webcodecs_entrance_park_task = self.hass.async_create_task(
-                self._expire_webcodecs_entrance_park(manager, self._webcodecs_entrance_park_owner)
+                self._expire_webcodecs_entrance_park(manager, owner, warm_until=warm_until)
             )
             return {
                 "parked": True,
@@ -681,7 +718,10 @@ class ComelitMiniAppController:
                     native_owner=viewer_owner,
                 )
 
-            if self._webcodecs_entrance_park_held:
+            if (
+                self._webcodecs_entrance_park_held
+                and self._webcodecs_entrance_park_manager is manager
+            ):
                 # The manager watchdog/hard timeout may have invalidated a warm
                 # lease while the browser was away. Clear only local park state;
                 # the manager is the source of truth for its own lease table.

@@ -283,6 +283,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         attached_transports[entry.entry_id] = attached_transport
 
         attached_session = ComelitAttachedRingMediaSession(attached_transport)
+        runtime.set_call_auto_deferral(attached_session.defers_call_auto_completion)
+        attached_session.set_call_auto_reconsider(runtime.reconsider_call_auto_completion)
         attached_sessions = domain_data.setdefault(DATA_ATTACHED_MEDIA_SESSIONS, {})
         attached_sessions[entry.entry_id] = attached_session
 

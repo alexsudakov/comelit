@@ -31,13 +31,16 @@ def transform(source: str) -> str:
          """static unsigned r42_attempted_call_generation = 0;
 static gboolean p128_reserve(void);
 static void p137_reset_release_diag(void);
-static void p136_exit_reset(void);
 static void p128_attached_stop(guint64 generation);
 static gboolean p128_ignore_invite(const guint8 *body, guint len);
 static gboolean p128_reserved;
 static guint16 p128_allocate_channel(void);
 static gboolean p128_call_ambiguous;
 static gint64 p128_call_admission_deadline;
+#define P136_CALL_AUTO_SECONDS 120
+static gint64 p136_call_deadline;
+static unsigned p136_call_generation;
+static gboolean p136_call_due_reported;
 static gboolean p128_control_open;
 static unsigned p128_attached_generation;
 static unsigned p128_attached_connection;
@@ -79,7 +82,6 @@ r42_media_profile(guint16 channel)
          """    r42_media_channel_id = channel_id;
     p128_attached_generation = g_r35_session.call_generation;
     p137_reset_release_diag();
-    p136_exit_reset();
     p128_attached_connection = g_r35_session.call_ctp_connection;
     p128_attached_channel = channel_id;
     memcpy(p128_attached_source, g_r35_session.source_logical, 10);
@@ -215,6 +217,10 @@ r42_media_profile(guint16 channel)
         ("                v4_ring_observed =\n                    TRUE;",
          """                p128_call_admission_deadline = g_get_monotonic_time() +
                     120 * (gint64)G_USEC_PER_SEC;
+                p136_call_deadline = g_get_monotonic_time() +
+                    P136_CALL_AUTO_SECONDS * (gint64)G_USEC_PER_SEC;
+                p136_call_generation = g_r35_session.call_generation + 1u;
+                p136_call_due_reported = FALSE;
                 if (p128_call_ambiguous &&
                     r35_read_be16(body + 2) == (preview.connection ^ 0x8000u) &&
                     preview.stage != PREVIEW_IDLE)

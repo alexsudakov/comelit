@@ -166,6 +166,11 @@ def test_stop_revokes_readiness_and_delayed_markers_and_cleanup_are_owner_bound(
         assert not await runtime.async_wait_attached_media_closed(0)
         await dispatch("R42_MEDIA_CHANNEL_CLOSED=true", "P128_ATTACHED_ACTIVE=1", "P128_ATTACHED_OWNER=2")
         assert not runtime.attached_media_open and runtime.attached_media_owner is old
+        await dispatch("P134_ATTACHED_CLOSE_CONFIRMED=2")
+        assert not await runtime.async_stop_attached_media(0, owner=old)
+        await dispatch("P134_ATTACHED_CLOSE_CONFIRMED=1")
+        assert await runtime.async_stop_attached_media(0, owner=old)
+        assert not old.finished.is_set() and not old.released and runtime.attached_media_busy
         await dispatch("P128_ATTACHED_TERMINAL=1", "P128_ATTACHED_OWNER=2", "P128_ATTACHED_ACTIVE=2")
         current = runtime.attached_media_owner
         await dispatch("P128_ATTACHED_TERMINAL=1", "P128_ATTACHED_OWNER=1", "P128_ATTACHED_ACTIVE=1")
@@ -174,6 +179,70 @@ def test_stop_revokes_readiness_and_delayed_markers_and_cleanup_are_owner_bound(
         assert commands == [b"attached-stop 1\n"]
         assert current is runtime.attached_media_owner and current.ready
         assert runtime.attached_media_busy and runtime.attached_media_open
+        await dispatch()
+
+    asyncio.run(scenario())
+
+
+def test_native_auto_due_defers_only_for_current_attached_viewers_and_warm_lease():
+    async def scenario():
+        runtime, dispatch, events, _, commands = _listener()
+        attached_mod = _load_component_module(str(ROOT), "attached_media")
+
+        async def start_media(event, *, owner):
+            return True
+
+        runtime.set_ring_media_coordinator(
+            types.SimpleNamespace(async_start_for_ring=start_media)
+        )
+        await dispatch(
+            "P128_CONTROL_READY=true", "P136_APP_EXIT_READY=true", *_ring(1),
+            "P128_ATTACHED_OWNER=1", "P128_ATTACHED_ACTIVE=1",
+        )
+        owner = runtime.attached_media_owner
+        session = attached_mod.ComelitAttachedRingMediaSession(
+            types.SimpleNamespace(owner=owner, active=True)
+        )
+        runtime.set_call_auto_deferral(session.defers_call_auto_completion)
+        session.set_call_auto_reconsider(runtime.reconsider_call_auto_completion)
+        await session.async_acquire(panel="entrance", reason="ring")
+        await session.async_acquire(panel="entrance", reason="camera_view")
+        await session.async_release(reason="camera_view", owner=owner)
+        assert commands == []
+        for _ in range(2):
+            await session.async_acquire(
+                panel="entrance", reason="miniapp_attached_view", owner=owner,
+                require_active=True,
+            )
+        await dispatch("P136_CALL_AUTO_DUE=1")
+        await session.async_release(reason="miniapp_attached_view", owner=owner)
+        assert commands == [] and owner.ready
+        await session.async_acquire(
+            panel="entrance", reason="miniapp_webcodecs_park", owner=owner,
+            require_active=True, warm_until=asyncio.get_running_loop().time() + 60,
+        )
+        await session.async_release(reason="miniapp_attached_view", owner=owner)
+        assert commands == [] and owner.ready
+        # At expiry the timer rechecks before it takes the controller lock
+        # to remove the park lease. A stale held lease cannot defer the call.
+        session._warm_until = asyncio.get_running_loop().time()
+        session.reconsider_call_auto_completion()
+        assert commands == [b"call-auto 1\n"]
+        await session.async_release(reason="miniapp_webcodecs_park", owner=owner)
+        assert commands == [b"call-auto 1\n"]
+        assert runtime.call_active and runtime.attached_media_busy
+        assert not owner.ready and not owner.finished.is_set()
+        await dispatch("P136_CALL_AUTO_DUE=1", "P134_ATTACHED_CLOSE_CONFIRMED=1")
+        assert commands == [b"call-auto 1\n"]
+        assert runtime.call_active and not owner.released
+        await dispatch("P128_CALL_RELEASED=1", "P128_ATTACHED_TERMINAL=1",
+                       *_ring(2), "P136_CALL_AUTO_DUE=1")
+        assert len(events) == 2 and commands == [b"call-auto 1\n"]
+        await dispatch("P136_CALL_AUTO_DUE=2")
+        assert commands == [b"call-auto 1\n", b"call-auto 2\n"]
+        assert runtime.call_active
+        await dispatch("P128_CALL_RELEASED=2")
+        assert not runtime.call_active
         await dispatch()
 
     asyncio.run(scenario())

@@ -249,6 +249,7 @@ async function checkEntranceLifecycle() {
   original.text({type: "eos", reason: "source_eof"});
   assert.equal(card._intercomViewerOpen, true);
   assert.equal(next.readyState, WebSocket.OPEN);
+  target.child.parkEntrance = async () => null;
   await card._setActiveTab("surveillance");
   closed(next);
   refresh(ringing("ring-b"));
@@ -422,9 +423,24 @@ async function checkEntranceLifecycle() {
   await tick();
   assert.equal(card._entranceParkUntil, 0);
   assert.equal(attached.readyState, WebSocket.OPEN);
-  target.child.parkEntrance = () => assert.fail("attached viewer requested park");
+  const deniedPark = deferred();
+  const parkRequests = [];
+  card._hass.comelitMiniApp = false;
+  card._hass.callApi = (...args) => {
+    parkRequests.push(args);
+    return deniedPark.promise;
+  };
   await card._setActiveTab("surveillance");
+  await card._setActiveTab("intercom");
+  await card._setActiveTab("surveillance");
+  assert.equal(attached.readyState, WebSocket.OPEN);
+  assert.deepEqual(parkRequests, [
+    ["POST", "comelit/entrance/camera.comelit_entrance/webcodecs?event_id=ring-c"],
+  ]);
+  deniedPark.reject(new Error("park denied"));
+  await tick();
   closed(attached);
+  assert.equal(card._entranceParkUntil, 0);
 }
 
 main().catch((error) => {

@@ -336,6 +336,19 @@ class ComelitEntranceCamera(Camera):
         return bool(owner is not None and owner.active and (
             native_owner is None or self._transport.preview_owner is native_owner))
 
+    def _attached_hls_viewer_active(self) -> bool:
+        # Camera.create_stream also serves HA's recorder. A camera lease
+        # only defers call completion while its live HLS output is in use.
+        stream = self.stream
+        if self._camera_view_owner is not self._attached_session or stream is None:
+            return False
+        try:
+            provider = stream.outputs().get(HLS_PROVIDER)
+        except Exception:
+            # The existing camera monitor retires an unobservable output.
+            return True
+        return provider is not None and not bool(getattr(provider, "idle", False))
+
     def _camera_view_binding(self) -> tuple[object | None, object | None]:
         return self._camera_view_owner, self._camera_view_native_owner
 
@@ -964,6 +977,10 @@ class ComelitEntranceCamera(Camera):
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         await self._async_disable_preload_stream()
+        attached = self._attached_session
+        if attached is not None:
+            attached.set_camera_view_probe(self._attached_hls_viewer_active)
+            self.async_on_remove(lambda: attached.set_camera_view_probe(None))
         self.async_on_remove(
             self._manager.async_add_status_listener(self._handle_status_update)
         )
@@ -1068,6 +1085,11 @@ class ComelitEntranceCamera(Camera):
                 except Exception:
                     reason = "stream_outputs_unavailable"
                     break
+
+                if owner is self._attached_session:
+                    # An idle HLS viewer can leave while recording continues
+                    # on the same stream. Reuse the existing output monitor.
+                    owner.reconsider_call_auto_completion()
 
                 if outputs:
                     provider_seen = True

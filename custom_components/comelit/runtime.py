@@ -144,6 +144,8 @@ _NATIVE_MARKER_PREFIXES = (
 _P134_SCOPED_MARKERS = frozenset({
     "P128_ATTACHED_OWNER", "P128_ATTACHED_ACTIVE", "P128_ATTACHED_STOPPING",
     "P128_ATTACHED_TERMINAL", "P128_CALL_RELEASED", "P128_RING_ADOPTED",
+    "P136_CALL_AUTO_DUE", "P136_ATTACHED_EXIT_SENT",
+    "P136_ATTACHED_EXIT_ACK", "P136_ATTACHED_EXIT_UNCONFIRMED",
     "P134_PREVIEW_HANDOFF", "P134_ATTACHED_CALL_ENDED",
     "P134_ATTACHED_STOP_FLUSHED", "P134_ATTACHED_STOP_ACK",
     "P134_ATTACHED_CLOSE_CONFIRMED", "P134_ATTACHED_RELEASE_ACK_FLUSHED",
@@ -768,6 +770,8 @@ class NativeMediaReservation:
         self.opened = asyncio.Event()
         self.finished = asyncio.Event()
         self.inactive = asyncio.Event()
+        self.media_stop_done = asyncio.Event()
+        self.media_close_confirmed = False
         self.ready = False
         self.stopping = False
         self.released = False
@@ -787,6 +791,7 @@ class NativeMediaReservation:
         self.released = released
         self.progress = None
         self.finished.set()
+        self.media_stop_done.set()
         notify, self.terminal_notify = self.terminal_notify, None
         if notify is not None:
             notify()
@@ -877,6 +882,9 @@ class ComelitRingRuntime:
         # Exact child that emitted the unresolved attributed call. Retain
         # through reconnect/stop; never infer a remote terminal from exit.
         self._call_transport_process: asyncio.subprocess.Process | None = None
+        self._call_auto_due: tuple[asyncio.subprocess.Process, int] | None = None
+        self._call_auto_dispatched = False
+        self._call_auto_deferred: Callable[[NativeMediaReservation], bool] | None = None
         self._call_state_timeout_task: asyncio.Task[None] | None = None
         self._shadow_hook = RingShadowHook(ring_shadow, SHADOW_OWNER_LISTENER)
         self._ring_probe_disclosure = RingProbeDisclosure(RING_PROBE_OWNER_LISTENER)
@@ -1876,6 +1884,7 @@ class ComelitRingRuntime:
         self._last_error = None
         self._media_diagnostics.reset()
         self._cancel_call_state_timeout()
+        self._call_auto_due = None
         self._call_state_tracker().fail_active("listener_stopped_during_call")
         self._notify_status()
         self._shadow_hook.note_state("listener_start")
@@ -1973,7 +1982,11 @@ class ComelitRingRuntime:
         return getattr(self, "_attached_owner", None)
 
     def _send_media_command(self, owner: NativeMediaReservation, action: str) -> bool:
-        process = owner.process
+        return self._send_native_command(owner.process, owner.generation, action)
+
+    def _send_native_command(
+        self, process: asyncio.subprocess.Process, generation: int, action: str,
+    ) -> bool:
         if (
             process is not self._process
             or process is not self._preview_control_process
@@ -1983,7 +1996,7 @@ class ComelitRingRuntime:
         ):
             return False
         try:
-            process.stdin.write(f"{action} {owner.generation}\n".encode("ascii"))
+            process.stdin.write(f"{action} {generation}\n".encode("ascii"))
         except (BrokenPipeError, ConnectionResetError):
             return False
         return True
@@ -2133,6 +2146,35 @@ class ComelitRingRuntime:
                 return False
         return owner.released
 
+    def set_call_auto_deferral(
+        self, check: Callable[[NativeMediaReservation], bool],
+    ) -> None:
+        self._call_auto_deferred = check
+
+    def reconsider_call_auto_completion(self) -> None:
+        due = getattr(self, "_call_auto_due", None)
+        if due is None or self._call_auto_dispatched:
+            return
+        process, generation = due
+        if not self._preview_control_ready(process):
+            return
+        owner = self.attached_media_owner
+        if owner is not None and (owner.process is not process or owner.generation != generation):
+            owner = None
+        if (
+            owner is not None and owner.ready and not owner.stopping
+            and self._call_auto_deferred is not None and self._call_auto_deferred(owner)
+        ):
+            return
+
+        # A pipe write is one attempt. Only native scoped proof can end the
+        # call. Synchronously close the join window for the selected owner.
+        self._call_auto_dispatched = True
+        if self._send_native_command(process, generation, "call-auto") and owner is not None:
+            owner.revoke_readiness()
+            self._attached_media_open.clear()
+            self._notify_status()
+
     async def async_exit_attached_call(self, owner: NativeMediaReservation) -> bool:
         """End only the current incoming call owned by this admitted viewer.
 
@@ -2159,7 +2201,12 @@ class ComelitRingRuntime:
             return not self.attached_media_busy
         if not self.request_attached_stop(owner):
             return False
-        return await self._async_wait_media_terminal(owner, timeout)
+        if not owner.media_stop_done.is_set():
+            try:
+                await asyncio.wait_for(owner.media_stop_done.wait(), timeout=timeout)
+            except TimeoutError:
+                return False
+        return owner.media_close_confirmed or owner.released
 
     def request_attached_stop(self, owner: NativeMediaReservation) -> bool:
         if (
@@ -2168,7 +2215,9 @@ class ComelitRingRuntime:
             owner.revoke_readiness()
             self._attached_media_open.clear()
             self._notify_status()
-            return self._send_media_command(owner, "attached-stop")
+            sent = self._send_media_command(owner, "attached-stop")
+            self.reconsider_call_auto_completion()
+            return sent
         return True
 
     def _observe_media_control(self, process: asyncio.subprocess.Process, line: str) -> None:
@@ -2295,7 +2344,10 @@ class ComelitRingRuntime:
                 self._attached_media_busy.set()
                 self._attached_media_open.clear()
                 self._attached_media_closed.clear()
-        elif key in {"P128_ATTACHED_ACTIVE", "P128_ATTACHED_STOPPING", "P128_ATTACHED_TERMINAL"}:
+        elif key in {
+            "P128_ATTACHED_ACTIVE", "P128_ATTACHED_STOPPING",
+            "P134_ATTACHED_CLOSE_CONFIRMED", "P128_ATTACHED_TERMINAL",
+        }:
             owner = self._attached_owner
             if (
                 owner is None or owner.process is not process or owner.finished.is_set()
@@ -2312,10 +2364,16 @@ class ComelitRingRuntime:
                 return
             owner.revoke_readiness()
             self._attached_media_open.clear()
+            if key == "P134_ATTACHED_CLOSE_CONFIRMED":
+                # The native scoped CLOSE parser requires STOP flush or a
+                # channel for which MEDIAREQ OPEN was never queued.
+                owner.media_close_confirmed = True
+                owner.media_stop_done.set()
             if key == "P128_ATTACHED_TERMINAL":
                 owner.finish(released=True)
                 self._attached_media_busy.clear()
                 self._attached_media_closed.set()
+            self.reconsider_call_auto_completion()
             self._notify_status()
         elif key.startswith("P80_"):
             owner = self._preview_owner
@@ -2328,6 +2386,7 @@ class ComelitRingRuntime:
         if recovery_was_admitted:
             self._notify_status()
         self._shadow_hook.note_state("listener_stop")
+        self._call_auto_due = None
         self._cancel_call_state_timeout()
         process = self._process
         if process is not None and process.returncode is None:
@@ -2774,12 +2833,15 @@ class ComelitRingRuntime:
             self._shadow_hook = RingShadowHook(None, SHADOW_OWNER_LISTENER)
         shadow_previous_line: str | None = None
         ring_generation = 0
+        native_generation = 0
         dispatched_generation = 0
         scoped_ring = False
         pending_ring: dict[str, object] | None = None
         while True:
             raw = await process.stdout.readline()
             if not raw:
+                if getattr(self, "_process", None) is process:
+                    self._call_auto_due = None
                 self._shadow_hook.observe_line(shadow_previous_line)
                 return
             line = raw.decode("utf-8", errors="replace").strip()
@@ -2812,6 +2874,10 @@ class ComelitRingRuntime:
                     ring_generation = int(value)
                     if ring_generation > dispatched_generation:
                         pending_ring = None
+                    if ring_generation > native_generation:
+                        native_generation = ring_generation
+                        self._call_auto_due = None
+                        self._call_auto_dispatched = False
                 self._ring_lines.clear()
             self._remember_native_marker(line)
             self._media_diagnostics.observe_line(line)
@@ -2819,6 +2885,16 @@ class ComelitRingRuntime:
             self._observe_door_log_marker(line)
             self._record_r64_snapshot_marker(line)
             self._record_post_call_transport_marker(line)
+            if (
+                native_generation and current_process is process
+                and getattr(self, "_attached_exit_control_process", None) is process
+            ):
+                if line == f"P136_CALL_AUTO_DUE={native_generation}":
+                    self._call_auto_due = (process, native_generation)
+                    self.reconsider_call_auto_completion()
+                elif line == f"P128_CALL_RELEASED={native_generation}":
+                    self._call_auto_due = None
+                    self._call_auto_dispatched = True
             if (
                 scoped_ring and dispatched_generation
                 and current_process is process

@@ -97,8 +97,8 @@ gate and CSP cannot be bypassed through an alternate static URL.
 The view inserts the static prefix registered at setup into every local asset
 URL. Lovelace receives the same card URL and the card resolves its lazy
 WebCodecs import relative to that URL. The integration manifest supplies the
-version for both UIs. For the b45 candidate, the index links to assets under
-`/api/comelit/frontend/1.7.32b45/` and keeps its public index URL at
+version for both UIs. For the b46 candidate, the index links to assets under
+`/api/comelit/frontend/1.7.32b46/` and keeps its public index URL at
 `/api/comelit/miniapp`.
 
 After an integration update and Home Assistant restart, reload open dashboard
@@ -503,7 +503,11 @@ and 600-second lifetime. Explicit navigation from the intercom tab can park
 the current preview owner for 60 seconds. The canvas stops showing frames
 during navigation. Once park settles, the browser detaches the viewer. A new
 click can join a live park before releasing its lease. After expiry a new
-click can make a cold open under normal admission. Attached viewers never park.
+click can make a cold open under normal admission. When leaving the intercom
+tab during attached viewing, the card includes the current event ID in the
+authenticated park request and closes the WSS after the request settles. The
+backend can keep the existing attached owner warm for up to 60 seconds if
+the viewer holds a lease at admission. Repeat park requests preserve expiry.
 
 A new Ring focuses the intercom tab once and closes the previous viewing
 intent. An explicit click while Entrance is ringing with attached media
@@ -564,7 +568,8 @@ GET /api/comelit/entrance/{entity_id}/webcodecs
 The HA route accepts only the registered Entrance camera after same-origin and
 HA read-permission checks. The browser requests a ten-second signature via
 `auth/sign_path` for the handshake. The authenticated POST on the same path
-parks an ordinary preview and uses the same origin and permission checks.
+uses the same origin and permission checks. With no event it parks an ordinary
+preview. With the current event it can park the actively viewed attached owner.
 Telegram reuses the integration-owned Mini App session cookie. Missing, invalid, or
 expired sessions are rejected before WebSocket upgrade with `403`, never raised
 `401`. Before upgrade, the view also requires a `camera.*` entity and resolves

@@ -39,6 +39,30 @@ Idle rotation, active preview with real teardown, call without media, foreign re
 ## P136 D2 explicit app exit regression
 Проверить отдельную команду полного выхода из Mini App на текущем authenticated Entrance WSS, только один logical RELEASE (reason 0), независимую проверку generation/roles/sequence и ACK после полного P12 flush, wrong/early/future/stale ACK, duplicate command, peer RELEASE crossing, replacement INVITE, STOP/CLOSE proof и отсутствие снятия reservation до terminal. При недостающем ACK — no retry, fail closed. Негативные сценарии: ordinary viewer close, background/resume, socket/network loss, stale/no-owner or HA Card command, auth expiry, timeout, switching and recording completion. Preview использует scoped lease release; иной consumer не форсируется. Реальный браузерный UI и compiled generated native harness обязательны; отличия capture ordering от текущего native STOP/CLOSE path требуют отдельной физической квалификации. Owner approval не означает deployment или live test.
 
+## P136 b46, вариант A
+
+| Сценарий | Критерий offline |
+|---|---|
+| Необслуженный вызов | До 120 с нет client RELEASE. На границе одна reason-0 операция по current native transaction, включая вызов без готового attached media. Только scoped peer RELEASE или matching ACK после flush может перевести call state в idle. |
+| Viewer и warm lease | Повторные joins используют того же owner и сохраняют срок. Уход до 120 с не запускает раннее завершение. После истечения срока активный viewer сохраняется. После его ухода и окончания применимой warm lease выполняется одна отложенная операция. Recording и snapshots не дают отсрочку. |
+| Гонки и ACK | Early peer RELEASE, explicit exit до и после 120 с, replacement INVITE, stale callback/marker, частичный write, missing/late/duplicate/foreign/malformed ACK. Сверить scope, отсутствие retry, принятие позднего ACK только для ещё отслеживаемой транзакции. |
+| Media и reservation | Absolute cap 600 с. Проверить STOP/CLOSE, прекращение отсрочки для истёкшего media и отдельный call terminal. Очистка reservation только после независимых доказательств, с сохранением P135/P136 reconnect, reload, cancellation, bounded teardown, rotation 3300/660 и fail-closed. |
+| Регрессии | Compiled harness из generated native source и действующие Python/browser suites. Сохранить C/D1/D2a/D2b, Ring/recording/snapshot/Telegram, HACS, auth/allowlist и one-shot Door/Gate. Diagnostic watchdog 120 с сохраняет прежнюю семантику. |
+
+Offline evidence требует проверки точного упакованного b46, BUILD_INFO и результатов штатного native harness. Deployment b46 — NOT_STARTED. Physical acceptance b46 — NOT_ACCEPTED. Физическая проверка b46 проводится отдельно. Issue #319 остаётся OPEN, P137 — NOT_STARTED.
+
+### Исторический физический b45
+
+- C/D1/D2b, сохранённый run `cd-20261214T210211Z`. Один Ring и один attached join. Движущееся видео подтверждено, 1145 video units, 12 keyframes, 0 errors. Подтверждено завершение вызова, surfaced `CALL_RELEASED` и `ATTACHED_TERMINAL`, STOP ACK/flush/CLOSE, тот же helper PID/epoch, reservation ABSENT, reconnect_count=0.
+- Исходный `EVAL_RESULT=HOLD` сохранён. Raw `P136_ATTACHED_EXIT_TX`/ACK не surfaced. Повторный join точно через 5 с и multiple attached joins физически не доказаны. Краткое отсутствие reservation между preview terminal и attached admission относится к промежутку между владельцами. `client_close` фиксировал начало teardown, `handler_cancelled` фиксировал отмену ожидающего обработчика в том же teardown. В evidence один SUMMARY и один native terminal. В b46 уже подтверждённый `app_exit` сохраняет `client_close` в SUMMARY при отмене обработчика.
+- Test B остаётся HOLD. Вызов продолжался примерно час до scoped peer RELEASE. К media hard limit были подтверждены STOP/CLOSE и STOP ACK, а call terminal пришёл позднее. Отдельный S1 показывает инициированный официальным клиентом RELEASE необработанного входящего вызова примерно через 60 с. [Protocol reference](../comelit-protocol-reference.md#24-s1--official-android-client-unanswered-inbound-call-14-december-2026)
+
+### Повторная offline-оценка b45
+
+Исправленный evaluator из `origin/ops/p136-b45-install-20261214` (`7781e990`) прочитал сохранённый каталог `cd-20261214T210211Z` с явным бюджетом `--expected-attached-joins 1`. SHA-256 переданного исходника без заголовка передачи `4944f6c48d4c92e226ebef0b011bfa5eb878fada5d2d15356598e6b36f4c3259`, SHA-256 исполненного evaluator `68188437aafa5695ea3e4ab01627e7d410d2c93f4efb3d303b79b4fa7f861dd1`. [Evaluator](../../ops/comelit-p136-b45-evidence-eval.py)
+
+Пересчёт C/D1/D2b дал `EVAL_RESULT=PASS` для проверяемых критериев сохранённого прогона. Один Ring, один attached join с first_binary, 1145 units, 12 keyframes, 0 errors. Один допустимый gap между владельцами и ноль преждевременных снятий reservation. Итоговый readback подтвердил idle, READY, тот же PID/epoch, reservation ABSENT и reconnect_count=0. STOP flush, CLOSE, STOP ACK и terminal относятся к одному owner generation. Исходный `EVAL_RESULT=HOLD` сохранён. Лимиты физической доказанности из предыдущего раздела и статус Test B сохраняются.
+
 ## Проверки
 Прочитать актуальную [.dev/hermes-dev.yaml](../../.dev/hermes-dev.yaml), workflows и effective branch policy. На срезе семь base-owned commands: pytest tests/miniapp (Python 3.12), compileall miniapp/tests, node --check host.js, webcodecs.js, vendor/hls.min.js, comelit-card.js, sh safety-poc/scripts/dev_v2_offline_safety.sh; git diff --check дополнительно. Проверить реальные browser suites tests/miniapp/viewer.browser.cjs и webcodecs.browser.cjs по существующему CI, не подменять node --check; #348 фиксирует gap Native VERIFY. Не ослаблять policy для зелёного статуса. Для changed native inputs — штатная build recipe и full native regression; при неизменных inputs не пересобирать без причины.
 

@@ -445,12 +445,16 @@ class P116R42AttachedInboundMediaRuntimeTests(unittest.TestCase):
         self.assertIn("self.request_attached_stop(owner)", stop)
         self.assertIn("owner is self._attached_owner", request)
         self.assertIn("self._attached_media_open.clear()", request)
-        self.assertIn("self._async_wait_media_terminal(owner, timeout)", stop)
+        self.assertIn("owner.media_stop_done.wait()", stop)
+        self.assertIn("owner.media_close_confirmed or owner.released", stop)
+        self.assertIn("self._async_wait_media_terminal(owner, timeout=16.0)",
+                      methods["async_exit_attached_call"])
         self.assertNotIn("os.kill(", stop)
-        command = methods["_send_media_command"]
+        self.assertIn("owner.generation", methods["_send_media_command"])
+        command = methods["_send_native_command"]
         self.assertIn("process is not self._process", command)
         self.assertIn("process.stdin.write", command)
-        self.assertIn("owner.generation", command)
+        self.assertIn("{generation}", command)
         self.assertNotIn("while ", stop)
         self.assertNotIn("SIGUSR1", stop)
 

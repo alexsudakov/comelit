@@ -415,6 +415,9 @@ class ComelitAttachedRingMediaSession:
         self._leases: dict[str, int] = {}
         self._last_error: str | None = None
         self._stop_failure_recovery: Callable[[], Awaitable[None]] | None = None
+        self._warm_until = 0.0
+        self._camera_view_active: Callable[[], bool] | None = None
+        self._call_auto_reconsider: Callable[[], None] | None = None
 
     @property
     def active(self) -> bool:
@@ -435,6 +438,32 @@ class ComelitAttachedRingMediaSession:
         bootstrap.
         """
         return self.active or bool(self._leases)
+
+    def defers_call_auto_completion(self, owner: NativeMediaReservation) -> bool:
+        # Only current attached viewers and the Entrance tab-switch park
+        # lease apply. The Ring recorder/snapshot lease is independent.
+        return owner is self.owner and self.active and bool(
+            self._leases.get("miniapp_attached_view")
+            or (
+                self._leases.get("camera_view") and self._camera_view_active is not None
+                and self._camera_view_active()
+            )
+            or (
+                self._leases.get("miniapp_webcodecs_park")
+                and asyncio.get_running_loop().time() < self._warm_until
+            )
+        )
+
+    def set_camera_view_probe(self, probe: Callable[[], bool] | None) -> None:
+        self._camera_view_active = probe
+        self.reconsider_call_auto_completion()
+
+    def set_call_auto_reconsider(self, callback: Callable[[], None]) -> None:
+        self._call_auto_reconsider = callback
+
+    def reconsider_call_auto_completion(self) -> None:
+        if self._call_auto_reconsider is not None:
+            self._call_auto_reconsider()
 
     def status(self) -> dict[str, object]:
         return {
@@ -468,6 +497,7 @@ class ComelitAttachedRingMediaSession:
         self, *, panel: str, reason: str, require_active: bool = False,
         owner: NativeMediaReservation | None = None,
         still_current: Callable[[], bool] | None = None,
+        warm_until: float = 0.0,
     ) -> dict[str, object]:
         if panel != "entrance":
             raise ComelitAttachedMediaError("unsupported_attached_media_panel")
@@ -493,6 +523,8 @@ class ComelitAttachedRingMediaSession:
                 ):
                     raise ComelitAttachedMediaError("attached_media_state_mismatch")
                 self._leases[reason] = self._leases.get(reason, 0) + 1
+                if reason == "miniapp_webcodecs_park":
+                    self._warm_until = warm_until
                 if reason == "miniapp_attached_view":
                     _LOGGER.info("miniapp_attached_lease_acquired")
                 return self.status()
@@ -556,6 +588,7 @@ class ComelitAttachedRingMediaSession:
             if owner is not None and owner is not self._transport.owner:
                 return self.status()
             self._leases.clear()
+            self.reconsider_call_auto_completion()
             try:
                 await self._transport.async_stop()
             except ComelitAttachedMediaError as exc:
@@ -582,6 +615,7 @@ class ComelitAttachedRingMediaSession:
                 self._leases[reason] = count - 1
             if reason == "miniapp_attached_view":
                 _LOGGER.info("miniapp_attached_lease_released")
+            self.reconsider_call_auto_completion()
 
             if not self._leases:
                 # Always tear down the local bridge when the last lease ends.
