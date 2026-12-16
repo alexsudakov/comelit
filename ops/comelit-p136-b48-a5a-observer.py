@@ -78,6 +78,66 @@ class Hold(Exception): pass
 def need(ok, reason):
     if not ok: raise Hold(reason)
 
+# One-shot A5a scope: 12 owner-observed scheduled HOLDs whose latest
+# runs ended before the accepted b48 reference run 393. Do not expose
+# card identities in the public observer. Any change to this exact set
+# (including a re-parked task, a new scheduled task, or removal) is HOLD.
+HISTORICAL_HOLDS_SHA256 = "b1d7daea376ee66c738a8b2f0116892ded199afd6adf58f91fa8a3e3bc197683"
+BOARD_TAIL = r"""    rows=[]
+    for tid, in c.execute("SELECT id FROM tasks WHERE status='scheduled' ORDER BY id"):
+        r=c.execute("SELECT id,outcome,summary,ended_at FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",(tid,)).fetchone()
+        assert r and type(r[0]) is int and 0<r[0]<393 and r[1]=='scheduled' and type(r[3]) is int and r[3]>0
+        reason=r[2]
+        assert isinstance(reason,str)
+        if reason.startswith("technical-hold-needs-owner:"):
+            kind="technical"
+        elif reason.startswith("architect-decision-needs-owner:BLOCKED"):
+            kind="architect"
+        else:
+            raise AssertionError("SCHEDULED_REASON_CHANGED")
+        rows.append([tid,r[0],r[3],kind])
+    material=json.dumps(rows,separators=(',',':'),ensure_ascii=True).encode('ascii')
+    assert __import__('hashlib').sha256(material).hexdigest()=="__HOLD_SNAPSHOT_DIGEST__","SCHEDULED_SNAPSHOT_CHANGED"
+"""
+
+def scoped_board(board,digest=HISTORICAL_HOLDS_SHA256):
+    marker='    assert c.execute("SELECT count(*) FROM tasks WHERE status IN (\'running\',\'claimed\',\'ready\') OR (claim_lock IS NOT NULL AND claim_lock!=\'\')").fetchone()[0]==0'
+    tail="print('CLEAR')"
+    need(board.count(marker)==1 and board.count(tail)==1,'BOARD_GATE_DRIFT')
+    need(re.fullmatch(r'[0-9a-f]{64}',digest) is not None,'BOARD_SNAPSHOT_DIGEST')
+    # All task/run queries are evaluated against the same read snapshot.
+    board=board.replace(marker,"    c.execute('PRAGMA query_only=ON')\n    c.execute('BEGIN')\n"+marker)
+    return board.replace(tail,BOARD_TAIL.replace('__HOLD_SNAPSHOT_DIGEST__',digest)+tail)
+
+def board_snapshot_selftest():
+    import sqlite3
+    # Public synthetic fixture, not the owner's card identities.
+    baseline=[("t_fixture",11,100,"technical")]
+    digest=hashlib.sha256(json.dumps(baseline,separators=(',',':'),ensure_ascii=True).encode('ascii')).hexdigest()
+    code=compile("if True:\n"+BOARD_TAIL.replace('__HOLD_SNAPSHOT_DIGEST__',digest),'scheduled_snapshot','exec')
+    changes=[
+        None,
+        "INSERT INTO tasks VALUES ('t_new','scheduled')",
+        "DELETE FROM tasks",
+        "INSERT INTO task_runs VALUES (12,'t_fixture','scheduled','technical-hold-needs-owner:fixture',100)",
+        "UPDATE task_runs SET ended_at=101",
+        "UPDATE task_runs SET ended_at=NULL",
+        "UPDATE task_runs SET outcome='running'",
+        "UPDATE task_runs SET summary='other'",
+        "UPDATE task_runs SET summary='architect-decision-needs-owner:BLOCKED:fixture'",
+    ]
+    for change in changes:
+        with sqlite3.connect(':memory:') as c:
+            c.executescript("CREATE TABLE tasks(id TEXT,status TEXT); CREATE TABLE task_runs(id INTEGER,task_id TEXT,outcome TEXT,summary TEXT,ended_at INTEGER); INSERT INTO tasks VALUES ('t_fixture','scheduled'); INSERT INTO task_runs VALUES (11,'t_fixture','scheduled','technical-hold-needs-owner:fixture',100);")
+            if change: c.execute(change)
+            try:
+                exec(code,{'c':c,'json':json})
+            except AssertionError:
+                need(change is not None,'BOARD_SNAPSHOT_FALSE_REFUSAL')
+            else:
+                need(change is None,'BOARD_SNAPSHOT_FALSE_ADMISSION')
+    say('OFFLINE_HISTORICAL_HOLD_SNAPSHOT_SELFTEST=PASS')
+
 def say(message):
     print(message, flush=True)
 
@@ -199,11 +259,9 @@ class Observer:
         need(bool(sep),'READONLY_PREFIX')
         need(v['EXTRA'].count(EXTRA_OLD)==1,'V2_EXTRA_DRIFT')
         v['body']=prefix+v['EXTRA'].replace(EXTRA_OLD,EXTRA_NEW)
-        # The existing board gate covers ready/running/claimed tasks and
-        # Publication HOLD. Also refuse parked native operator-HOLD cards.
-        board_status="status IN ('running','claimed','ready')"
-        need(v['BOARD'].count(board_status)==1,'BOARD_GATE_DRIFT')
-        v['BOARD']=v['BOARD'].replace(board_status,"status IN ('running','claimed','ready','scheduled')")
+        # Keep the original active-task and publication gates. Permit only
+        # the exact owner-observed historical scheduled snapshot for this A5a.
+        v['BOARD']=scoped_board(v['BOARD'])
         for name,code in [('BODY',v['body']),('LOADER',v['LOADER']),('BOARD',v['BOARD']),('READ_TOKEN',vals['READ_TOKEN']),('FILTER',FILTER)]:
             compile(code,name,'exec')
         for code in (SCAN,v['NO_HELPER']): v['run'](['/bin/sh','-n'],code.encode())
@@ -502,6 +560,7 @@ def selftest():
     out=subprocess.run([sys.executable,'-I','-B','-c',FILTER,pat],input=raw,capture_output=True,check=True).stdout.decode()
     assert out.strip()==a[0] and 'secret-not-to-return' not in out
     assert gitblob(b'abc')=='f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f'
+    board_snapshot_selftest()
     say('OFFLINE_EVALUATOR_AND_FILTER_SELFTEST=PASS')
 
 
