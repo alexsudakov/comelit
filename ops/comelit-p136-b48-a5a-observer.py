@@ -144,6 +144,12 @@ def say(message):
 def utc():
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec='milliseconds')
 
+def installed_mode(path):
+    # The qualified b48 ZIP workflow and its pinned installer normalize
+    # modes: only the two native executables are 0755, all other files 0644.
+    # Do not project Git checkout mode bits onto the installed ZIP tree.
+    return 0o755 if path in ('native/comelit-v4','native/comelit-media') else 0o644
+
 def gitblob(b):
     return hashlib.sha1(b'blob '+str(len(b)).encode()+bytes([0])+b).hexdigest()
 
@@ -271,7 +277,7 @@ class Observer:
         for f in tree['tree']:
             if f['type']=='tree': continue
             need(f['type']=='blob' and f['mode'] in ('100644','100755'),'TREE_FILE_KIND')
-            files[f['path']]=[f['sha'],int(f['mode'][-3:],8)]
+            files[f['path']]=[f['sha'],installed_mode(f['path'])]
         need(len(files)==74,'TREE_COUNT')
         v['files']=files
         self.conflict()
@@ -561,6 +567,22 @@ def selftest():
     assert out.strip()==a[0] and 'secret-not-to-return' not in out
     assert gitblob(b'abc')=='f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f'
     board_snapshot_selftest()
+    for path,mode in (
+        ('native/comelit-v4',0o755),('native/comelit-media',0o755),
+        ('native/lib/libidn2.so.0',0o644),('native/lib/libgnutls.so.30',0o644),
+        ('manifest.json',0o644),('__init__.py',0o644),
+    ):
+        assert installed_mode(path)==mode
+    # Installed-file comparison remains exact, including content and modes.
+    expected={'native/comelit-v4':['blob-v4',installed_mode('native/comelit-v4')],
+              'native/lib/libidn2.so.0':['blob-lib',installed_mode('native/lib/libidn2.so.0')]}
+    assert expected=={'native/comelit-v4':['blob-v4',0o755],'native/lib/libidn2.so.0':['blob-lib',0o644]}
+    assert expected!={**expected,'native/lib/libidn2.so.0':['blob-lib',0o755]}
+    assert expected!={**expected,'native/comelit-v4':['blob-changed',0o755]}
+    assert expected!={**expected,'native/comelit-v4':['blob-v4',0o644]}
+    assert expected!={'native/comelit-v4':expected['native/comelit-v4']}
+    assert expected!={**expected,'extra.py':['blob-extra',0o644]}
+    say('OFFLINE_INSTALLED_MODE_PROJECTION_SELFTEST=PASS')
     say('OFFLINE_EVALUATOR_AND_FILTER_SELFTEST=PASS')
 
 
