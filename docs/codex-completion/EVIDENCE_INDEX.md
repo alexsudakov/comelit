@@ -36,3 +36,7 @@ No claim that all old local files still exist. Ask owner for exact console locat
 | P129 offline build identity | safety-poc/research/media/v1/P129_BUILD_INFO.txt | Exact inputs, reproducible A/B output hashes, and packaged b30 native helper |
 | P129 qualification and limitations | docs/codex-completion/P129_ACK_FOLLOWUP.md | Capture-derived ACK behavior, tests, and outstanding gates; not a native VERIFY receipt |
 | P129 status markers | docs/codex-completion/P129_BUILD_PROVENANCE.txt | Current local qualification and publication state |
+
+## P136 b48 physical acceptance (2026-12-16)
+
+[B48 physical acceptance](B48_PHYSICAL_ACCEPTANCE.md) records sanitized derived results, exact installed b48 identity, original A5a verdict and remaining limitations. Raw observer bundles and independent qualification receipts remain with the operator; request them privately by exact candidate if required. Do not publish raw event identifiers or internal logs.

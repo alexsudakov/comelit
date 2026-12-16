@@ -11,7 +11,7 @@ The integration is intended to be installed and updated through HACS as a custom
 Repository: `alexsudakov/comelit`  
 Category: Integration
 
-Current stable release: **1.7.31**. This release fixes delayed server-side teardown of ordinary surveillance WebCodecs sessions after the embedded viewer leaves «Видеонаблюдение». Entrance and ordinary WebCodecs sessions now share one receive-side client-close watcher, while the existing 60-second Entrance warm-park semantics, serialized PyAV teardown from 1.7.30, Door/Gate behavior, fallback policy, and 600-second absolute media ceiling remain unchanged. Details are recorded in `docs/releases/1.7.31-ordinary-webcodecs-client-close.md`.
+Release **1.7.32** consolidates the persistent Ring/call/media lifecycle, safe preview-to-attached handoff, scoped automatic and explicit call completion, WebCodecs reopen and bounded listener recovery. It retains the ordinary surveillance teardown improvements from 1.7.31. See [release notes](docs/releases/1.7.32-persistent-call-media-lifecycle.md) and [physical acceptance on b48](docs/codex-completion/B48_PHYSICAL_ACCEPTANCE.md).
 
 After updating Comelit and restarting Home Assistant, fully reload every open
 Home Assistant dashboard or app view and close and reopen any Telegram Mini App
@@ -20,8 +20,7 @@ until reload. An older Lovelace card can still open Entrance over HLS through
 the public Home Assistant camera stream during that window.
 
 Comelit registers the Lovelace module automatically at
-`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For the b46
-candidate this is `/api/comelit/frontend/1.7.32b46/comelit-card.js`. Remove any
+`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For 1.7.32 this is `/api/comelit/frontend/1.7.32/comelit-card.js`. Remove any
 manually configured Comelit card resource, including unversioned paths and
 previously versioned URLs, from Lovelace Resources or YAML resources before
 reloading clients.
@@ -119,14 +118,14 @@ Architecture and deployment boundary: `docs/miniapp-architecture.md`.
 - Direct Comelit cloud P2P bootstrap and persistent session
 - Incoming `comelit_ring` Home Assistant events
 - `sensor.comelit_call_state` authoritative current call state reconstructed from runtime evidence
-- Exact-frame retransmit deduplication for incoming CALL_INIT
+- Scoped incoming call attribution and retransmission deduplication; ambiguous identity fails closed
 - OAuth access-token refresh with refresh-token persistence in the Home Assistant config entry
 - Entrance and Gate Door actions through `comelit.open_door`
 - Standard Home Assistant button entities for Entrance and Gate
 - `camera.comelit_entrance` live view with automatic on-demand media startup
 - Camera live view reuses the already-active inbound Ring transaction when available
 - One shared HA Stream for simultaneous Ring snapshot/recording and user live view
-- Real inbound Ring media remains warm after the 20-second recording until backend-observed remote close
+- Recording completion does not end a call; scoped call completion and active-viewer deferral are independent of recording
 - Automatic live-view release through Home Assistant Stream/HLS consumer lifecycle
 - Thumbnail/entity-picture requests do not start Comelit media
 - Home Assistant stream preloading is forced off for the intercom camera
@@ -153,7 +152,7 @@ Future enum values `answering`, `in_call` and `ending` are reserved for later fu
 
 The sensor stores the active panel and event id as attributes. Incoming attached media is represented independently as `media_attached`; opening or closing video alone does not mean that the call ended.
 
-`ringing -> idle` is driven by backend-observed remote-release evidence. The frontend does not infer call termination from a timer or from the age of the last `comelit_ring` event.
+`ringing -> idle` is driven by backend-observed remote-release evidence. The frontend does not infer call termination from a timer or from the age of the last `comelit_ring` event. The native runtime requests scoped completion at 120 seconds for an unattended call; an active attached viewer or applicable warm lease defers that request. Only matching peer RELEASE or confirmed scoped ACK can establish call terminal. The explicit Mini App «Закрыть» action can request completion only for its current authenticated attached call. Normal viewer close, background, or network loss do not themselves acquire call-ending authority.
 
 ## Home Assistant Ring -> Telegram automation
 
@@ -211,6 +210,6 @@ open camera.comelit_entrance
 
 Door operations are one-shot. Automatic Door retry is not allowed. A protocol acknowledgement is never treated as proof that the physical door opened. The Custom Card and current Ring/Telegram automation use the standard Door button entity for one explicit user request. Entrance Door can use either the active attached physical-call transaction or the separately bootstrapped on-demand entrance-media transaction, depending on which component currently owns the Comelit connection. Gate remains fail-closed during separately bootstrapped on-demand media. Physical Door validation remains separate from protocol outcome.
 
-Intercom media is on-demand only. Home Assistant startup, thumbnails and still-image polling must not open the camera session. Separately bootstrapped on-demand media pauses the persistent listener before bootstrap and restores it only after confirmed teardown. A new viewer or lease never extends the absolute 600-second deadline.
+Intercom media is on-demand only. Home Assistant startup, thumbnails and still-image polling must not open the camera session. Preview and attached media use the unified persistent transport with scoped ownership, admission and terminal proof; listener rotation/reconnect is independent of ordinary viewer close. Local transport recovery is not proof of remote release. A new viewer or lease never extends the absolute 600-second deadline.
 
-Real inbound Ring media follows backend-observed remote/native close rather than the 20-second recording duration; a 600-second defense-in-depth ceiling remains. Gate actuation is implemented with the validated protocol profile. On 2026-10-03 the user explicitly invoked Gate on prerelease `1.7.32b1` and reported that the physical gate opened. This is a user-observed live outcome, not a controlled acceptance trace; protocol ACK/service completion remains distinct from physical proof, and one-shot/no-retry semantics remain unchanged. See `docs/gate-live-validation.md`.
+Real inbound Ring media follows backend-confirmed scoped call/media terminal rather than the 20-second recording duration. Unattended calls have the native 120-second completion deadline with applicable viewer/warm-lease deferral; the absolute 600-second media ceiling remains. Gate actuation is implemented with the validated protocol profile. On 2026-10-03 the user explicitly invoked Gate on prerelease `1.7.32b1` and reported that the physical gate opened. This is a user-observed live outcome, not a controlled acceptance trace; protocol ACK/service completion remains distinct from physical proof, and one-shot/no-retry semantics remain unchanged. See `docs/gate-live-validation.md`.
