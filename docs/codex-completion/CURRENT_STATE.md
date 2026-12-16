@@ -1,4 +1,10 @@
-# Точка продолжения — 2026-12-06
+# Точка продолжения
+
+## Current 2026-12-16 update
+
+Main `0b8ff6b7035579c7e59b49c8cdcb90aad0eeb94e`, installed b48 matches 74/74 per owner-forwarded Hermes report. [B48 physical acceptance](B48_PHYSICAL_ACCEPTANCE.md) passed for tested scope; documented limitations remain. Owner directed immediate final acceptance and stable 1.7.32 release without additional soak. Qualification, release and installation must be tracked separately. The historical checkpoint below is not current operational authority.
+
+## Historical 2026-12-06 checkpoint
 
 > Исторический checkpoint P129/b26 ниже сохранён для provenance. Его запрет на generation-based local reservation recovery заменён согласованным контрактом P135 в PROJECT_SPEC.md и ACCEPTANCE.md. Этот документ не подтверждает текущий deployment или квалификацию нового кандидата.
 
