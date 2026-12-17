@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
 
@@ -1091,6 +1092,178 @@ async function main() {
     assert.deepEqual(exitResult, {disconnected: false, same: true, released: true, sent: 1});
     console.log("P136_EXPLICIT_EXIT_BROWSER_MOCK=PASS");
 
+    const haHangup = await page.evaluate(async () => {
+      const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.hass = {callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
+      viewer.embedded = true;
+      viewer.eventId = "synthetic-ring";
+      viewer.cameras = [{entityId: "camera.comelit_entrance",
+        name: "Entrance", kind: "intercom_entrance"}];
+      document.body.append(viewer);
+      try {
+        await viewer._start();
+        const socket = viewer._socket;
+        await new Promise(resolve => setTimeout(resolve, 20));
+        const button = viewer.shadowRoot.querySelector("[data-hangup]");
+        const hiddenBeforeAdmission = button.hidden;
+        socket.emitText({type: "intercom_media_ready", hangup: true});
+        viewer.blockPresentation(true);
+        button.click();
+        viewer.blockPresentation(false);
+        button.click();
+        button.click();
+        socket.emitText({type: "hangup_result", released: false});
+        return {
+          hiddenBeforeAdmission, offered: !button.hidden, attempted: button.disabled,
+          status: viewer.shadowRoot.querySelector("[data-hangup-status]").textContent,
+          commands: socket.sent.map(raw => JSON.parse(raw).type),
+        };
+      } finally {
+        viewer.remove();
+      }
+    });
+    assert.deepEqual(haHangup, {
+      hiddenBeforeAdmission: true, offered: true, attempted: true,
+      status: "Завершение вызова не подтверждено.", commands: ["webcodecs", "hangup"],
+    });
+
+    for (const [miniApp, sampleRate] of [
+      [false, 44100], [false, 48000], [true, 44100], [true, 48000],
+    ]) {
+      const callbackCount = 40;
+      const result = await page.evaluate(async ({miniApp, sampleRate, callbackCount}) => {
+        const viewer = document.createElement("miniapp-webcodecs-viewer");
+        viewer.hass = {comelitMiniApp: miniApp,
+          callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
+        viewer.embedded = true;
+        viewer.cameras = [{entityId: "camera.comelit_entrance",
+          name: "Entrance", kind: "intercom_entrance"}];
+
+        const originalContext = window.AudioContext;
+        const mediaDescriptor = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+        const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, "hidden");
+        let track;
+        let requests = 0, played = 0, echoCancellation;
+        const node = () => ({connect() {}, disconnect() {}});
+        window.AudioContext = class {
+          state = "suspended";
+          sampleRate = sampleRate;
+          currentTime = 0;
+          async resume() { this.state = "running"; }
+          async close() { this.state = "closed"; }
+          createMediaStreamSource() { return node(); }
+          createScriptProcessor() { return node(); }
+          createBuffer(channels, size, rate) {
+            return {duration: size / rate, getChannelData: () => new Float32Array(size)};
+          }
+          createBufferSource() { return {...node(), start() { played += 1; }}; }
+        };
+        const devices = {async getUserMedia(options) {
+          echoCancellation = options.audio.echoCancellation;
+          if (++requests === 1) throw new DOMException("Permission denied", "NotAllowedError");
+          const current = new EventTarget();
+          Object.assign(current, {readyState: "live", enabled: true, stopped: false,
+            stop() { this.stopped = true; }});
+          track = current;
+          return {getTracks: () => [current], getAudioTracks: () => [current]};
+        }};
+        const setDevices = value => Object.defineProperty(navigator, "mediaDevices",
+          {configurable: true, value});
+        setDevices(devices);
+
+        document.body.append(viewer);
+        try {
+          await viewer._start();
+          const socket = viewer.liveSocket || viewer._socket;
+          await new Promise(resolve => setTimeout(resolve, 20));
+          socket.emitText({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true});
+          const packet = new Uint8Array(321);
+          packet[0] = 0xa1;
+          socket.emitBinary(packet.buffer);
+          const initiallySilent = played === 0 && requests === 0;
+          viewer.shadowRoot.querySelector("[data-listen]").click();
+          await Promise.resolve();
+          const listenRequest = socket.sent.some(item =>
+            typeof item === "string" && JSON.parse(item).action === "listen");
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "off"});
+          socket.emitBinary(packet.buffer);
+          await viewer._toggleMic();
+          const denied = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
+          setDevices(undefined);
+          await viewer._toggleMic();
+          const missing = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
+          setDevices(devices);
+          await viewer._toggleMic();
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "ready"});
+          const process = viewer._micProcessor.onaudioprocess;
+          const event = {playbackTime: 0, inputBuffer: {
+            getChannelData: () => new Float32Array(512).fill(0.1),
+          }};
+          const frames = () => socket.sent.filter(item => item instanceof Uint8Array).length;
+          const frameCallbacks = [];
+          for (let block = 1; block <= callbackCount; block++) {
+            const playbackTime = block * 512 / sampleRate;
+            viewer._audioContext.currentTime = playbackTime;
+            const previous = frames();
+            process({...event, playbackTime});
+            for (let frame = previous; frame < frames(); frame++) frameCallbacks.push(block);
+          }
+          const beforeMute = frames();
+          event.playbackTime = viewer._audioContext.currentTime;
+          await viewer._toggleMic();
+          process(event);
+          process(event);
+          const muted = !track.enabled && frames() === beforeMute;
+          await viewer._toggleMic();
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "ready"});
+          track.dispatchEvent(new Event("ended"));
+          process(event);
+          process(event);
+          const permissionRevoked = track.stopped && !viewer._audioStream &&
+            frames() === beforeMute && socket.sent.some(item =>
+              typeof item === "string" && JSON.parse(item).action === "release");
+          await viewer._toggleMic();
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "ready"});
+          const afterPermission = viewer._micProcessor.onaudioprocess;
+          Object.defineProperty(document, "hidden", {configurable: true, value: true});
+          document.dispatchEvent(new Event("visibilitychange"));
+          afterPermission(event);
+          afterPermission(event);
+          socket.emitBinary(packet.buffer);
+          Object.defineProperty(document, "hidden", {configurable: true, value: false});
+          document.dispatchEvent(new Event("visibilitychange"));
+          const videoOpen = viewer.liveSocket === socket;
+          const noAutoResume = requests === 3 && !viewer._audioStream;
+          const lateMessage = socket.onmessage;
+          socket.close();
+          lateMessage({data: packet.buffer});
+          return {initiallySilent, listenRequest, frameCallbacks, beforeMute, played, muted, denied, missing,
+            echoCancellation, permissionRevoked, noAutoResume, stopped: track.stopped,
+            afterHide: frames(), videoOpen};
+        } finally {
+          viewer.remove();
+          window.AudioContext = originalContext;
+          if (mediaDescriptor) Object.defineProperty(navigator, "mediaDevices", mediaDescriptor);
+          else delete navigator.mediaDevices;
+          if (hiddenDescriptor) Object.defineProperty(document, "hidden", hiddenDescriptor);
+          else delete document.hidden;
+        }
+      }, {miniApp, sampleRate, callbackCount});
+      const samplesPerFrame = sampleRate / 50;
+      const expectedFrames = Math.floor(callbackCount * 512 / samplesPerFrame);
+      const expectedCallbacks = Array.from({length: expectedFrames},
+        (_, index) => Math.ceil((index + 1) * samplesPerFrame / 512));
+      assert(expectedCallbacks.some((block, index) => block - expectedCallbacks[index - 1] === 1));
+      assert.deepEqual(result, {
+        initiallySilent: true, listenRequest: true, frameCallbacks: expectedCallbacks,
+        beforeMute: expectedFrames, played: 1, muted: true,
+        denied: "Звук включён · Микрофон недоступен.", echoCancellation: true,
+        missing: "Звук включён · Микрофон недоступен.", permissionRevoked: true,
+        noAutoResume: true,
+        stopped: true, afterHide: expectedFrames, videoOpen: true,
+      });
+    }
+
     // Activity is sent only on the negotiated current Mini App Entrance
     // socket, and never while hidden, blocked, or Telegram-deactivated.
     const activityResult = await page.evaluate(async () => {
@@ -1163,7 +1336,11 @@ async function main() {
 
     // Actual Mini App host plus shared card. Control when state requests
     // finish, including an older successful poll resolving after foreground.
-    const hostBase = await page.evaluate(() => {
+    const miniAppMarkup = readFileSync(path.resolve(
+      __dirname, "../../custom_components/comelit/miniapp/index.html",
+    ), "utf8");
+    const exitMarkup = miniAppMarkup.match(/<button id="exitMiniApp"[^]*?<\/button>/)[0];
+    const hostBase = await page.evaluate(exitMarkup => {
       const fixture = document.getElementById("card");
       const states = {...fixture._hass.states, "sensor.comelit_call_state": {
         state: "idle", attributes: {media_attached: false},
@@ -1172,7 +1349,7 @@ async function main() {
       fixture.remove();
       document.body.insertAdjacentHTML("beforeend", `
         <div id="startupStatus"></div><div id="fatalError"></div>
-        <button id="exitMiniApp" hidden></button><comelit-card id="comelitCard"></comelit-card>
+        ${exitMarkup}<comelit-card id="comelitCard"></comelit-card>
       `);
       const responses = [];
       const events = {};
@@ -1184,9 +1361,21 @@ async function main() {
         }
         return originalInterval(callback, delay);
       };
+      const telegramListeners = {};
       window.Telegram = {WebApp: {
-        initData: "browser-fixture", ready() {}, expand() {}, close() {},
-        isActive: true, onEvent(name, callback) { events[name] = callback; },
+        initData: "browser-fixture", ready() {}, expand() {},
+        close() { window.__telegramClosed = true; },
+        isActive: true,
+        onEvent(name, callback) {
+          (telegramListeners[name] = telegramListeners[name] || []).push(callback);
+          events[name] = (...args) => {
+            for (const listener of [...(telegramListeners[name] || [])]) listener(...args);
+          };
+        },
+        offEvent(name, callback) {
+          telegramListeners[name] = (telegramListeners[name] || []).filter(
+            listener => listener !== callback);
+        },
       }};
       const ok = data => ({ok: true, json: async () => data});
       window.fetch = async (url, options) => {
@@ -1218,7 +1407,7 @@ async function main() {
         },
       };
       return window.__webcodecs.sockets.length;
-    });
+    }, exitMarkup);
     await page.addScriptTag({path: hostPath});
     const toggle = page.locator("#comelitCard").locator("[data-intercom-camera-toggle]");
     await toggle.waitFor();
@@ -1351,6 +1540,27 @@ async function main() {
       hostBase + 2);
     assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 3);
     console.log("P136_PREVIEW_READINESS_BROWSER=PASS");
+
+    await page.addStyleTag({path: path.join(path.dirname(hostPath), "styles.css")});
+    const hangup = page.getByRole("button", {name: "Положить трубку", exact: true});
+    assert.equal(await hangup.getAttribute("title"), "Положить трубку");
+    assert.equal(await hangup.locator("svg[aria-hidden=true]").count(), 1);
+    assert.equal(await hangup.locator("path").evaluate(
+      icon => getComputedStyle(icon).fill
+    ), "rgb(220, 38, 38)");
+    await hangup.click();
+    await page.evaluate(index => {
+      window.__webcodecs.sockets[index].emitText({type: "app_exit_result", released: false});
+    }, hostBase + 2);
+    const closeWindow = page.getByRole("button", {name: "Закрыть окно", exact: true});
+    await closeWindow.waitFor();
+    assert.equal(await closeWindow.locator("svg").count(), 1);
+    await closeWindow.click();
+    assert.deepEqual(await page.evaluate(index => ({
+      closed: window.__telegramClosed,
+      exitCommands: window.__webcodecs.sockets[index].sent
+        .filter(raw => JSON.parse(raw).type === "app_exit").length,
+    }), hostBase + 2), {closed: true, exitCommands: 1});
 
     console.log("webcodecs mock canary: PASS");
   } finally {

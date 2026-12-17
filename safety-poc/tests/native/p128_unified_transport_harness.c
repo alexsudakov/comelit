@@ -20,12 +20,14 @@ ssize_t harness_sendto(int, const void *, size_t, int,
 #define pseudo_tcp_socket_get_next_clock harness_tcp_next_clock
 #define pseudo_tcp_socket_notify_clock harness_tcp_notify_clock
 #define g_get_monotonic_time harness_time
+#define nice_agent_send harness_ice_send
 #define socket harness_socket
 #define sendto harness_sendto
 #include "comelit-v4.c"
 #undef sendto
 #undef socket
 #undef g_get_monotonic_time
+#undef nice_agent_send
 #undef pseudo_tcp_socket_notify_clock
 #undef pseudo_tcp_socket_get_error
 #undef pseudo_tcp_socket_get_next_clock
@@ -43,6 +45,19 @@ static unsigned notified;
 static gint64 time_us = G_USEC_PER_SEC;
 static int commands;
 static PseudoTcpSocket *const stream = (PseudoTcpSocket *)&sent_frame;
+
+static guint8 audio_datagram[180];
+static guint audio_sends;
+
+gint
+harness_ice_send(NiceAgent *target, guint sid, guint component, guint len, const gchar *data)
+{
+    assert(target == agent && sid == stream_id && component == 1);
+    assert(len == sizeof(audio_datagram));
+    memcpy(audio_datagram, data, len);
+    ++audio_sends;
+    return len;
+}
 
 static guint graceful_closes;
 static gboolean tcp_closed;
@@ -280,9 +295,8 @@ expect_mediareq(guint8 action, guint16 channel)
 }
 
 static guint16
-open_preview(const char *start)
+finish_preview_open(void)
 {
-    command(start);
     assert(access(p128_marker, F_OK) == 0 && preview.stage == PREVIEW_INVITE);
     assert(sent_length == 80 && read_le32(sent_frame + 4) == v4_ctpp_channel_id);
     assert(sent_frame[8] == 0xc0 && sent_frame[17] == 1);
@@ -312,6 +326,13 @@ open_preview(const char *start)
     expect_mediareq(0x14, channel);
     assert(preview.stage == PREVIEW_ACTIVE && p80_media_forwarding_enabled);
     return channel;
+}
+
+static guint16
+open_preview(const char *start)
+{
+    command(start);
+    return finish_preview_open();
 }
 
 static void
@@ -391,7 +412,7 @@ static void
 check_b31_control_replay(void)
 {
     const guint8 connect[2] = {0, 0x0c};
-    guint8 short_open[10] = {0, 0x11, 0x18};
+    guint8 short_open[10] = {0, 0x11, 0x18, 0x02};
     write_le16(short_open + 8, 201);
     guint8 sequence = preview.ack;
     guint8 local = preview.sequence;
@@ -419,9 +440,151 @@ check_b31_control_replay(void)
     write_le16(short_open + 8, 202);
     peer_ctp(R35_CTP_FLAG_DATA, preview.ack, local, short_open, sizeof(short_open));
     assert(preview.ack == (guint8)(sequence + 2u) && preview.peer_short_channel == 201);
-    write_le16(short_open + 8, 201);
+    short_open[2] = 0x18;
+    short_open[3] = 0x82;
     peer_ctp(R35_CTP_FLAG_DATA, preview.ack, local, short_open, sizeof(short_open));
-    assert(preview.ack == (guint8)(sequence + 3u) && !preview.peer_short_channel);
+    assert(preview.ack == (guint8)(sequence + 2u) && preview.peer_short_channel == 201);
+    short_open[3] = 0x02;
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, local, short_open, sizeof(short_open));
+    assert(preview.ack == (guint8)(sequence + 3u) && preview.peer_short_channel == 202);
+    short_open[2] = 0x98;
+    write_le16(short_open + 8, 0);
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, local, short_open, sizeof(short_open));
+    assert(preview.ack == (guint8)(sequence + 4u) && !preview.peer_short_channel);
+    assert(!preview.released && !preview.stop_requested && p128_reserved);
+}
+
+static guint16
+open_preview_audio_rx(guint16 peer_channel)
+{
+    char line[64];
+    snprintf(line, sizeof(line), "audio r p%llu\n", (unsigned long long)preview.generation);
+    command(line);
+    guint16 rx_channel = p139_rx.channel;
+    assert(p139_rx.stage == AUDIO_OPEN_WAIT && rx_channel && rx_channel != peer_channel);
+    rtpc_response(2, peer_channel);
+    assert(p139_rx.stage == AUDIO_OPEN_WAIT);
+    rtpc_response(2, rx_channel);
+    tick();
+    assert(p139_rx.stage == AUDIO_RX && r35_read_be16(sent_frame + 14) == 10 &&
+        sent_frame[18] == 0x18 && read_le16(sent_frame + 24) == rx_channel);
+    return rx_channel;
+}
+
+static void
+preview_audio_frame(unsigned revision, gint64 expires, char nibble)
+{
+    char line[400], frame[2 * P139_SAMPLES + 1];
+    memset(frame, nibble, sizeof(frame) - 1);
+    frame[sizeof(frame) - 1] = 0;
+    snprintf(line, sizeof(line), "audio t p%llu %u %lld %s\n",
+        (unsigned long long)preview.generation, revision, (long long)expires, frame);
+    command(line);
+}
+
+static guint16
+check_preview_audio(guint16 *local_rx)
+{
+    const gint64 original_time = time_us;
+    p139_audio_ice_state(NICE_COMPONENT_STATE_READY);
+    guint16 peer_channel = preview.channel + 211;
+    guint8 open[15] = {0xcd, 0xab, 1, 0, 7, 0, 0, 0, 'R', 'T', 'P', 'C'};
+    write_le16(open + 12, peer_channel);
+    open[14] = 1;
+    receive(0, open, sizeof(open));
+    tick();
+    assert(sent_length == 20 && read_le16(sent_frame + 16) == peer_channel &&
+        read_le16(sent_frame + 10) == 2 && !p139_tx.channel);
+
+    guint8 short_req[10] = {0, 0x11, 0x18, 2};
+    write_le16(short_req + 8, peer_channel);
+    peer_message(preview.connection ^ 0x8001u, R35_CTP_FLAG_DATA, preview.ack,
+        preview.sequence, short_req, sizeof(short_req));
+    tick();
+    assert(!p139_tx.channel);
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, preview.sequence, short_req, sizeof(short_req));
+    tick();
+    assert(p139_tx.channel == peer_channel && !audio_sends);
+
+    const unsigned revision = p139_tx.revision;
+    char line[64];
+    p139_tx.sequence = 65535;
+    p139_tx.timestamp = 0xffffff60u;
+    guint32 ssrc = p139_tx.ssrc;
+    preview_audio_frame(revision, time_us + 60000, '5');
+    assert(audio_sends == 1 && audio_datagram[0] == 0 && audio_datagram[1] == 6);
+    assert(read_le16(audio_datagram + 2) == 172 && read_le16(audio_datagram + 4) == peer_channel);
+    assert(!read_le16(audio_datagram + 6) && audio_datagram[8] == 0x80 &&
+        audio_datagram[9] == 8 && r35_read_be16(audio_datagram + 10) == 65535);
+    assert(audio_datagram[20] == 0x55 && p139_tx.sequence == 0 && p139_tx.timestamp == 0);
+    preview_audio_frame(revision, time_us + 60000, '5');
+    preview_audio_frame(revision, time_us + 60000, 'a');
+    assert(audio_sends == 1 && p139_tx.count == 2);
+    snprintf(line, sizeof(line), "audio m p%llu\n", (unsigned long long)preview.generation);
+    command(line);
+    assert(!p139_tx.count);
+    time_us += 4 * P139_FRAME_US;
+    tick();
+    assert(audio_sends == 1 && !p139_tx.count && p139_tx.ssrc == ssrc && p139_tx.sequence == 0);
+    preview_audio_frame(revision, time_us + 60000, '5');
+    assert(audio_sends == 2 && r35_read_be16(audio_datagram + 10) == 0 &&
+        p139_tx.sequence == 1 && p139_tx.timestamp == P139_SAMPLES);
+
+    /* Two frames arrive on adjacent 512-sample callbacks. A late poll
+     * must keep both in order and preserve the next 20 ms deadline. */
+    const gint64 start = time_us;
+    time_us = start + 11000;
+    preview_audio_frame(revision, time_us + 60000, '1');
+    assert(audio_sends == 2);
+    time_us = start + 22000;
+    preview_audio_frame(revision, time_us + 60000, '2');
+    assert(audio_sends == 3 && audio_datagram[20] == 0x11);
+    time_us = start + 39999;
+    tick();
+    assert(audio_sends == 3);
+    time_us = start + 40000;
+    tick();
+    assert(audio_sends == 4 && audio_datagram[20] == 0x22);
+
+    time_us += 5000;
+    preview_audio_frame(revision, time_us + 15000, '3');
+    time_us = start + 60000;
+    tick();
+    assert(audio_sends == 4 && !p139_tx.count);
+    preview_audio_frame(revision, time_us + 60000, '4');
+    assert(audio_sends == 5 && audio_datagram[20] == 0x44);
+    time_us += 5000;
+    for (char nibble = '5'; nibble <= '8'; ++nibble)
+        preview_audio_frame(revision, time_us + 60000, nibble);
+    assert(audio_sends == 5 && p139_tx.count == 3);
+    for (guint8 expected = 0x66; expected <= 0x88; expected += 0x11) {
+        time_us = start + 80000 + (expected - 0x66) / 0x11 * P139_FRAME_US;
+        tick();
+        assert(audio_datagram[20] == expected);
+    }
+    assert(audio_sends == 8 && !p139_tx.count);
+
+    preview_audio_frame(revision, time_us + 60000, '9');
+    assert(p139_tx.count == 1);
+    short_req[2] = 0x98;
+    write_le16(short_req + 8, 0);
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, preview.sequence, short_req, sizeof(short_req));
+    preview_audio_frame(revision, time_us + 60000, 'a');
+    assert(!p139_tx.channel && !p139_tx.count && !preview.released && audio_sends == 8);
+    guint16 rx_channel = open_preview_audio_rx(peer_channel);
+    *local_rx = rx_channel;
+    write_le16(audio_datagram + 4, peer_channel);
+    assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && !p139_rx.received);
+    write_le16(audio_datagram + 4, rx_channel);
+    assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && p139_rx.received);
+    p139_audio_ice_state(NICE_COMPONENT_STATE_DISCONNECTED);
+    tick();
+    assert(p139_rx.closing_channel == rx_channel && !p139_rx.channel);
+    rtpc_response(4, rx_channel);
+    assert(!p139_rx.closing_channel && preview.stage == PREVIEW_ACTIVE && !preview.released);
+    p139_audio_ice_state(NICE_COMPONENT_STATE_READY);
+    time_us = original_time;
+    return peer_channel;
 }
 
 static void
@@ -888,7 +1051,7 @@ main(int argc, char **argv)
         /* Empty DATA at the old cursor while a consuming ACK is in flight
          * must not later regress the advertised cursor. */
         peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, NULL, 0);
-        guint8 short_req[10] = {0, 0x11, 0x18};
+        guint8 short_req[10] = {0, 0x11, 0x18, 0x02};
         write_le16(short_req+8, 201);
         peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, short_req, sizeof(short_req));
         assert(g_r35_session.call_ack == 11);
@@ -903,6 +1066,26 @@ main(int argc, char **argv)
         peer_message(0x4300, R35_CTP_FLAG_DATA, 10, tx, short_req, sizeof(short_req));
         assert(sent_frame[13] == 11 && g_r35_session.call_ack == 11);
         assert(g_r35_session.call_sequence == tx && p128_reserved);
+
+        guint8 voice[14] = {0, 0x70};
+        const guint8 first_voice_cursor = 11;
+        peer_message(0x4301, R35_CTP_FLAG_DATA, first_voice_cursor, tx, voice, sizeof(voice));
+        voice[13] = 1;
+        peer_message(0x4300, R35_CTP_FLAG_DATA, first_voice_cursor, tx, voice, sizeof(voice));
+        assert(g_r35_session.call_ack == first_voice_cursor);
+        voice[13] = 0;
+        for (guint state = 0; state < 2; ++state) {
+            guint8 cursor = first_voice_cursor + state;
+            voice[12] = state;
+            for (guint copy = 0; copy < 2; ++copy) {
+                peer_message(0x4300, R35_CTP_FLAG_DATA, cursor, tx, voice, sizeof(voice));
+                assert(sent_frame[13] == cursor + 1u && g_r35_session.call_ack == cursor + 1u);
+                assert(r35_call_ready(&g_r35_session) && !p128_attached_stopping &&
+                    !p128_attached_release && p128_reserved);
+                assert(p134_current.short_channel == 201 && !p137_release_diag.rx);
+            }
+        }
+        const guint8 release_cursor = first_voice_cursor + 2;
 
         block_write = TRUE;
         command("attached-stop 1\n");
@@ -919,23 +1102,23 @@ main(int argc, char **argv)
         guint8 stop_ack = (guint8)(p128_attached_sequence + 1u);
         peer_message(0x4300, 0, 3, stop_ack, NULL, 0);
         assert(!p134_attached_stop_ack);
-        peer_message(0x4300, 0, 11, stop_ack, NULL, 0);
+        peer_message(0x4300, 0, release_cursor, stop_ack, NULL, 0);
         assert(p134_attached_stop_ack && p128_reserved && r35_call_ready(&g_r35_session));
         const guint8 release[2] = {0, 0x0e};
         const guint8 bad_release[4] = {0, 0x0e};
         const guint8 bad_envelope[36] = {
-            R37_CTP_FLAG_FIN, R35_CTP_VERSION, 0x43, 0, 11, 0, 0, 2, 0, 0x0e
+            R37_CTP_FLAG_FIN, R35_CTP_VERSION, 0x43, 0, release_cursor, 0, 0, 2, 0, 0x0e
         }; /* RELEASE signature with an invalid trailer. */
         unsigned before_release = sends;
         receive(v4_ctpp_channel_id, bad_envelope, sizeof(bad_envelope));
         assert(p137_release_diag.rx == 1 && p137_release_diag.envelope == 0 &&
             !strcmp(p137_release_diag.reject, "ENVELOPE"));
-        peer_message(0x4300, R37_CTP_FLAG_FIN, 11, stop_ack, bad_release, sizeof(bad_release));
+        peer_message(0x4300, R37_CTP_FLAG_FIN, release_cursor, stop_ack, bad_release, sizeof(bad_release));
         assert(p137_release_diag.shape == 0 && !strcmp(p137_release_diag.reject, "SHAPE"));
         for (unsigned repeat = 0; repeat < 3; ++repeat)
             peer_message(0x4300, R37_CTP_FLAG_FIN, 3, stop_ack, release, sizeof(release));
         assert(p128_reserved && r35_call_ready(&g_r35_session) && !p128_attached_release);
-        assert(sends == before_release && g_r35_session.call_ack == 11);
+        assert(sends == before_release && g_r35_session.call_ack == release_cursor);
         assert(p137_release_diag.rx == 5 && p137_release_diag.envelope == 4 &&
             p137_release_diag.current == 4 && p137_release_diag.shape == 3 &&
             p137_release_diag.cursor == 0 && p137_release_diag.window == 0 &&
@@ -947,7 +1130,7 @@ main(int argc, char **argv)
         assert(g_r54_peer_data_ack_flushed && p128_reserved && p128_attached_generation == 1);
         peer_message(0x4300, R37_CTP_FLAG_FIN, 3, stop_ack, release, sizeof(release));
         assert(p128_reserved && r35_call_ready(&g_r35_session));
-        peer_message(0x4300, R37_CTP_FLAG_FIN, 11, stop_ack, release, sizeof(release));
+        peer_message(0x4300, R37_CTP_FLAG_FIN, release_cursor, stop_ack, release, sizeof(release));
         assert(!p128_reserved && !p128_attached_generation && access(p128_marker, F_OK) != 0);
         assert(p137_release_diag.retired == 2 && p137_release_diag.window == 1 &&
             p137_release_diag.accepted && p137_release_diag.ack == P137_ACK_SENT &&
@@ -1310,6 +1493,21 @@ main(int argc, char **argv)
     }
 
     guint16 first = open_preview("open 1\n");
+    guint16 first_rx;
+    guint16 peer_audio = check_preview_audio(&first_rx);
+    guint16 first_connection = preview.connection;
+    /* VOICE_STATUS is scoped data, not a call terminal or TX grant. */
+    guint8 voice[14] = {0, 0x70};
+    for (guint state = 0; state < 2; ++state) {
+        voice[12] = state;
+        guint8 cursor = preview.ack;
+        peer_ctp(R35_CTP_FLAG_DATA, cursor, preview.sequence, voice, sizeof(voice));
+        assert(preview.ack == (guint8)(cursor + 1u));
+        assert(preview.stage == PREVIEW_ACTIVE && !preview.released &&
+            !preview.stop_requested && !preview.peer_release_pending && p128_reserved);
+        peer_ctp(R35_CTP_FLAG_DATA, cursor, preview.sequence, voice, sizeof(voice));
+        assert(preview.ack == (guint8)(cursor + 1u) && !preview.released);
+    }
     check_rtp(TRUE);
     assert(forwarded == 2);
     guint8 before_keepalive = preview.sequence;
@@ -1338,6 +1536,10 @@ main(int argc, char **argv)
     check_rtp(FALSE);
     tick();
     assert(preview.stage == PREVIEW_RELEASE && stops == 0);
+    guint8 voice_cursor = preview.ack;
+    peer_ctp(R35_CTP_FLAG_DATA, voice_cursor, preview.release_ack, voice, sizeof(voice));
+    assert(preview.ack == (guint8)(voice_cursor + 1u));
+    assert(!preview.released && !preview.peer_release_pending && p128_reserved);
     peer_ctp(0, preview.ack, preview.release_ack, NULL, 0);
     assert(preview.released && p128_reserved);
     tick();
@@ -1351,8 +1553,84 @@ main(int argc, char **argv)
     rtpc_response(4, first);
     assert(access(p128_marker, F_OK) != 0 && preview.stage == PREVIEW_IDLE);
 
-    guint16 second = open_preview("open 2\n");
+    /* No ICE reset between previews. Reuse the peer's channel with the
+     * opposite negotiation order. The old scoped request and old RTP
+     * revision cannot carry authority into the new transaction. */
+    guint8 reopen_rtpc[15] = {0xcd, 0xab, 1, 0, 7, 0, 0, 0, 'R', 'T', 'P', 'C'};
+    write_le16(reopen_rtpc + 12, peer_audio);
+    reopen_rtpc[14] = 1;
+    command("open 2\n");
+    receive(0, reopen_rtpc, sizeof(reopen_rtpc)); /* Before new peer capabilities. */
+    guint16 second = finish_preview_open();
     assert(second > first);
+    guint8 reopen_audio[10] = {0, 0x11, 0x18, 2};
+    write_le16(reopen_audio + 8, peer_audio);
+    peer_message(first_connection ^ 0x8000u, R35_CTP_FLAG_DATA, preview.ack,
+        preview.sequence, reopen_audio, sizeof(reopen_audio));
+    assert(!preview.peer_short_channel);
+    guint8 short_cursor = preview.ack;
+    peer_ctp(R35_CTP_FLAG_DATA, short_cursor, preview.sequence,
+        reopen_audio, sizeof(reopen_audio));
+    tick();
+    assert(!p139_tx.channel);
+    receive(0, reopen_rtpc, sizeof(reopen_rtpc));
+    block_write = TRUE;
+    tick();
+    assert(p12_tx_pending && !p139_tx.channel);
+    receive(0, reopen_rtpc, sizeof(reopen_rtpc));
+    block_write = FALSE;
+    assert(p12_flush_tx());
+    tick();
+    assert(p139_tx.channel == peer_audio);
+    char stale_frame[400], fresh_frame[400], audio_payload[321];
+    memset(audio_payload, '5', sizeof(audio_payload) - 1);
+    audio_payload[320] = 0;
+    snprintf(stale_frame, sizeof(stale_frame), "audio t p1 %u %lld %s\n",
+        p139_tx.revision, (long long)(time_us + 60000), audio_payload);
+    snprintf(fresh_frame, sizeof(fresh_frame), "audio t p2 %u %lld %s\n",
+        p139_tx.revision, (long long)(time_us + 60000), audio_payload);
+    guint prior_audio = audio_sends;
+    command(stale_frame);
+    assert(audio_sends == prior_audio);
+    command(fresh_frame);
+    assert(audio_sends == prior_audio + 1);
+    assert(read_le16(audio_datagram + 4) == peer_audio);
+    guint16 reopened_rx = open_preview_audio_rx(peer_audio);
+    assert(p139_rx.generation == 2 && reopened_rx != first_rx &&
+        p139_tx.channel == peer_audio);
+    write_le16(audio_datagram + 4, first_rx);
+    assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && !p139_rx.received);
+    write_le16(audio_datagram + 4, reopened_rx);
+    audio_datagram[1] = 2;
+    assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && !p139_rx.received);
+    audio_datagram[1] = 6;
+    assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && p139_rx.received);
+    reopen_audio[2] = 0x98;
+    write_le16(reopen_audio + 8, peer_audio + 1);
+    peer_ctp(R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN, preview.ack, preview.sequence,
+        reopen_audio, sizeof(reopen_audio));
+    assert(!p139_tx.channel && preview.stage == PREVIEW_ACTIVE && !preview.released);
+    receive(0, reopen_rtpc, sizeof(reopen_rtpc));
+    tick();
+    tick();
+    assert(!p139_tx.channel);
+    reopen_audio[2] = 0x18;
+    write_le16(reopen_audio + 8, peer_audio);
+    peer_ctp(R35_CTP_FLAG_DATA, short_cursor, preview.sequence,
+        reopen_audio, sizeof(reopen_audio));
+    tick();
+    assert(!p139_tx.channel);
+    peer_ctp(R35_CTP_FLAG_DATA, preview.ack, preview.sequence,
+        reopen_audio, sizeof(reopen_audio));
+    tick();
+    assert(p139_tx.channel == peer_audio);
+    guint8 peer_close[10] = {0xef, 1, 3, 0, 2, 0, 0, 0};
+    write_le16(peer_close + 8, peer_audio);
+    receive(0, peer_close, sizeof(peer_close));
+    assert(!p139_tx.channel && !preview.released);
+    tick();
+    assert(sent_length == 20 && read_le16(sent_frame + 8) == 0x01ef &&
+        read_le16(sent_frame + 10) == 4 && read_le16(sent_frame + 16) == peer_audio);
     guint before = sends;
     command("stop 1\n");
     assert(preview.stage == PREVIEW_ACTIVE && sends == before);
@@ -1381,6 +1659,8 @@ main(int argc, char **argv)
     assert(g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY);
 
     tick(); /* Peer RELEASE ACK. */
+    assert(p139_rx.closing_channel == reopened_rx);
+    rtpc_response(4, reopened_rx);
     guint8 released_sequence = preview.peer_release_sequence;
     guint8 peer_cursor = preview.ack;
     before = sends;

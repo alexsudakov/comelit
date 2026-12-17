@@ -32,13 +32,12 @@ globalThis.customElements = {
     return undefined;
   },
 };
-globalThis.document = {
-  removeEventListener() {},
+globalThis.document = Object.assign(new EventTarget(), {
   createElement() {
     return {};
   },
-};
-globalThis.window = { customCards: [], removeEventListener() {} };
+});
+globalThis.window = Object.assign(new EventTarget(), {customCards: []});
 
 const src =
   fs.readFileSync(process.argv[2], "utf8") + "\nglobalThis.__Card = ComelitCard;";

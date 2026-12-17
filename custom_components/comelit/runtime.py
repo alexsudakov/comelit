@@ -9,7 +9,7 @@ from pathlib import Path
 import platform
 import re
 import signal
-from time import monotonic
+from time import monotonic, monotonic_ns
 from uuid import uuid4
 
 from aiohttp import ClientSession
@@ -756,6 +756,29 @@ def _native_gate() -> None:
         raise ComelitRingRuntimeError("native_binary_not_executable")
 
 
+# PCM16 little endian at 8 kHz on WebSocket, PCMA on the native pipe.
+_AUDIO_SAMPLES = 160
+
+
+def _pcma_decode(code: int) -> int:
+    code ^= 0x55
+    segment = (code >> 4) & 7
+    value = ((code & 15) << 4) + (8 if segment == 0 else 0x108)
+    if segment > 1:
+        value <<= segment - 1
+    return value if code & 0x80 else -value
+
+
+_PCMA_PCM = tuple(_pcma_decode(code).to_bytes(2, "little", signed=True) for code in range(256))
+
+
+def _pcma_encode(sample: int) -> int:
+    mask = 0xD5 if sample >= 0 else 0x55
+    magnitude = sample if sample >= 0 else -sample - 1
+    segment = max(0, magnitude.bit_length() - 8)
+    return ((segment << 4) | ((magnitude >> max(4, segment + 3)) & 15)) ^ mask
+
+
 class NativeMediaReservation:
     def __init__(
         self,
@@ -780,10 +803,70 @@ class NativeMediaReservation:
         self.call_handoff = False
         # A distinct, explicit user operation; never retry an uncertain write.
         self.app_exit_requested = False
+        self.audio_command: Callable[[str, str], bool] | None = None
+        self.audio_rx: str | None = None
+        self.audio_tx_revision: int | None = None
+        self.audio_mic: object | None = None
+        self.audio_listeners: set[Callable[[bytes | None], None]] = set()
+        self._audio_needs_flush = False
+
+    def audio_listen(self) -> bool:
+        if self.audio_command is None:
+            return False
+        if self.audio_rx is not None:
+            return self.audio_rx != "unavailable"
+        if not self.audio_command("r", ""):
+            return False
+        self.audio_rx = "pending"
+        return True
+
+    def audio_notify(self, frame: bytes | None = None) -> None:
+        for notify in self.audio_listeners:
+            notify(frame)
+
+    def audio_claim_mic(self, client: object) -> str:
+        if not self.ready or self.audio_tx_revision is None:
+            return "unavailable"
+        if self.audio_mic is not None and self.audio_mic is not client:
+            return "busy"
+        self.audio_mic = client
+        return "ready"
+
+    def audio_release_mic(self, client: object, *, mute: bool = False) -> None:
+        if self.audio_mic is client:
+            if not mute:
+                self.audio_mic = None
+            if self._audio_needs_flush and self.audio_command is not None:
+                self._audio_needs_flush = False
+                self.audio_command("m", "")
+
+    def audio_frame(self, client: object, pcm: bytes) -> bool:
+        command = self.audio_command
+        revision = self.audio_tx_revision
+        if (
+            client is not self.audio_mic or revision is None or command is None
+            or len(pcm) != 2 * _AUDIO_SAMPLES
+        ):
+            return False
+        # A browser can complete frames on consecutive capture callbacks.
+        # The native FIFO owns pacing and drops only expired or excess frames.
+        now = monotonic_ns() // 1000
+        frame = bytes(
+            _pcma_encode(int.from_bytes(pcm[i:i + 2], "little", signed=True))
+            for i in range(0, len(pcm), 2)
+        )
+        accepted = command("t", f" {revision} {now + 60_000} {frame.hex()}")
+        self._audio_needs_flush |= accepted
+        return accepted
 
     def revoke_readiness(self) -> None:
+        if self.audio_mic is not None:
+            self.audio_release_mic(self.audio_mic)
         self.stopping = True
         self.ready = False
+        self.audio_tx_revision = None
+        self.audio_rx = "unavailable"
+        self.audio_notify()
         self.opened.set()
         self.inactive.set()
 
@@ -1982,6 +2065,69 @@ class ComelitRingRuntime:
     def attached_media_owner(self) -> NativeMediaReservation | None:
         return getattr(self, "_attached_owner", None)
 
+    def _configure_audio(self, owner: NativeMediaReservation, *, attached: bool) -> None:
+        process = owner.process
+        if getattr(self, "_audio_control_process", None) is not process:
+            return
+        scope = f"{'a' if attached else 'p'}{owner.generation}"
+
+        def command(operation: str, arguments: str) -> bool:
+            current = self.attached_media_owner if attached else self.preview_media_owner
+            if current is not owner or not owner.ready or not self._preview_control_ready(process):
+                return False
+            writer = process.stdin
+            if writer is None:
+                return False
+            if operation == "t" and writer.transport.get_write_buffer_size():
+                return True
+            try:
+                writer.write(f"audio {operation} {scope}{arguments}\n".encode("ascii"))
+            except (BrokenPipeError, ConnectionResetError):
+                return False
+            return True
+
+        owner.audio_command = command
+
+    def _observe_audio(self, process: asyncio.subprocess.Process, line: str) -> None:
+        if process is not self._process or process is not self._preview_control_process:
+            return
+        if line == "P139_AUDIO_READY=true":
+            self._audio_control_process = process
+            return
+        key, _, value = line.partition("=")
+        scope, _, payload = value.partition(" ")
+        if not scope or scope[0] not in "ap":
+            return
+        owner = self.attached_media_owner if scope[0] == "a" else self.preview_media_owner
+        if (owner is None or owner.process is not process or owner.stopping
+                or owner.audio_command is None or scope[1:] != str(owner.generation)):
+            return
+        if key == "P139_AUDIO_STATE" and payload in {"ready", "unavailable"}:
+            owner.audio_rx = payload
+            owner.audio_notify()
+        elif key == "P139_AUDIO_TX" and scope[0] == "p":
+            revision, _, available = payload.partition(" ")
+            if not (revision.isascii() and revision.isdecimal() and len(revision) <= 10
+                    and available in {"0", "1"}):
+                return
+            binding = int(revision) if available == "1" else None
+            if binding == owner.audio_tx_revision:
+                return
+            owner.audio_tx_revision = binding
+            owner.audio_mic = None
+            owner._audio_needs_flush = False  # Native discards its frame on rebinding.
+            owner.audio_notify()
+        elif (
+            key == "P139_AUDIO_RX" and owner.audio_rx == "ready"
+            and len(payload) == 2 * _AUDIO_SAMPLES and owner.audio_listeners
+        ):
+            try:
+                frame = bytes.fromhex(payload)
+            except ValueError:
+                return
+            if len(frame) == _AUDIO_SAMPLES:
+                owner.audio_notify(b"".join(_PCMA_PCM[code] for code in frame))
+
     def _send_media_command(self, owner: NativeMediaReservation, action: str) -> bool:
         return self._send_native_command(owner.process, owner.generation, action)
 
@@ -2153,6 +2299,7 @@ class ComelitRingRuntime:
         self._preview_generation += 1
         owner = NativeMediaReservation(process, self._preview_generation, progress)
         self._preview_owner = owner
+        self._configure_audio(owner, attached=False)
         if not self._send_media_command(owner, "open"):
             owner.terminal_cause = "CONTROL_WRITE"
             owner.finish(released=False)
@@ -2402,6 +2549,7 @@ class ComelitRingRuntime:
                 or (current.released and int(value) > current.generation)
             ):
                 self._attached_owner = NativeMediaReservation(process, int(value))
+                self._configure_audio(self._attached_owner, attached=True)
                 self._attached_media_busy.set()
                 self._attached_media_open.clear()
                 self._attached_media_closed.clear()
@@ -2936,6 +3084,9 @@ class ComelitRingRuntime:
             current_process = getattr(self, "_process", None)
             if current_process is not None and current_process is not process:
                 return
+            if line.startswith("P139_AUDIO_"):
+                self._observe_audio(process, line)
+                continue
             if shadow_previous_line is not None:
                 self._shadow_hook.observe_line(shadow_previous_line)
             shadow_previous_line = line
@@ -2983,6 +3134,18 @@ class ComelitRingRuntime:
                 elif line == f"P128_CALL_RELEASED={native_generation}":
                     self._call_auto_due = None
                     self._call_auto_dispatched = True
+            if (
+                scoped_ring and dispatched_generation == native_generation
+                and dispatched_generation and current_process is process
+                and getattr(self, "_call_transport_process", None) is process
+            ):
+                tracker = self._call_state_tracker()
+                if line == f"P136_ATTACHED_EXIT_SENT={dispatched_generation}":
+                    if tracker.release_flushed():
+                        self._notify_status()
+                elif line == f"P136_ATTACHED_EXIT_UNCONFIRMED={dispatched_generation}":
+                    if tracker.fail_active("hangup_unconfirmed"):
+                        self._notify_status()
             if (
                 scoped_ring and dispatched_generation
                 and current_process is process

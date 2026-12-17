@@ -66,10 +66,14 @@ ha-card {
   min-height: 40px;
   border: 1px solid var(--divider-color);
   border-radius: 10px;
-  color: var(--primary-text-color);
+  color: var(--error-color);
   background: var(--card-background-color);
   font: inherit;
   cursor: pointer;
+}
+
+.miniapp-exit svg {
+  vertical-align: middle;
 }
 
 .miniapp-exit:disabled {

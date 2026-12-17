@@ -207,6 +207,10 @@ async function main() {
     );
     await rejectedPage.evaluate(() => {
       window.__attachedEvents = [];
+      Object.defineProperty(navigator, "mediaDevices", {
+        configurable: true,
+        value: {getUserMedia() { window.__attachedEvents.push("microphone"); }},
+      });
       window.Telegram = {
         WebApp: { initData: "synthetic", ready() {}, expand() {} },
       };
@@ -263,6 +267,7 @@ async function main() {
       return {
         events: window.__attachedEvents,
         video: Boolean(viewer.shadowRoot.querySelector("video")) || Boolean(viewer._video),
+        audioControls: Boolean(viewer.shadowRoot.querySelector("[data-audio-controls]")),
         message: viewer.shadowRoot.querySelector(
           ".miniapp-video-error",
         )?.textContent,
@@ -270,6 +275,7 @@ async function main() {
     });
     assert.deepEqual(rejected.events, []);
     assert.equal(rejected.video, false);
+    assert.equal(rejected.audioControls, false);
     assert.match(rejected.message, /Видео подъезда доступно через WebCodecs/);
     await rejectedPage.close();
 

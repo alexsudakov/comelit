@@ -1523,6 +1523,10 @@ class ComelitCard extends HTMLElement {
       return state?.state === intent.callState && attrs?.media_attached === false &&
         (attrs.event_id || null) === intent.callEventId;
     }
+    if (this._intercomViewerElement?.hangupPending) {
+      return state?.state === "idle" || (attrs?.event_id === intent.eventId &&
+        ["ringing", "ending", "error"].includes(state?.state));
+    }
     return state?.state === "ringing" && attrs?.panel === "entrance" &&
       attrs.event_id === intent.eventId && attrs.media_attached === true;
   }
@@ -1631,9 +1635,13 @@ class ComelitCard extends HTMLElement {
         // A terminal for a viewer being parked still invalidates its reply.
         if (this._entranceIntent && intent !== this._entranceIntent) return;
         const reason = event.detail?.reason;
-        this.endEntranceViewing(reason === "call_handoff"
-          ? "Просмотр завершён из-за входящего вызова."
-          : reason === "intercom_transport_not_ready" ? undefined : "Видео подъезда недоступно.");
+        const messages = {
+          call_handoff: "Просмотр завершён из-за входящего вызова.",
+          call_hangup: "Вызов завершён.",
+          call_hangup_unconfirmed: "Завершение вызова не подтверждено.",
+        };
+        this.endEntranceViewing(reason === "intercom_transport_not_ready"
+          ? undefined : messages[reason] || "Видео подъезда недоступно.");
         if (reason === "intercom_transport_not_ready" && this._hass.refreshComelitState) {
           this._entranceNeedsRefresh = true;
           this._resumeEntrance();

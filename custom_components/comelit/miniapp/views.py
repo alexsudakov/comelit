@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import contextlib
 from http import HTTPStatus
 import json
@@ -755,6 +756,11 @@ def _consume_task_result(task: asyncio.Task[object]) -> None:
         task.exception()
 
 
+# Audio frames have their own version/tag, separate from WebCodecs video v2.
+_AUDIO_V1 = b"\xa1"
+_AUDIO_PCM_BYTES = 320
+
+
 class MiniAppCameraWebCodecsView(_MiniAppView):
     url = r"/api/comelit/miniapp/camera/{entity_id}/webcodecs"
     name = "api:comelit:miniapp:camera_webcodecs"
@@ -776,6 +782,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
     async def _serve_webcodecs(
         self, request: web.Request, target: MiniAppWebCodecsTarget, *,
         expires_at: float | None = None,
+        authorize_hangup: Callable[[], MiniAppWebCodecsTarget] | None = None,
     ) -> web.StreamResponse:
         lease = None
         entity_id = target.entity_id
@@ -791,8 +798,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
 
         websocket = web.WebSocketResponse(
             heartbeat=20,
-            max_msg_size=webcodecs_mod.WEBCODECS_MAX_UNIT_BYTES
-            + webcodecs_mod.WEBCODECS_HEADER_BYTES,
+            # The incoming limit leaves room for a tagged 321-byte PCM frame.
+            max_msg_size=512,
         )
         await websocket.prepare(request)
 
@@ -842,6 +849,89 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         queue: asyncio.Queue[object] = asyncio.Queue(
             maxsize=webcodecs_mod.WEBCODECS_MAX_QUEUE_UNITS + 4
         )
+
+        audio_owner = None
+        audio_listening = False
+        audio_muted = True
+        audio_status = "off"
+        audio_latest: tuple[float, bytes] | None = None
+        audio_queued = False
+        audio_status_pending = False
+
+        def audio_current() -> bool:
+            if (
+                audio_owner is None or not audio_owner.ready or not client_current()
+                or server_closing or lease is None or lease.closing or lease.released
+                or entrance_lease is None or getattr(entrance_lease, "released", False)
+                or (attached_webcodecs and self.controller.attached_webcodecs_owner(
+                    event_id, check_sdp=False
+                ) is not audio_owner)
+            ):
+                return False
+            try:
+                if expires_at is not None:
+                    self._require_session(request)
+                elif authorize_hangup is not None:
+                    authorize_hangup()
+                else:
+                    return False
+            except web.HTTPException:
+                return False
+            return True
+
+        def audio_notify(frame: bytes | None = None) -> None:
+            nonlocal audio_latest, audio_queued, audio_status_pending
+            if frame is not None:
+                if not audio_listening:
+                    return
+                audio_latest = (time.monotonic(), frame)
+            else:
+                audio_status_pending = True
+            if not audio_queued and not queue.full():
+                queue.put_nowait(("audio", "audio"))
+                audio_queued = True
+
+        def audio_revoke(*, detach: bool = False) -> None:
+            nonlocal audio_listening, audio_muted, audio_latest, audio_status
+            audio_listening = False
+            audio_muted = True
+            audio_latest = None
+            audio_status = "off"
+            if audio_owner is not None:
+                audio_owner.audio_release_mic(websocket)
+                if detach:
+                    audio_owner.audio_listeners.discard(audio_notify)
+
+        def audio_control(action: str) -> None:
+            nonlocal audio_listening, audio_muted, audio_status
+            if action == "off":
+                audio_revoke()
+                audio_notify()
+                return
+            if not audio_current():
+                audio_revoke()
+                audio_status = "unavailable"
+            elif action == "listen":
+                if not audio_listening:
+                    audio_listening = audio_owner.audio_listen()
+                    if not audio_listening:
+                        audio_status = "unavailable"
+            elif action == "claim":
+                audio_status = audio_owner.audio_claim_mic(websocket)
+                audio_muted = audio_status != "ready"
+            elif audio_owner.audio_mic is websocket:
+                if action == "mute":
+                    audio_muted = True
+                    audio_owner.audio_release_mic(websocket, mute=True)
+                    audio_status = "muted"
+                elif action == "unmute":
+                    audio_muted = False
+                    audio_status = "ready"
+                elif action == "release":
+                    audio_owner.audio_release_mic(websocket)
+                    audio_muted = True
+                    audio_status = "off"
+            audio_notify()
 
         def log_event(event: str) -> None:
             _LOGGER.info(
@@ -958,6 +1048,12 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 return "call_handoff" if preview_owner.call_handoff else "intercom_media_ended"
             return None
 
+        def audio_status_failed() -> None:
+            nonlocal audio_muted, audio_status
+            audio_muted = True
+            audio_status = "unavailable"
+            audio_notify()
+
         async def watch_webcodecs_client_close() -> None:
             nonlocal activity_deadline
             exit_queued = False
@@ -973,11 +1069,20 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         WSMsgType.ERROR,
                     }:
                         break
-                    # Only this exact action, on an admitted Mini App
-                    # entrance WSS, may request call-ending authority.
-                    # All existing close/error/EOF paths remain viewer-only.
+                    if audio_owner is not None and message.type == WSMsgType.BINARY:
+                        data = message.data
+                        if len(data) != 1 + _AUDIO_PCM_BYTES or data[:1] != _AUDIO_V1:
+                            continue
+                        if not audio_muted and audio_current():
+                            if not audio_owner.audio_frame(websocket, data[1:]):
+                                audio_owner.audio_release_mic(websocket)
+                                audio_status_failed()
+                        elif not audio_muted:
+                            audio_revoke()
+                            audio_status_failed()
+                        continue
                     if (
-                        expires_at is not None and target.kind == "entrance"
+                        target.kind == "entrance"
                         and lease is not None and not lease.closing and not lease.released
                         and entrance_lease is not None
                         and message.type == WSMsgType.TEXT
@@ -987,6 +1092,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             action = json.loads(message.data)
                         except (ValueError, TypeError):
                             action = None
+                        if audio_owner is not None and isinstance(action, dict):
+                            if (action.get("type") == "audio" and action.get("v") == 1
+                                and action.get("action") in (
+                                    "listen", "claim", "mute", "unmute", "release", "off",
+                                ) and len(action) == 3):
+                                if not exit_queued:
+                                    audio_control(action["action"])
+                                continue
                         if action == {"type": "viewer_active"} and activity_required:
                             now = time.monotonic()
                             # Late activity must not revive an expired lease or
@@ -1003,12 +1116,22 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                         + max(0.0, effective_deadline() - time.monotonic())
                                     )
                             continue
-                        if action == {"type": "app_exit"}:
+                        if expires_at is not None and action == {"type": "app_exit"}:
                             if not exit_queued:
                                 exit_queued = True
+                                audio_revoke(detach=True)
                                 await queue.put(("app_exit", "app_exit"))
                             # Keep observing disconnect until the queued action
                             # is admitted; duplicate commands have no effect.
+                            continue
+                        if (
+                            authorize_hangup is not None and attached_webcodecs
+                            and action == {"type": "hangup"}
+                        ):
+                            if not exit_queued:
+                                exit_queued = True
+                                audio_revoke(detach=True)
+                                await queue.put(("hangup", "hangup"))
                             continue
                     break
             except _WEBSOCKET_SEND_ERRORS:
@@ -1017,6 +1140,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 return
             # Receive-side termination, not the socket's generic
             # closed state, is the evidence for client_close.
+            audio_revoke(detach=True)
             log_event("client_close")
             client_closed.set()
             await queue.put(("client_close", "client_close"))
@@ -1120,12 +1244,21 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         else "comelit_entrance_rtp"
                     )
                     source_opener = webcodecs_mod.open_h264_sdp_access_unit_source
+                    native_owner = getattr(entrance_lease, "native_owner", None)
+                    if getattr(native_owner, "audio_command", None) is not None:
+                        audio_owner = native_owner
+                        audio_owner.audio_listeners.add(audio_notify)
                     log_event("intercom_media_ready")
                     if not await send_json(
                         {
                             "type": "intercom_media_ready",
                             "server_elapsed_ms": webcodecs_mod.monotonic_ms(started),
                             **({"viewer_activity": True} if activity_required else {}),
+                            **({"hangup": True} if authorize_hangup and attached_webcodecs else {}),
+                            **({
+                                "audio": 1, "talk": not attached_webcodecs,
+                                "audio_tx": audio_owner.audio_tx_revision is not None,
+                            } if audio_owner else {}),
                         }
                     ):
                         return websocket
@@ -1317,6 +1450,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 server_closing = True
                                 break
                             item = await queue.get()
+                            if audio_status_pending and not audio_queued:
+                                audio_notify()
                             if terminal := preview_end_reason():
                                 await send_eos(terminal)
                                 break
@@ -1331,6 +1466,41 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 break
                             if isinstance(item, tuple):
                                 kind, code = item
+                                if kind == "audio":
+                                    audio_queued = False
+                                    if not audio_current():
+                                        notify_revoked = audio_status_pending or audio_listening or not audio_muted
+                                        audio_status_pending = False
+                                        audio_revoke(detach=True)
+                                        if notify_revoked and not await send_json({
+                                            "type": "audio", "v": 1, "rx": "unavailable",
+                                            "tx": False, "mic": "unavailable",
+                                        }):
+                                            break
+                                        continue
+                                    if audio_status_pending:
+                                        audio_status_pending = False
+                                        if (audio_status in {"ready", "muted"}
+                                            and audio_owner.audio_mic is not websocket):
+                                            audio_muted = True
+                                            audio_status = "unavailable"
+                                        if not await send_json({
+                                            "type": "audio", "v": 1,
+                                            "rx": audio_owner.audio_rx or (
+                                                "pending" if audio_listening else
+                                                "unavailable" if audio_status == "unavailable" else "off"
+                                            ),
+                                            "tx": audio_owner.audio_tx_revision is not None,
+                                            "mic": audio_status,
+                                        }):
+                                            break
+                                    latest, audio_latest = audio_latest, None
+                                    if (audio_listening and audio_owner.audio_rx == "ready"
+                                        and latest is not None
+                                        and time.monotonic() - latest[0] < 0.06 and audio_current()
+                                        and not await send_bytes(_AUDIO_V1 + latest[1])):
+                                        break
+                                    continue
                                 if kind == "source_open":
                                     log_event("source_open")
                                     if not await send_json(
@@ -1348,6 +1518,32 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                             "server_elapsed_ms": int(code),
                                         }
                                     ):
+                                        break
+                                    continue
+                                if kind == "hangup":
+                                    confirmed = False
+                                    if (
+                                        authorize_hangup is not None and attached_webcodecs
+                                        and client_current() and lease is not None
+                                        and not lease.closing and not lease.released
+                                        and entrance_lease is not None
+                                    ):
+                                        try:
+                                            authorize_hangup()
+                                            confirmed = await self.controller.async_exit_attached_call(
+                                                event_id, entrance_lease
+                                            )
+                                        except Exception as exc:
+                                            _LOGGER.info(
+                                                "Comelit explicit hangup unconfirmed type=%s",
+                                                type(exc).__name__,
+                                            )
+                                    if not await send_json({
+                                        "type": "hangup_result", "released": bool(confirmed),
+                                    }):
+                                        break
+                                    if confirmed:
+                                        await send_eos("intercom_media_ended")
                                         break
                                     continue
                                 if kind == "app_exit":
@@ -1546,6 +1742,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 reason = "cancelled"
             raise
         finally:
+            audio_revoke(detach=True)
             if terminal := preview_end_reason():
                 reason = terminal
                 _LOGGER.info("Comelit WebCodecs preview owner=%d terminal_cause=%s",
@@ -1737,7 +1934,10 @@ class HAEntranceWebCodecsView(MiniAppCameraWebCodecsView):
         if "authSig" not in request.query or request.headers.get("Authorization"):
             raise web.HTTPForbidden
         target = self._require_entrance_access(request, entity_id)
-        return await self._serve_webcodecs(request, target)
+        return await self._serve_webcodecs(
+            request, target,
+            authorize_hangup=lambda: self._require_entrance_access(request, entity_id),
+        )
 
     async def post(self, request: web.Request, entity_id: str) -> web.Response:
         if "authSig" in request.query:

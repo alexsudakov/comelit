@@ -33,6 +33,7 @@ _ALLOWED_ERRORS = frozenset(
         "listener_failure",
         "listener_stopped_during_call",
         "call_state_timeout",
+        "hangup_unconfirmed",
     }
 )
 
@@ -117,6 +118,13 @@ class ComelitCallStateTracker:
         self._conversation_active = next_snapshot.conversation_active
         self._last_error = next_snapshot.last_error
         return changed
+
+    def release_flushed(self) -> bool:
+        """Project the current native RELEASE write without ending the call."""
+        if self._state != CALL_STATE_RINGING:
+            return False
+        self._state = CALL_STATE_ENDING
+        return True
 
     def remote_release(self) -> bool:
         """End only from a backend-observed remote release boundary."""
