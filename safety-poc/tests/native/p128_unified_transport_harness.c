@@ -1310,6 +1310,18 @@ main(int argc, char **argv)
     }
 
     guint16 first = open_preview("open 1\n");
+    /* VOICE_STATUS is scoped data, not a call terminal or TX grant. */
+    guint8 voice[14] = {0, 0x70};
+    for (guint state = 0; state < 2; ++state) {
+        voice[12] = state;
+        guint8 cursor = preview.ack;
+        peer_ctp(R35_CTP_FLAG_DATA, cursor, preview.sequence, voice, sizeof(voice));
+        assert(preview.ack == (guint8)(cursor + 1u));
+        assert(preview.stage == PREVIEW_ACTIVE && !preview.released &&
+            !preview.stop_requested && !preview.peer_release_pending && p128_reserved);
+        peer_ctp(R35_CTP_FLAG_DATA, cursor, preview.sequence, voice, sizeof(voice));
+        assert(preview.ack == (guint8)(cursor + 1u) && !preview.released);
+    }
     check_rtp(TRUE);
     assert(forwarded == 2);
     guint8 before_keepalive = preview.sequence;
