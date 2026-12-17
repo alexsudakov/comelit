@@ -1938,7 +1938,8 @@
     card?.endEntranceViewing?.();
     startupStatus.textContent = "Завершение домофона не подтверждено. Можно закрыть окно.";
     if (exitButton) {
-      exitButton.textContent = "Закрыть окно";
+      exitButton.setAttribute("aria-label", "Закрыть окно");
+      exitButton.title = "Закрыть окно";
       exitButton.disabled = false;
     }
   }

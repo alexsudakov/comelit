@@ -3,6 +3,11 @@
 [Требования](REQUIREMENTS.md) · [Архитектура](ARCHITECTURE.md) · [#399](https://github.com/alexsudakov/comelit/issues/399). Статус: owner-approved 2026-12-17, no dispatch. База 03f819142f17cae877a50128211f0ae7b16c772f. P139A research merged #404; no runtime qualification. #402 direct/static evidence remains separate, reconcile documentation before relying on it; #403 superseded by #404, no duplicate merge. Preserve #401 historical archive. Existing B48 physical baseline is limited to tested scope; not proof of new audio/call functionality.
 
 ## Этапы результата (не предписанные Hermes роли или карточки)
+
+По решению владельца от 2026-12-17 в P139B/C реализованы preview RX/TX на существующем ICE в HA Card и Telegram Mini App, повторное открытие preview и явный Hangup неотвеченного attached-вызова. Peer RTPC OPEN учитывается после scoped capabilities текущего preview. Для TX также нужны совпадающий scoped MEDIAREQ OPEN и отправленный ответ RTPC. Это позволяет повторно использовать номер канала на том же ICE.
+
+Issue #399 остаётся открытой до завершения остальных требований. P139D ожидает incoming-call protocol evidence для Answer, состояний отвеченного вызова, его аудио и Hangup, а также политики 120/600 секунд после Answer.
+
 | Этап | Результат | Gate |
 |---|---|---|
 | P139A | Wire research for observed profile | #404 merged; reproduce critical correlation in offline implementation evidence |

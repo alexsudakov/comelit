@@ -242,7 +242,19 @@ def test_native_auto_due_defers_only_for_current_attached_viewers_and_warm_lease
         await dispatch("P136_CALL_AUTO_DUE=2")
         assert commands == [b"call-auto 1\n", b"call-auto 2\n"]
         assert runtime.call_active
+        event_id = runtime.call_status()["event_id"]
+        await dispatch("P136_ATTACHED_EXIT_SENT=1")
+        assert runtime.call_status()["state"] == "ringing"
+        await dispatch("P136_ATTACHED_EXIT_SENT=2")
+        assert runtime.call_status()["state"] == "ending"
+        assert runtime.call_status()["event_id"] == event_id
+        await dispatch("P136_ATTACHED_EXIT_UNCONFIRMED=2")
+        assert runtime.call_status()["state"] == "error"
+        assert runtime.call_status()["last_error"] == "hangup_unconfirmed"
+        assert runtime.call_status()["event_id"] == event_id
+        assert commands == [b"call-auto 1\n", b"call-auto 2\n"]
         await dispatch("P128_CALL_RELEASED=2")
+        assert runtime.call_status()["state"] == "idle"
         assert not runtime.call_active
         await dispatch()
 

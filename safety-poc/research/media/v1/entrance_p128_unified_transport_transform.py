@@ -26,7 +26,7 @@ def transform(source: str) -> str:
         ("#include <errno.h>", "#include <errno.h>\n#include <fcntl.h>"),
         ('#define RUN_DIR     "/run/comelit-p2p"',
          '#ifndef RUN_DIR\n#define RUN_DIR     "/run/comelit-p2p"\n#endif'),
-        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_P136_CALL_RELEASE,\n    P12_TX_R54_INVITE_ACK,"),
+        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P139_AUDIO,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_P136_CALL_RELEASE,\n    P12_TX_R54_INVITE_ACK,"),
         ("static unsigned r42_attempted_call_generation = 0;",
          """static unsigned r42_attempted_call_generation = 0;
 static gboolean p128_reserve(void);
@@ -163,6 +163,10 @@ r42_media_profile(guint16 channel)
 
         case P12_TX_PREVIEW_CONTROL_ACK:
             preview.control_ack_flushed++;
+            break;
+
+        case P12_TX_P139_AUDIO:
+            p139_audio_tx_completed();
             break;
 
         case P12_TX_P134_CALL_ACK:
@@ -446,7 +450,8 @@ read_le16("""),
     if (v4_door_stage != V4_DOOR_IDLE &&
         v4_door_deadline_us"""),
         ("static gboolean\np80_try_forward_wrapped_rtp(",
-         """static gboolean p128_preview_rtp;
+         """static gboolean p139_receive_audio(const guint8 *packet, guint len);
+static gboolean p128_preview_rtp;
 static gboolean p128_preview_first_rtp;
 
 /* In-flight media can arrive even if STOP preceded the first RTP packet.
@@ -467,7 +472,8 @@ p128_drop_stopped_rtp(const guint8 *packet, guint len)
 static gboolean
 p80_try_forward_wrapped_rtp("""),
         ("    if (p80_try_forward_wrapped_rtp((const guint8 *)buf, len))",
-         """    if (p128_drop_stopped_rtp((const guint8 *)buf, len) ||
+         """    if (p139_receive_audio((const guint8 *)buf, len) ||
+        p128_drop_stopped_rtp((const guint8 *)buf, len) ||
         p80_try_forward_wrapped_rtp((const guint8 *)buf, len))"""),
         ("    p116_observe_rtp(inner, inner_len, payload_type);",
          """    if (p128_preview_rtp)
@@ -487,6 +493,13 @@ p80_try_forward_wrapped_rtp("""),
     if (!*target_ready)"""),
     ):
         source = replace(source, old, new)
+
+    # Poll the existing command pipe and pace audio on the same tick.
+    # Polling at the frame interval would lose throughput to GLib timer drift.
+    source = replace(source, "        100,\n        stop_check_cb,", "        5,\n        stop_check_cb,")
+
+    state = "    NiceComponentState state =\n        (NiceComponentState)state_value;"
+    source = replace(source, state, state + "\n    p139_audio_ice_state(state);")
 
     stop_tx = source.index("        case P12_TX_R35_MEDIA_STOP:")
     close_tx = source.index("        case P12_TX_R42_MEDIA_CHANNEL_CLOSE:", stop_tx)
@@ -600,7 +613,8 @@ p80_try_forward_wrapped_rtp("""),
             continue;
         }""",
         """        gboolean release_candidate = p137_release_candidate(request_id, body, body_len);
-        gboolean preview_consumed = preview_receive(request_id, body, body_len);
+        gboolean preview_consumed = p139_audio_control(request_id, body, body_len) ||
+            preview_receive(request_id, body, body_len);
         if (release_candidate && preview_consumed)
             p137_release_diag.reject = "PREVIEW";
         gboolean consumed = preview_consumed ||
@@ -650,7 +664,7 @@ p80_try_forward_wrapped_rtp("""),
         "R67_ATTACHED_REFRESH_FRAME=EMPTY_DATA")
     source = source[:start] + refresh + source[end:]
     source = replace(source, "#include <fcntl.h>",
-        "#include <fcntl.h>\n#include <sys/file.h>\n#include <dirent.h>")
+        "#include <fcntl.h>\n#include <sys/file.h>\n#include <dirent.h>\n#include <poll.h>")
     source = replace(source, "main(void)\n{\n",
         """main(void)
 {

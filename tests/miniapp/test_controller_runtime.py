@@ -125,6 +125,7 @@ _aiohttp_web = types.SimpleNamespace(
     FileResponse=lambda *args, **kwargs: _FakeResponse(),
     WebSocketResponse=_FakeWebSocketResponse,
     json_response=lambda data, status=200: _FakeResponse(data, status=status),
+    HTTPException=_HTTPException,
     HTTPForbidden=_HTTPForbidden,
     HTTPNotFound=_HTTPNotFound,
     HTTPBadRequest=_HTTPBadRequest,
@@ -2272,8 +2273,12 @@ def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeyp
     ({"type": "close"}, "wait", False),
     ({"type": "app_exit", "generation": 1}, "wait", False),
     ({"type": "viewer_active"}, "activity_timeout", False),
+    ({"type": "hangup"}, "duplicate", True),
+    ({"type": "hangup"}, "disconnect", False),
+    ({"type": "hangup", "generation": 1}, "wait", False),
+    ({"type": "hangup"}, "permission_revoked", False),
 ])
-def test_attached_app_exit_requires_exact_explicit_command(
+def test_attached_call_end_requires_exact_explicit_command(
     monkeypatch, caplog, message, followup, expected,
 ):
     controller, hass = _controller(surveillance_label="Outside")
@@ -2281,6 +2286,7 @@ def test_attached_app_exit_requires_exact_explicit_command(
     coordinator = _install_attached_ring_coordinator(hass)
     token, _session = controller.sessions.create(424242, 12345678)
     runtime = hass.data[controller_mod.DOMAIN][controller_mod.DATA_RUNTIMES]["entry-1"]
+    ha_hangup = message["type"] == "hangup"
     sent = []
     opened = asyncio.Event()
     if followup == "activity_timeout":
@@ -2306,13 +2312,15 @@ def test_attached_app_exit_requires_exact_explicit_command(
     original_next = _CaptureWebSocket.__anext__
     async def next_after_admission(socket):
         await opened.wait()
+        if followup == "permission_revoked":
+            request["hass_user"].permissions.check_entity = lambda *_: False
         return await original_next(socket)
 
     original_send_json = _CaptureWebSocket.send_json
 
     async def send_result_then_cancel(socket, payload):
         await original_send_json(socket, payload)
-        if payload["type"] == "app_exit_result":
+        if payload["type"] in {"app_exit_result", "hangup_result"}:
             raise asyncio.CancelledError
 
     async def run():
@@ -2333,15 +2341,18 @@ def test_attached_app_exit_requires_exact_explicit_command(
             monkeypatch.setattr(
                 views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
             )
-            view = views_mod.MiniAppCameraWebCodecsView(controller)
-            request = _mse_request(controller, token)
-            if followup == "cancel_result":
+            if ha_hangup:
+                view = views_mod.HAEntranceWebCodecsView(controller)
+            else:
+                view = views_mod.MiniAppCameraWebCodecsView(controller)
+            if followup in {"cancel_result", "permission_revoked"}:
                 monkeypatch.setattr(_CaptureWebSocket, "send_json", send_result_then_cancel)
                 with pytest.raises(asyncio.CancelledError):
                     await view.get(request, "camera.comelit_entrance")
             else:
                 await view.get(request, "camera.comelit_entrance")
 
+    request = _HAEntranceRequest() if ha_hangup else _mse_request(controller, token)
     with caplog.at_level(logging.INFO, logger="custom_components.comelit.miniapp.views"):
         asyncio.run(run())
     if expected:
@@ -2349,7 +2360,8 @@ def test_attached_app_exit_requires_exact_explicit_command(
             record.getMessage() for record in caplog.records
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
-        assert len(summaries) == 1 and "reason=client_close" in summaries[0]
+        reason = "intercom_media_ended" if ha_hangup else "client_close"
+        assert len(summaries) == 1 and f"reason={reason}" in summaries[0]
     if followup == "activity_timeout":
         summaries = [
             record.getMessage() for record in caplog.records
@@ -2357,9 +2369,13 @@ def test_attached_app_exit_requires_exact_explicit_command(
         ]
         assert len(summaries) == 1 and "reason=viewer_inactive" in summaries[0]
     assert len(sent) == int(expected)
+    result_type = "hangup_result" if ha_hangup else "app_exit_result"
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
-               if r["type"] == "app_exit_result"]
-    assert results == ([{"type": "app_exit_result", "released": True}] if expected else [])
+               if r["type"] == result_type]
+    assert results == (
+        [{"type": result_type, "released": expected}]
+        if expected or followup == "permission_revoked" else []
+    )
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 
@@ -5676,12 +5692,17 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
             p = types.SimpleNamespace(stdout=asyncio.StreamReader(), returncode=None)
             def write(data):
                 commands.append((p, data))
+                if data.startswith(b"audio "):
+                    return
                 action, generation = data.decode().split()
                 if action == "open" and (mode != "detached" or len([d for _, d in commands if d.startswith(b"open ")]) > 1):
                     p.stdout.feed_data(f"P128_PREVIEW={generation} active\n".encode())
                 elif action == "stop" and len([d for _, d in commands if d.startswith(b"open ")]) > 1:
                     p.stdout.feed_data(f"P128_PREVIEW={generation} released\n".encode())
-            p.stdin = types.SimpleNamespace(is_closing=lambda: False, write=write)
+            p.stdin = types.SimpleNamespace(
+                is_closing=lambda: False, write=write,
+                transport=types.SimpleNamespace(get_write_buffer_size=lambda: 0),
+            )
             return p
 
         async def lines(p, *markers):
@@ -5695,6 +5716,7 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
             reader = asyncio.create_task(runtime._async_read_output(p))
             readers.append(reader)
             await lines(p, "P135_TRANSPORT_GUARD=PASS", "P128_CONTROL_READY=true",
+                        "P139_AUDIO_READY=true",
                         "P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED", "V4_RING_LISTENER_READY=true")
             assert runtime.listener_ready
             return reader
@@ -5750,6 +5772,55 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
                 old = lease.native_owner
                 assert old is not None and old.ready
                 if mode == "local":
+                    subscription = []
+                    old.audio_listeners.add(subscription.append)
+                    assert old.audio_listen()
+                    assert old.audio_listen()
+                    assert len([d for _, d in commands if d.startswith(b"audio r ")]) == 1
+                    scope = f"p{old.generation}"
+                    other = f"p{old.generation + 1}"
+                    await lines(p1, f"P139_AUDIO_TX={other} 2 1",
+                                f"P139_AUDIO_RX={other} " + "d5" * 160)
+                    assert old.audio_tx_revision is None and not subscription
+                    await lines(p1, f"P139_AUDIO_TX={scope} 2 1",
+                                f"P139_AUDIO_STATE={scope} ready",
+                                f"P139_AUDIO_RX={scope} " + "d5" * 160)
+                    assert subscription == [None, None, b"\x08\x00" * 160]
+                    microphone = object()
+                    second_client = object()
+                    assert old.audio_claim_mic(microphone) == "ready"
+                    assert old.audio_claim_mic(second_client) == "busy"
+                    assert not old.audio_frame(second_client, bytes(320))
+                    assert not old.audio_frame(microphone, bytes(318))
+                    with monkeypatch.context() as audio_clock:
+                        # Consecutive 512-sample callbacks can complete two frames
+                        # less than 16 ms apart. Both reach native at either rate.
+                        now_us = 1_000_000
+                        audio_clock.setattr(runtime_mod, "monotonic_ns", lambda: now_us * 1000)
+                        for sample_rate in (44_100, 48_000):
+                            before = len(commands)
+                            expires = now_us + 60_000
+                            assert old.audio_frame(microphone, bytes(320))
+                            now_us += 512_000_000 // sample_rate
+                            assert old.audio_frame(microphone, b"\xff\xff" * 160)
+                            assert [data for _, data in commands[before:]] == [
+                                f"audio t {scope} 2 {expires} ".encode() + b"d5" * 160 + b"\n",
+                                f"audio t {scope} 2 {now_us + 60_000} ".encode() + b"55" * 160 + b"\n",
+                            ]
+                            now_us += 25_000
+                    old.audio_release_mic(microphone, mute=True)
+                    assert old.audio_mic is microphone
+                    assert commands[-1][1] == f"audio m {scope}\n".encode()
+                    command_count = len(commands)
+                    old.audio_release_mic(microphone, mute=True)
+                    await lines(p1, f"P139_AUDIO_TX={scope} 2 1")
+                    assert old.audio_mic is microphone and len(commands) == command_count
+                    await lines(p1, f"P139_AUDIO_TX={scope} 3 0")
+                    assert old.audio_mic is None
+                    assert not old.audio_frame(microphone, bytes(320))
+                    assert old.audio_claim_mic(second_client) == "unavailable"
+                    old.audio_listeners.clear()
+
                     await camera._async_acquire_camera_view_media()
                     old_binding = camera._camera_view_binding()
                     await controller.async_park_webcodecs_entrance()

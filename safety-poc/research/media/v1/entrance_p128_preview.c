@@ -345,7 +345,7 @@ typedef struct {
     guint16 connection;
     guint8 source[10], dest[10], cursor;
     gboolean last_valid, release_seen;
-    guint8 last_sequence, last_flags, last_body[10], release_ack;
+    guint8 last_sequence, last_flags, last_body[14], release_ack;
     unsigned last_len;
     guint16 short_channel;
     unsigned pending_count;
@@ -390,11 +390,14 @@ p136_exit_wire_started(const P134CallRx *rx)
         rx->exit_phase == P136_EXIT_SENT || rx->exit_phase == P136_EXIT_ACKED);
 }
 
+static gboolean p139_rx_close_pending(gboolean attached, guint64 generation);
+static void preview_try_terminal(void);
+
 static void
 p128_attached_terminal(void)
 {
     gboolean terminal = p128_attached_generation && p128_attached_release &&
-        p128_attached_close &&
+        p128_attached_close && !p139_rx_close_pending(TRUE, p128_attached_generation) &&
         (!p136_exit_wire_started(p136_exit_rx(p128_attached_generation)) ||
          !p134_attached_stop_queued || (p134_attached_stop_ack &&
          p128_attached_stop_flushed == p128_attached_generation)) &&
@@ -454,7 +457,7 @@ static struct {
     guint release_control_reject_mask;
     gboolean control_ack_valid;
     guint8 control_ack_sequence;
-    guint8 control_body[10];
+    guint8 control_body[14];
     guint control_body_len;
     guint16 peer_short_channel;
     gboolean control_ack_pending;
@@ -484,6 +487,541 @@ static struct {
 static const guint8 preview_local[10] = V4_FULL_ADDRESS;
 static const guint8 preview_peer[10] = V4_ENTRANCE;
 static guint64 preview_last_generation;
+
+static gboolean
+p139_voice_status(const guint8 *body, guint len)
+{
+    return len == 14u && r35_read_be16(body) == 0x0070u &&
+        body[12] <= 1u && body[13] == 0u;
+}
+
+/* Track the scoped short request independently of call state and RTPC.
+ * The peer's request alone is insufficient to authorize transmission. */
+static gboolean
+p139_receive_short_request(const guint8 *body, guint16 *peer_channel, guint16 video_channel)
+{
+    const guint16 channel = read_le16(body + 8);
+    if (body[3] != 0x02 || body[4] || body[5] || body[6] || body[7])
+        return FALSE;
+    if (body[2] == 0x18 && channel && channel != v4_ctpp_channel_id &&
+        channel != video_channel) {
+        *peer_channel = channel;
+        return TRUE;
+    }
+    if (body[2] == 0x98 && (!channel || channel == *peer_channel)) {
+        /* Zero identifies no channel. Disable the scoped direction only. */
+        *peer_channel = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* One audio RX channel on the existing media owner. Peer RTPC offers are
+ * useful only in the same preview transaction as a matching scoped short OPEN. */
+enum { P139_SAMPLES = 160, P139_FRAME_US = 20000, P139_TX_FRAMES = 3,
+       P139_PEER_OFFERS = 4 };
+static const char p139_hex[] = "0123456789abcdef";
+static gboolean p139_ice_ready;
+typedef enum {
+    AUDIO_IDLE, AUDIO_REQUESTED, AUDIO_OPEN_WRITING, AUDIO_OPEN_WAIT,
+    AUDIO_SHORT_PENDING, AUDIO_SHORT_WRITING, AUDIO_RX, AUDIO_FAILED
+} P139RxStage;
+typedef enum { AUDIO_WRITE_NONE, AUDIO_WRITE_RX_OPEN, AUDIO_WRITE_SHORT,
+               AUDIO_WRITE_REPLY, AUDIO_WRITE_STOP, AUDIO_WRITE_PEER_CLOSE,
+               AUDIO_WRITE_RX_CLOSE } P139Write;
+
+typedef struct {
+    gint64 expires;
+    guint8 data[P139_SAMPLES];
+} P139TxFrame;
+
+static struct {
+    guint64 generation;
+    gboolean attached;
+    P139RxStage stage;
+    guint16 channel, closing_channel;
+    gint64 deadline;
+    gint64 next_rx;
+    guint32 ssrc;
+    guint16 sequence;
+    gboolean received;
+} p139_rx;
+
+static struct {
+    struct {
+        guint16 channel;
+        gboolean replied;
+    } offers[P139_PEER_OFFERS];
+    guint16 channel, writing, close_reply;
+    gboolean short_revoked;
+    guint revision;
+    guint16 sequence;
+    guint32 timestamp, ssrc;
+    gint64 next_tx;
+    P139TxFrame frames[P139_TX_FRAMES];
+    guint head, count;
+} p139_tx;
+
+static P139Write p139_write;
+static guint8 p139_rx_channels[0x8000 / 8];
+
+static gboolean
+p139_rx_close_pending(gboolean attached, guint64 generation)
+{
+    return p139_rx.generation == generation && p139_rx.attached == attached &&
+        (p139_rx.channel || p139_rx.closing_channel);
+}
+
+static gboolean
+p139_media_current(gboolean attached, guint64 generation)
+{
+    if (!p139_ice_ready || !p128_control_open || !pseudotcp_open ||
+        pseudotcp_graceful_stop_started)
+        return FALSE;
+    if (attached)
+        return generation && generation == p128_attached_generation &&
+            generation == g_r35_session.call_generation &&
+            !p128_attached_stopping && !p128_call_ambiguous &&
+            p134_current.exit_phase == P136_EXIT_NONE &&
+            r42_media_stage == R42_MEDIA_ACTIVE &&
+            g_get_monotonic_time() < p128_attached_deadline;
+    return generation == preview.generation && preview.stage == PREVIEW_ACTIVE &&
+        !preview.stop_requested && g_get_monotonic_time() < preview.hard_deadline;
+}
+
+static void
+p139_report_rx_state(gboolean attached, guint64 generation, P139RxStage stage)
+{
+    printf("P139_AUDIO_STATE=%c%llu %s\n", attached ? 'a' : 'p',
+        (unsigned long long)generation, stage == AUDIO_RX ? "ready" : "unavailable");
+    fflush(stdout);
+}
+
+static void
+p139_rx_state(P139RxStage stage)
+{
+    p139_rx.stage = stage;
+    p139_report_rx_state(p139_rx.attached, p139_rx.generation, stage);
+}
+
+static void
+p139_tx_binding(guint16 channel)
+{
+    if (p139_tx.channel == channel)
+        return;
+    p139_tx.channel = channel;
+    ++p139_tx.revision;
+    p139_tx.count = 0;
+    p139_tx.next_tx = 0;
+    if (channel) {
+        p139_tx.sequence = (guint16)g_random_int();
+        p139_tx.timestamp = g_random_int();
+        p139_tx.ssrc = g_random_int();
+    }
+    printf("P139_AUDIO_TX=p%llu %u %u\n", (unsigned long long)preview.generation,
+        p139_tx.revision, channel != 0);
+    fflush(stdout);
+}
+
+static void
+p139_peer_stop(void)
+{
+    p139_tx_binding(0);
+    p139_tx.short_revoked = TRUE;
+    p139_tx.writing = 0;
+    memset(p139_tx.offers, 0, sizeof(p139_tx.offers));
+}
+
+static void
+p139_audio_ice_state(NiceComponentState state)
+{
+    p139_ice_ready = state == NICE_COMPONENT_STATE_READY ||
+        state == NICE_COMPONENT_STATE_CONNECTED;
+    if (!p139_ice_ready) {
+        p139_peer_stop();
+        if (p139_rx.stage != AUDIO_IDLE && p139_rx.stage != AUDIO_FAILED)
+            p139_rx_state(AUDIO_FAILED);
+    }
+}
+
+static void
+p139_short_changed(guint16 previous)
+{
+    if (previous == preview.peer_short_channel)
+        return;
+    p139_tx_binding(0);
+    if (p139_tx.writing == previous)
+        p139_tx.writing = 0;
+    for (guint i = 0; i < P139_PEER_OFFERS; ++i) {
+        if (!preview.peer_short_channel || p139_tx.offers[i].channel == previous)
+            p139_tx.offers[i].channel = 0;
+    }
+}
+
+static gboolean
+p139_audio_control(guint32 request_id, const guint8 *body, guint len)
+{
+    guint16 word;
+    if (request_id != 0)
+        return FALSE;
+    if (p139_rx.closing_channel &&
+        p12_parse_control_response(body, len, 4, p139_rx.closing_channel, FALSE, NULL, &word)) {
+        if (p139_write != AUDIO_WRITE_RX_CLOSE && word == 0) {
+            p139_rx.closing_channel = 0;
+            if (p139_rx.attached)
+                p128_attached_terminal();
+            else
+                preview_try_terminal();
+        }
+        return TRUE;
+    }
+    if (p139_rx.stage == AUDIO_OPEN_WAIT &&
+        p12_parse_control_response(body, len, 2, p139_rx.channel, FALSE, NULL, &word)) {
+        if (word) {
+            p139_rx.channel = 0;
+            p139_rx_state(AUDIO_FAILED);
+        } else {
+            p139_rx.stage = AUDIO_SHORT_PENDING;
+        }
+        return TRUE;
+    }
+    /* PseudoTCP delivers P12 records in order. The current scoped peer
+     * capabilities are the barrier for observing a fresh unscoped RTPC
+     * OPEN. An offer still needs the current scoped short OPEN and a
+     * flushed response, in either order, before it can authorize TX. */
+    if (!p139_ice_ready || !preview.peer_caps_seen || preview.stop_requested ||
+        preview.stage < PREVIEW_PEER_CAPS || preview.stage > PREVIEW_ACTIVE ||
+        len < 10)
+        return FALSE;
+
+    guint16 magic = read_le16(body);
+    guint16 opcode = read_le16(body + 2);
+    if (len == 10 && magic == 0x01efu && opcode == 3 && read_le32(body + 4) == 2) {
+        guint16 channel = read_le16(body + 8);
+        if (!channel)
+            return FALSE;
+        gboolean matched = channel == preview.peer_short_channel;
+        if (matched) {
+            preview.peer_short_channel = 0;
+            p139_short_changed(channel);
+        }
+        for (guint i = 0; i < P139_PEER_OFFERS; ++i) {
+            if (p139_tx.offers[i].channel == channel) {
+                matched = TRUE;
+                p139_tx.offers[i].channel = 0;
+            }
+        }
+        if (p139_tx.writing == channel)
+            p139_tx.writing = 0;
+        if (matched)
+            p139_tx.close_reply = channel;
+        return matched;
+    }
+    if (len != 15 || magic != 0xabcdu || opcode != 1 || read_le32(body + 4) != 7 ||
+        memcmp(body + 8, "RTPC", 4) || body[14] != 1)
+        return FALSE;
+    guint16 channel = read_le16(body + 12);
+    if (!channel || channel == preview.channel || channel == p139_rx.channel ||
+        channel == p139_rx.closing_channel || channel == v4_ctpp_channel_id ||
+        channel == p139_tx.channel)
+        return TRUE;
+    guint free_slot = P139_PEER_OFFERS;
+    for (guint i = 0; i < P139_PEER_OFFERS; ++i) {
+        if (p139_tx.offers[i].channel == channel)
+            return TRUE;
+        if (!p139_tx.offers[i].channel && free_slot == P139_PEER_OFFERS)
+            free_slot = i;
+    }
+    if (free_slot < P139_PEER_OFFERS) {
+        p139_tx.offers[free_slot].channel = channel;
+        p139_tx.offers[free_slot].replied = FALSE;
+    }
+    return TRUE;
+}
+
+static void
+p139_audio_tx_completed(void)
+{
+    switch (p139_write) {
+    case AUDIO_WRITE_RX_OPEN:
+        if (p139_rx.stage == AUDIO_OPEN_WRITING)
+            p139_rx.stage = AUDIO_OPEN_WAIT;
+        break;
+    case AUDIO_WRITE_SHORT:
+    case AUDIO_WRITE_STOP:
+        if (p139_rx.attached && p139_rx.generation == g_r35_session.call_generation) {
+            g_r35_session.call_sequence = (guint8)(g_r35_session.call_sequence + 1u);
+            if (p128_attached_stopping)
+                p128_attached_sequence = g_r35_session.call_sequence;
+        } else if (!p139_rx.attached && p139_rx.generation == preview.generation) {
+            ++preview.sequence;
+        }
+        if (p139_rx.stage == AUDIO_SHORT_WRITING)
+            p139_rx_state(AUDIO_RX);
+        break;
+    case AUDIO_WRITE_REPLY:
+        for (guint i = 0; i < P139_PEER_OFFERS; ++i) {
+            if (p139_tx.writing && p139_tx.offers[i].channel == p139_tx.writing) {
+                p139_tx.offers[i].replied = TRUE;
+                break;
+            }
+        }
+        p139_tx.writing = 0;
+        break;
+    default:
+        break;
+    }
+    p139_write = AUDIO_WRITE_NONE;
+}
+
+static gboolean
+p139_queue(guint16 channel, const guint8 *body, guint len, P139Write kind)
+{
+    if (!p12_queue_vip_frame(channel, body, len, P12_TX_P139_AUDIO))
+        return FALSE;
+    p139_write = kind;
+    return p12_flush_tx();
+}
+
+/* P139 short MEDIAREQ bodies are 10 bytes; r45_build_packet only carries
+ * 8-byte capabilities, so audio short frames need the padded CTPP layout. */
+static gboolean
+p139_build_packet(guint8 *out, unsigned *out_len, guint8 flags,
+    guint16 connection, guint8 sequence, guint8 ack,
+    const guint8 *inner, unsigned inner_len,
+    const guint8 *source, const guint8 *dest)
+{
+    unsigned padded = (inner_len + 3u) & ~3u;
+    unsigned trailer = 8u + padded;
+    unsigned length = trailer + 4u + 20u;
+    if (inner_len > 26u || length > R35_CALL_BOUND_PACKET_LEN)
+        return FALSE;
+    memset(out, 0, length);
+    out[0] = flags;
+    out[1] = R35_CTP_VERSION;
+    r35_write_be16(out + 2, connection);
+    out[4] = sequence;
+    out[5] = ack;
+    r35_write_be16(out + 6, (guint16)inner_len);
+    memcpy(out + 8, inner, inner_len);
+    memset(out + trailer, 0xff, 4);
+    memcpy(out + trailer + 4, source, R35_CTP_LOGADDR_LEN);
+    memcpy(out + trailer + 14, dest, R35_CTP_LOGADDR_LEN);
+    *out_len = length;
+    return TRUE;
+}
+
+static void
+p139_audio_drive(gint64 now)
+{
+    gboolean rx_current = p139_media_current(p139_rx.attached, p139_rx.generation);
+    if (!p139_media_current(FALSE, preview.generation))
+        p139_tx.count = 0;
+    if (p12_tx_pending || !pseudotcp_open || pseudotcp_graceful_stop_started ||
+        p12_stage != P12_STAGE_V4_LISTEN_RING)
+        return;
+    if (!rx_current && p139_rx.stage == AUDIO_RX) {
+        p139_rx_state(AUDIO_FAILED);
+        gboolean scoped = p139_rx.attached
+            ? p139_rx.generation == g_r35_session.call_generation &&
+              p139_rx.generation == p128_attached_generation &&
+              !p134_current.release_seen && p134_current.exit_phase < P136_EXIT_WRITING
+            : p139_rx.generation == preview.generation &&
+              !preview.released && preview.stage == PREVIEW_ACTIVE;
+        if (scoped && p139_ice_ready) {
+            guint8 body[10] = {0, 0x11, 0x98, 2}, packet[R35_CALL_BOUND_PACKET_LEN];
+            unsigned length;
+            write_le16(body + 8, p139_rx.channel);
+            if (p139_build_packet(packet, &length, R35_CTP_FLAG_DATA,
+                    p139_rx.attached ? g_r35_session.call_ctp_connection : preview.connection,
+                    p139_rx.attached ? g_r35_session.call_sequence : preview.sequence,
+                    p139_rx.attached ? g_r35_session.call_ack : preview.ack, body, sizeof(body),
+                    p139_rx.attached ? g_r35_session.source_logical : preview_local,
+                    p139_rx.attached ? g_r35_session.dest_logical : preview_peer))
+                (void)p139_queue(v4_ctpp_channel_id, packet, length, AUDIO_WRITE_STOP);
+            return;
+        }
+    }
+    if (p139_rx.channel && (!rx_current || p139_rx.stage == AUDIO_FAILED ||
+        (p139_rx.stage != AUDIO_RX && now >= p139_rx.deadline))) {
+        guint16 channel = p139_rx.channel;
+        p139_rx.channel = 0;
+        p139_rx.closing_channel = channel;
+        p139_rx_state(AUDIO_FAILED);
+        p139_write = AUDIO_WRITE_RX_CLOSE;
+        if (!p12_queue_close_channel(channel, P12_TX_P139_AUDIO))
+            p139_write = AUDIO_WRITE_NONE;
+        return;
+    }
+    if (p139_rx.stage == AUDIO_REQUESTED && now >= p139_rx.deadline)
+        p139_rx_state(AUDIO_FAILED);
+    if (rx_current && p139_rx.stage == AUDIO_REQUESTED) {
+        guint8 body[15] = {0xcd, 0xab, 1, 0, 7, 0, 0, 0, 'R', 'T', 'P', 'C'};
+        p139_rx.channel = p128_allocate_channel();
+        if (p139_rx.channel == preview.peer_short_channel)
+            p139_rx.channel = p128_allocate_channel();
+        if (p139_rx.channel)
+            p139_rx_channels[p139_rx.channel / 8] |= 1u << (p139_rx.channel % 8);
+        write_le16(body + 12, p139_rx.channel);
+        body[14] = 1;
+        p139_rx.stage = AUDIO_OPEN_WRITING;
+        if (!p139_rx.channel ||
+            !p139_queue(0, body, sizeof(body), AUDIO_WRITE_RX_OPEN))
+            p139_rx_state(AUDIO_FAILED);
+        return;
+    }
+    if (rx_current && p139_rx.stage == AUDIO_SHORT_PENDING &&
+        (p139_rx.attached
+            ? !p128_attached_refresh_deadline && !p134_current.pending_count &&
+              !p134_current.empty_pending && v4_door_stage == V4_DOOR_IDLE
+            : !preview.refresh_pending && !preview.control_ack_pending &&
+              !preview.empty_data_ack_pending)) {
+        guint8 body[10] = {0, 0x11, 0x18, 2}, packet[R35_CALL_BOUND_PACKET_LEN];
+        unsigned length;
+        write_le16(body + 8, p139_rx.channel);
+        p139_rx.stage = AUDIO_SHORT_WRITING;
+        if (!p139_build_packet(packet, &length, R35_CTP_FLAG_DATA,
+                p139_rx.attached ? g_r35_session.call_ctp_connection : preview.connection,
+                p139_rx.attached ? g_r35_session.call_sequence : preview.sequence,
+                p139_rx.attached ? g_r35_session.call_ack : preview.ack, body, sizeof(body),
+                p139_rx.attached ? g_r35_session.source_logical : preview_local,
+                p139_rx.attached ? g_r35_session.dest_logical : preview_peer) ||
+            !p139_queue(v4_ctpp_channel_id, packet, length, AUDIO_WRITE_SHORT))
+            p139_rx_state(AUDIO_FAILED);
+        return;
+    }
+    if (!p139_ice_ready || preview.stop_requested || !preview.peer_caps_seen ||
+        preview.stage < PREVIEW_PEER_CAPS || preview.stage > PREVIEW_ACTIVE ||
+        preview.control_ack_pending || preview.empty_data_ack_pending)
+        return;
+    if (p139_tx.close_reply) {
+        guint8 reply[12] = {0xef, 1, 4, 0, 4, 0, 0, 0};
+        write_le16(reply + 8, p139_tx.close_reply);
+        p139_tx.close_reply = 0;
+        (void)p139_queue(0, reply, sizeof(reply), AUDIO_WRITE_PEER_CLOSE);
+        return;
+    }
+    for (guint i = 0; i < P139_PEER_OFFERS; ++i) {
+        guint16 channel = p139_tx.offers[i].channel;
+        if (!channel || channel == preview.channel || channel == p139_rx.channel ||
+            channel == p139_rx.closing_channel)
+            continue;
+        if (p139_tx.offers[i].replied) {
+            if (!p139_tx.short_revoked && channel == preview.peer_short_channel &&
+                channel != p139_tx.channel) {
+                p139_tx_binding(channel);
+                p139_tx.offers[i].channel = 0;
+            }
+            continue;
+        }
+        if (channel == p139_tx.channel) {
+            p139_tx.offers[i].channel = 0;
+            continue;
+        }
+        guint8 reply[12] = {0xcd, 0xab, 2, 0, 4, 0, 0, 0};
+        write_le16(reply + 8, channel);
+        p139_tx.writing = channel;
+        if (!p139_queue(0, reply, sizeof(reply), AUDIO_WRITE_REPLY))
+            p139_tx.offers[i].channel = 0;
+        return;
+    }
+}
+
+static void
+p139_pop_tx_frame(void)
+{
+    p139_tx.head = (p139_tx.head + 1) % P139_TX_FRAMES;
+    --p139_tx.count;
+}
+
+static void
+p139_send_audio(gint64 now)
+{
+    if (!p139_media_current(FALSE, preview.generation)) {
+        p139_tx.count = 0;
+        return;
+    }
+    while (p139_tx.count && now >= p139_tx.frames[p139_tx.head].expires)
+        p139_pop_tx_frame();
+    if (!p139_tx.count || now < p139_tx.next_tx)
+        return;
+
+    guint8 packet[20 + P139_SAMPLES] = {0, 6};
+    write_le16(packet + 2, 12 + P139_SAMPLES);
+    write_le16(packet + 4, p139_tx.channel);
+    packet[8] = 0x80;
+    packet[9] = 8;
+    r35_write_be16(packet + 10, p139_tx.sequence);
+    guint32 timestamp = htonl(p139_tx.timestamp), ssrc = htonl(p139_tx.ssrc);
+    memcpy(packet + 12, &timestamp, sizeof(timestamp));
+    memcpy(packet + 16, &ssrc, sizeof(ssrc));
+    memcpy(packet + 20, p139_tx.frames[p139_tx.head].data, P139_SAMPLES);
+    p139_pop_tx_frame();
+    /* Keep the 20 ms phase despite polling jitter. After a longer gap,
+     * start a new phase, and always leave spacing before the next packet. */
+    if (!p139_tx.next_tx || now - p139_tx.next_tx >= P139_FRAME_US)
+        p139_tx.next_tx = now;
+    else if (now - p139_tx.next_tx > P139_FRAME_US / 2)
+        p139_tx.next_tx = now - P139_FRAME_US / 2;
+    p139_tx.next_tx += P139_FRAME_US;
+    /* The selected ICE component owns datagram egress. This is the only
+     * media wrapper; the PseudoTCP writer is reserved for VIP control. */
+    if (nice_agent_send(agent, stream_id, 1, sizeof(packet), (const gchar *)packet) !=
+            (gint)sizeof(packet)) {
+        p139_tx_binding(0);
+        return;
+    }
+    ++p139_tx.sequence;
+    p139_tx.timestamp += P139_SAMPLES;
+}
+
+static gboolean
+p139_receive_audio(const guint8 *packet, guint len)
+{
+    if (len < 20u || read_le16(packet + 2) + 8u != len ||
+        (packet[8] & 0xc0u) != 0x80u || (packet[9] & 0x7fu) != 8u)
+        return FALSE;
+    guint16 channel = read_le16(packet + 4);
+    gboolean allocated = channel < 0x8000u &&
+        (p139_rx_channels[channel / 8] & (1u << (channel % 8)));
+    if (!allocated && !p139_rx_close_pending(p139_rx.attached, p139_rx.generation) &&
+        !p139_media_current(p139_rx.attached, p139_rx.generation))
+        return FALSE;
+    /* Negotiated conversation audio is separate from legacy loopback outputs. */
+    if (len != 20 + P139_SAMPLES || packet[0] != 0 || packet[1] != 6 ||
+        packet[6] || packet[7] || packet[8] != 0x80 ||
+        p139_rx.stage != AUDIO_RX || channel != p139_rx.channel ||
+        !p139_media_current(p139_rx.attached, p139_rx.generation))
+        return TRUE;
+    gint64 now = g_get_monotonic_time();
+    if (now < p139_rx.next_rx)
+        return TRUE;
+    guint32 ssrc;
+    memcpy(&ssrc, packet + 16, sizeof(ssrc));
+    guint16 sequence = r35_read_be16(packet + 10);
+    guint16 delta = sequence - p139_rx.sequence;
+    if (p139_rx.received && (p139_rx.ssrc != ssrc || !delta || delta >= 0x8000u))
+        return TRUE;
+    p139_rx.received = TRUE;
+    p139_rx.ssrc = ssrc;
+    p139_rx.sequence = sequence;
+    p139_rx.next_rx = now + P139_FRAME_US / 2;
+    struct pollfd output = { .fd = STDOUT_FILENO, .events = POLLOUT };
+    if (poll(&output, 1, 0) <= 0 || !(output.revents & POLLOUT))
+        return TRUE;
+    char line[384];
+    int prefix = snprintf(line, sizeof(line), "P139_AUDIO_RX=%c%llu ",
+        p139_rx.attached ? 'a' : 'p', (unsigned long long)p139_rx.generation);
+    for (guint i = 0; i < P139_SAMPLES; ++i) {
+        guint8 value = packet[20 + i];
+        line[prefix + 2 * i] = p139_hex[value >> 4];
+        line[prefix + 2 * i + 1] = p139_hex[value & 15];
+    }
+    line[prefix + P139_SAMPLES * 2] = '\n';
+    /* This fixed record fits within PIPE_BUF and stdout has a single writer. */
+    (void)write(STDOUT_FILENO, line, prefix + P139_SAMPLES * 2 + 1);
+    return TRUE;
+}
 
 static void
 preview_report(const char *state, guint64 generation)
@@ -569,6 +1107,7 @@ preview_uncertain(const char *failure)
     p128_preview_rtp = FALSE;
     preview_report_release_wait();
     preview_report_refresh();
+    p139_tx_binding(0);
     preview.stage = PREVIEW_UNCERTAIN;
     preview_report("uncertain", preview.generation);
 }
@@ -683,6 +1222,7 @@ preview_stop(const char *cause)
     if (!preview.terminal_cause)
         preview_note_terminal(cause, "NONE", "NONE", "NONE");
     preview.stop_requested = TRUE;
+    p139_tx_binding(0);
     preview.refresh_pending_at_stop = preview.refresh_pending;
     preview.refresh_pending = FALSE;
     preview.deadline = g_get_monotonic_time() +
@@ -691,8 +1231,6 @@ preview_stop(const char *cause)
     p128_preview_rtp = FALSE;
     preview_report("stopping", preview.generation);
 }
-
-static void preview_try_terminal(void);
 
 static void
 preview_tx_completed(void)
@@ -757,6 +1295,7 @@ preview_try_terminal(void)
     if (preview.stage != PREVIEW_TERMINAL || p12_tx_pending ||
         preview.control_ack_pending || preview.empty_data_ack_pending ||
         preview.peer_release_pending || !preview.released ||
+        p139_rx_close_pending(FALSE, preview.generation) ||
         (preview.channel && !preview.close_confirmed))
         return;
     if (!p128_release_reservation()) {
@@ -814,11 +1353,17 @@ preview_note_local_caps_ack(const R35CtpEnvelopeView *view)
 static gboolean
 preview_receive_control(const R35CtpEnvelopeView *view)
 {
-    if (view->flags != R35_CTP_FLAG_DATA || !preview.peer_caps_seen)
+    if (!preview.peer_caps_seen)
         return FALSE;
 
     const guint8 *body = view->inner_body;
     guint len = view->inner_len;
+    gboolean short_request = len == 10 && r35_read_be16(body) == 0x0011u;
+    /* A final short media STOP can carry FIN. It revokes audio only. */
+    if (view->flags != R35_CTP_FLAG_DATA &&
+        !(view->flags == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN) &&
+          short_request && body[2] == 0x98))
+        return FALSE;
     if (len == 0) {
         if (view->sequence != preview.ack)
             return TRUE;
@@ -832,8 +1377,7 @@ preview_receive_control(const R35CtpEnvelopeView *view)
         return TRUE;
     }
     gboolean connect = len == 2 && r35_read_be16(body) == 0x000cu;
-    gboolean short_request = len == 10 && r35_read_be16(body) == 0x0011u;
-    if (!connect && !short_request)
+    if (!connect && !short_request && !p139_voice_status(body, len))
         return FALSE;
 
     preview.control_ack_seen++;
@@ -845,14 +1389,22 @@ preview_receive_control(const R35CtpEnvelopeView *view)
         if (view->sequence != preview.ack)
             goto reject;
         if (short_request) {
+            guint16 previous = preview.peer_short_channel;
             guint16 channel = read_le16(body + 8);
-            if (!channel || channel == preview.channel || channel == v4_ctpp_channel_id ||
-                (body[2] != 0x18 && body[2] != 0x98) ||
-                (body[2] == 0x98 && channel != preview.peer_short_channel) ||
-                (preview.peer_short_channel && channel != preview.peer_short_channel))
+            if (body[2] == 0x18 && channel &&
+                (channel == p139_rx.channel || channel == p139_rx.closing_channel))
                 goto reject;
-            /* Track peer signaling on this transaction. No microphone or media TX. */
-            preview.peer_short_channel = body[2] == 0x18 ? channel : 0;
+            gboolean valid = p139_receive_short_request(body, &preview.peer_short_channel,
+                preview.channel);
+            if (body[2] == 0x98 && body[3] == 2 && !read_le32(body + 4)) {
+                /* A scoped but conflicting STOP also revokes the TX gate. */
+                p139_peer_stop();
+            }
+            if (!valid)
+                goto reject;
+            if (body[2] == 0x18)
+                p139_tx.short_revoked = !p139_ice_ready;
+            p139_short_changed(previous);
         }
         preview.ack = (guint8)(view->sequence + 1u);
         preview.control_ack_valid = TRUE;
@@ -947,8 +1499,6 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
     }
 
     gboolean peer_release =
-        (view.flags == R35_CTP_FLAG_DATA && view.inner_len == 14u &&
-         r35_read_be16(view.inner_body) == 0x0070u && view.inner_body[12] == 1u) ||
         ((view.flags == R35_CTP_FLAG_DATA || view.flags == R37_CTP_FLAG_FIN ||
           view.flags == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN)) &&
          view.inner_len >= 2u && r35_read_be16(view.inner_body) == R37_OP_RELEASE);
@@ -976,13 +1526,11 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
         preview.ack = (guint8)(view.sequence + 1u);
         preview.released = TRUE;
         preview.peer_release_pending = TRUE;
-        gboolean legacy = opcode != R37_OP_RELEASE;
-        const char *shape = legacy ? "SCOPED_LEGACY" :
-            view.flags == R35_CTP_FLAG_DATA ? "SCOPED_DATA" :
+        const char *shape = view.flags == R35_CTP_FLAG_DATA ? "SCOPED_DATA" :
             view.flags == R37_CTP_FLAG_FIN ? "SCOPED_FIN" : "SCOPED_DATA_FIN";
-        const char *length = legacy ? "LEGACY_14" :
-            view.inner_len == 2 ? "TWO" : view.inner_len == 3 ? "THREE" : "LONG";
-        const char *reason = legacy ? "LEGACY_SHAPE" : view.inner_len == 2 ? "ABSENT" :
+        const char *length = view.inner_len == 2 ? "TWO" :
+            view.inner_len == 3 ? "THREE" : "LONG";
+        const char *reason = view.inner_len == 2 ? "ABSENT" :
             view.inner_len > 3 ? "EXTENDED" : view.inner_body[2] == 0 ? "ZERO" : "OTHER";
         if (first_peer_release)
             preview_note_terminal("PEER_RELEASE", shape, length, reason);
@@ -1175,6 +1723,7 @@ preview_open(guint64 generation)
         return;
     }
 
+    memset(&p139_tx, 0, sizeof(p139_tx));
     memset(&preview, 0, sizeof(preview));
     p128_preview_first_rtp = FALSE;
     preview.generation = generation;
@@ -1207,6 +1756,10 @@ p128_attached_stop(guint64 generation)
      * when a new CALL_INIT replaces the current signaling context. */
     if (p12_tx_pending && p12_tx_kind == P12_TX_R67_ATTACHED_REFRESH)
         p128_attached_sequence = g_r67_attached_refresh_sequence_after;
+    if (p12_tx_pending && p12_tx_kind == P12_TX_P139_AUDIO &&
+        p139_rx.attached && p139_rx.generation == generation &&
+        (p139_write == AUDIO_WRITE_SHORT || p139_write == AUDIO_WRITE_STOP))
+        p128_attached_sequence = (guint8)(g_r35_session.call_sequence + 1u);
     if (p12_tx_pending && p12_tx_kind == P12_TX_CALL_TIME_DOOR &&
         g_r66_call_time_door_generation == generation)
         p128_attached_sequence = g_r66_call_time_door_sequence_after;
@@ -1684,6 +2237,7 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
          view.flags == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN));
     gboolean connect = view.flags == R35_CTP_FLAG_DATA && n == 2u && op == 0x000cu;
     gboolean short_req = view.flags == R35_CTP_FLAG_DATA && n == 10u && op == 0x0011u;
+    gboolean voice_status = view.flags == R35_CTP_FLAG_DATA && p139_voice_status(inner, n);
     if (attached_candidate) {
         if (release) {
             p137_count(&p137_release_diag.shape);
@@ -1695,7 +2249,7 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
     }
     if (p136_local_release_confirmed(rx->generation) && !release)
         return TRUE;
-    if (!release && !connect && !short_req && !caps)
+    if (!release && !connect && !short_req && !caps && !voice_status)
         return op == R37_OP_RELEASE; /* malformed RELEASE cannot fall through */
 
     gboolean duplicate = rx->last_valid && view.sequence == rx->last_sequence &&
@@ -1718,14 +2272,10 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
     if (attached_candidate)
         p137_count(&p137_release_diag.window);
     if (short_req) {
-        guint16 channel = read_le16(inner + 8);
-        if (!channel || channel == v4_ctpp_channel_id ||
-            (p128_attached_generation == rx->generation && channel == p128_attached_channel) ||
-            (inner[2] != 0x18 && inner[2] != 0x98) ||
-            (inner[2] == 0x98 && channel != rx->short_channel) ||
-            (rx->short_channel && channel != rx->short_channel))
+        guint16 video_channel = rx->generation == p128_attached_generation
+            ? p128_attached_channel : 0;
+        if (!p139_receive_short_request(inner, &rx->short_channel, video_channel))
             return TRUE;
-        rx->short_channel = inner[2] == 0x18 ? channel : 0;
     }
 
     ++rx->cursor;
@@ -1779,8 +2329,77 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
 }
 
 static void
+p139_audio_command(const char *line)
+{
+    char operation, kind;
+    unsigned long long parsed_generation;
+    int offset = 0;
+    if (sscanf(line, "audio %c %c%llu%n", &operation, &kind,
+            &parsed_generation, &offset) != 3 || !offset ||
+        (kind != 'a' && kind != 'p'))
+        return;
+    guint64 generation = parsed_generation;
+    gboolean attached = kind == 'a';
+    const char *args = line + offset;
+    if (!p139_media_current(attached, generation)) {
+        if (operation == 'r' && !*args && generation &&
+            generation == (attached ? p128_attached_generation : preview.generation))
+            p139_report_rx_state(attached, generation, AUDIO_FAILED);
+        return;
+    }
+    if (operation == 'r' && !*args) {
+        if (p139_rx.generation == generation && p139_rx.attached == attached) {
+            if (p139_rx.stage == AUDIO_RX || p139_rx.stage == AUDIO_FAILED)
+                p139_rx_state(p139_rx.stage);
+        } else if (!p139_rx.channel && !p139_rx.closing_channel) {
+            memset(&p139_rx, 0, sizeof(p139_rx));
+            p139_rx.generation = generation;
+            p139_rx.attached = attached;
+            p139_rx.stage = AUDIO_REQUESTED;
+            p139_rx.deadline = g_get_monotonic_time() +
+                P12_STEP_TIMEOUT_SECONDS * (gint64)G_USEC_PER_SEC;
+        }
+        return;
+    }
+    if (attached)
+        return; /* No authoritative incoming Answer evidence is available. */
+    if (operation == 'm' && !*args) {
+        p139_tx.count = 0;
+        return;
+    }
+    unsigned revision;
+    long long expires;
+    offset = 0;
+    if (operation != 't' || !p139_tx.channel ||
+        sscanf(args, " %u %lld %n", &revision, &expires, &offset) != 2 || !offset ||
+        revision != p139_tx.revision || strlen(args + offset) != P139_SAMPLES * 2)
+        return;
+    gint64 now = g_get_monotonic_time();
+    if (expires <= now || expires > now + 80000)
+        return;
+    const char *data = args + offset;
+    P139TxFrame frame = {.expires = expires};
+    for (guint i = 0; i < P139_SAMPLES; ++i) {
+        const char *high = strchr(p139_hex, data[2 * i]);
+        const char *low = strchr(p139_hex, data[2 * i + 1]);
+        if (!high || !low)
+            return;
+        frame.data[i] = (guint8)(((high - p139_hex) << 4) | (low - p139_hex));
+    }
+    if (p139_tx.count == P139_TX_FRAMES)
+        p139_pop_tx_frame();
+    guint tail = (p139_tx.head + p139_tx.count) % P139_TX_FRAMES;
+    p139_tx.frames[tail] = frame;
+    ++p139_tx.count;
+}
+
+static void
 p128_command(const char *line)
 {
+    if (g_str_has_prefix(line, "audio ")) {
+        p139_audio_command(line);
+        return;
+    }
     const char *separator = strchr(line, ' ');
     if (!separator || separator[1] < '1' || separator[1] > '9')
         return;
@@ -1808,11 +2427,11 @@ p128_command(const char *line)
 static void
 p128_read_commands(void)
 {
-    static char line[64];
+    static char line[400];
     static guint length;
     if (!p128_control_open)
         return;
-    char bytes[128];
+    char bytes[1600];
     ssize_t count = read(STDIN_FILENO, bytes, sizeof(bytes));
     if (count < 0 && (errno == EAGAIN || errno == EINTR))
         return;
@@ -1850,6 +2469,7 @@ p128_control_init(void)
         p128_control_open = TRUE;
         printf("P128_CONTROL_READY=true\n");
         printf("P136_APP_EXIT_READY=true\n");
+        printf("P139_AUDIO_READY=true\n");
         fflush(stdout);
     }
 }
@@ -1951,7 +2571,9 @@ p128_tick(void)
     p136_exit_drive();
     if (g_r54_tx_state == R54_TX_STATE_MEDIA_TRIGGER_READY && !p128_reserved)
         (void)r54_tx_drive();
+    p139_audio_drive(now);
     p128_drive_attached_stop();
     preview_drive();
+    p139_send_audio(g_get_monotonic_time());
     (void)p136_rotation_poll();
 }
