@@ -313,6 +313,22 @@ For the minimal 12-byte RTP header plus 160-byte frame, inner length is 172 and 
 
 **Verdict:** AUDIO_TRANSPORT_BLOCKED (exact TX wrapper/channel provenance), not AUDIO_TRANSPORT_READY. Historical wrapped C2D PT8 and current RX/control source narrow the gap substantially. Do not enable TX until the remaining mapping is established. Preserve one upstream owner, scoped generation, explicit mic authorization, bounded pacing, fail-closed STOP/cancellation, independent call terminal proof, and no new service. VOICE_STATUS misclassification is a separate implementation defect; no production files changed here. No live operations, Hermes run, native rebuild or runtime tests performed.
 
+### 8.6 P139A follow-up — raw capture TX correlation (2026-12-17)
+
+Offline re-read of nine uploaded classic PCAP/DLT_RAW files, using IPv4 UDP/TCP payload parsing, length-checked wrapped RTP and control signature correlation. No network/device operations. Four preview contexts in three captures provide matching peer RTPC OPEN (type RTPC, trailer 01), opposite-direction successful OPEN response, peer short MEDIAREQ10 OPEN (action 18, flags 02, zero IPv4, LE16 channel), and outgoing PT8 wrapper channel. The OPEN response and MEDIAREQ may interleave; do not impose a universal total order. Control correlation here is packet-local signature inspection, not full TCP/PseudoTCP reassembly or formal CTP cursor validation.
+
+| Capture SHA256 | Transport | Contexts | C2D PT8 packets |
+|---|---|---:|---:|
+| f15bb1922f55237bfaeb570bd288f7023e0196c05e878dfdaa76ad165bbc044a | P2P UDP/PseudoTCP control | 1 | 806 |
+| 40a80adcaa960fc89ec3aeb5747c613f8665eca55a30ffd85213e448417c9bee | P2P UDP/PseudoTCP control | 2 | 319 + 210 |
+| d1b74e9ad5230f4e588fbf09abfc04a1c1bca2f3def5e5a27785ca9b6da8290b | Direct TCP control / UDP media | 1 | 1424 |
+
+All 2759 C2D packets in these four contexts have wrapper bytes 0–1 = 00 06, bytes 2–3 = AC 00 (172 inner bytes), bytes 4–5 = peer-advertised short media channel LE16, bytes 6–7 = 00 00, then RTP v2 minimal header (12 bytes, PT8, marker clear) and 160 PCMA bytes. Each stream has one SSRC and every adjacent TX packet advances sequence by 1 and timestamp by 160 modulo field width, including the December 10.825 s mute gap. No new TX channel on unmute. The reverse audio channel equals the client's own short OPEN channel, not the peer channel. Channel values differ across contexts. Historical P77 extraction reported 1205 RX packets; this narrower structural count finds 1210 RX PT8 datagrams in the August file, not a claim that the historical extractor was wrong.
+
+P2P TX uses the same observed UDP flow as the PseudoTCP control packets (opposite direction for RX); the media datagram itself is not a PseudoTCP segment. Direct capture instead carries control over TCP and the same wrapper over UDP. The capture-derived TX serializer is therefore: 00 06 + LE16(RTP length) + LE16(peer RTPC channel) + 00 00 + RTP. For this profile 180 bytes total. Do not copy captured IDs, RTP seeds, or use length alone for demux. Require generation-scoped peer RTPC OPEN/response and short request binding, explicit mic permission and valid current transport; no TX on ambiguous binding. Peer STOP may carry zero channel in historical teardown (observed August and September); do not generalize current receive-only nonzero-channel rejection to all official STOP forms, or interpret it as call RELEASE.
+
+This supersedes §8.5's unknown wrapper byte/channel mapping for the observed profile: TX_WIRE_FORMAT=CAPTURE_VALIDATED, PEER_CHANNEL_BINDING=CAPTURE_CORRELATED, P2P_DATAGRAM_EGRESS=CAPTURE_VALIDATED. Exact proprietary viper_channel_send internal call chain remains NOT_PROVEN; it is not required to reproduce the observed datagram using the existing native ICE datagram API, but the new helper path must be implemented and qualified offline and physically accepted separately. No production code, runtime tests or live TX performed. AUDIO_TRANSPORT_WIRE_RESEARCH_READY for the observed profile; implementation and physical acceptance remain NOT_RUN. Other uploaded captures were screened for wrapped RTP, not exhaustively decoded. No raw payloads or device identifiers published.
+
 ## 9. Media refresh, lifetime и cutoff
 
 ### 9.1 Старый self-activation P116 R26/R65
