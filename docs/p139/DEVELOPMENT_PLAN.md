@@ -1,14 +1,14 @@
 # P139 — план реализации и приёмки
 
-[Требования](REQUIREMENTS.md) · [Архитектура](ARCHITECTURE.md) · [#399](https://github.com/alexsudakov/comelit/issues/399). Статус: proposed, no dispatch. База 03f819142f17cae877a50128211f0ae7b16c772f. P139A research merged #404; no runtime qualification. #402 direct/static evidence remains separate, reconcile documentation before relying on it; #403 superseded by #404, no duplicate merge. Preserve #401 historical archive. Existing B48 physical baseline is limited to tested scope; not proof of new audio/call functionality.
+[Требования](REQUIREMENTS.md) · [Архитектура](ARCHITECTURE.md) · [#399](https://github.com/alexsudakov/comelit/issues/399). Статус: owner-approved 2026-12-17, no dispatch. База 03f819142f17cae877a50128211f0ae7b16c772f. P139A research merged #404; no runtime qualification. #402 direct/static evidence remains separate, reconcile documentation before relying on it; #403 superseded by #404, no duplicate merge. Preserve #401 historical archive. Existing B48 physical baseline is limited to tested scope; not proof of new audio/call functionality.
 
 ## Этапы результата (не предписанные Hermes роли или карточки)
 | Этап | Результат | Gate |
 |---|---|---|
 | P139A | Wire research for observed profile | #404 merged; reproduce critical correlation in offline implementation evidence |
 | P139B | Native/HA audio RX/TX on existing owner, VOICE_STATUS fix, scoped channel negotiation, bounded IPC and mic gate | compiled generated native harness + backend tests, exact build provenance, qualified candidate; no live TX |
-| P139C | Shared HA Card/Mini App full duplex preview, playback and mic UI, permission and failure handling | actual browser suites + backend integration tests, no automatic mic activation |
-| P139D | Incoming Answer/Hangup, authoritative call state and compatible automation, attached full duplex | incoming evidence sufficient for wire operations; owner decisions R7/R9; offline call lifecycle tests |
+| P139C | Shared HA Card/Mini App full duplex preview, playback and mic UI, permission and failure handling, red phone-off icon replacing Mini App «Закрыть» with unchanged explicit app_exit semantics | actual browser suites + backend integration tests, no automatic mic activation |
+| P139D | Incoming Answer/Hangup, authoritative call state and compatible automation, attached full duplex | incoming evidence sufficient for wire operations; approved R7/R9; offline call lifecycle tests |
 | P139E | Integrated physical acceptance and HACS release | exact candidate, separate owner authorization for deployment and each bounded live scenario; release only after acceptance |
 
 B/C may be one coherent CHANGE if economical; D separate outcome due to call semantics and evidence. Do not pre-create downstream cards or require Architect for every local fix. No active TX until binding and permissions qualified. If incoming evidence insufficient, report exact gap and propose minimal separately authorized capture (Answer/mute/unmute/Hangup in one incoming call where feasible), no speculative wire actions. P137 VIP token, P138 gate, #356 unrelated attached issue remain outside scope unless direct regression.
@@ -20,8 +20,8 @@ B/C may be one coherent CHANGE if economical; D separate outcome due to call sem
 | A2 | Peer/local channel direction, interleaved RTPC/MEDIAREQ, duplicate/replacement OPEN, STOP including zero-channel ambiguity, stale generation and cross-call packets; no TX before binding and explicit authorization |
 | A3 | VOICE_STATUS 0/1 never terminal, genuine scoped RELEASE and ACK still terminal; malformed/foreign/duplicate control, crossing release and cancellation |
 | A4 | Full-duplex RX/TX, mute gap preserves valid RTP state, bounded queues, no stale audio after revoke, auth expiry, permission loss, peer STOP, owner replacement, network loss/reconnect/reload; second mic client rejected |
-| A5 | Real browser tests for both hosts, permission denied/unavailable, user gesture/playback, capture cleanup, background, tab switch, stale WSS, audio error with video preserved, no preload/upstream duplication |
-| A6 | Answer/Hangup one-shot, correct native scope, early/late/foreign/duplicate ACK, partial flush, peer release crossing, unknown outcome no retry, state never synthesized; ringing deadline and answered policy tested |
+| A5 | Real browser tests for both hosts, permission denied/unavailable, user gesture/playback, capture cleanup, background, tab switch, stale WSS, audio error with video preserved, no preload/upstream duplication; red phone-off icon accessible name and unchanged explicit app_exit handler/authority |
+| A6 | Answer/Hangup one-shot, correct native scope, early/late/foreign/duplicate ACK, partial flush, peer release crossing, unknown outcome no retry, state never synthesized; ringing deadline, confirmed Answer cancels unattended deadline, 600 s answered cap one-shot scoped Hangup without synthetic idle tested |
 | A7 | Existing Ring dedup, handoff, recording/snapshot, Telegram, ordinary viewer close vs explicit exit, 600/60/100/120/3300/660 limits, reservation proof and P135 recovery, Door/Gate one-shot, surveillance and auth compatibility |
 | A8 | Exact packaged native build with pinned recipe/inputs/dependencies and BUILD_INFO; generated-source compiled harness, existing test suites and GitHub checks; no fake evidence |
 
