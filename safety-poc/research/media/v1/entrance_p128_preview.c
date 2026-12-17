@@ -454,7 +454,7 @@ static struct {
     guint release_control_reject_mask;
     gboolean control_ack_valid;
     guint8 control_ack_sequence;
-    guint8 control_body[10];
+    guint8 control_body[14];
     guint control_body_len;
     guint16 peer_short_channel;
     gboolean control_ack_pending;
@@ -833,7 +833,9 @@ preview_receive_control(const R35CtpEnvelopeView *view)
     }
     gboolean connect = len == 2 && r35_read_be16(body) == 0x000cu;
     gboolean short_request = len == 10 && r35_read_be16(body) == 0x0011u;
-    if (!connect && !short_request)
+    gboolean voice_status = len == 14 && r35_read_be16(body) == 0x0070u &&
+        body[12] <= 1u && body[13] == 0u;
+    if (!connect && !short_request && !voice_status)
         return FALSE;
 
     preview.control_ack_seen++;
@@ -947,8 +949,6 @@ preview_receive(guint32 request_id, const guint8 *body, guint len)
     }
 
     gboolean peer_release =
-        (view.flags == R35_CTP_FLAG_DATA && view.inner_len == 14u &&
-         r35_read_be16(view.inner_body) == 0x0070u && view.inner_body[12] == 1u) ||
         ((view.flags == R35_CTP_FLAG_DATA || view.flags == R37_CTP_FLAG_FIN ||
           view.flags == (R35_CTP_FLAG_DATA | R37_CTP_FLAG_FIN)) &&
          view.inner_len >= 2u && r35_read_be16(view.inner_body) == R37_OP_RELEASE);
