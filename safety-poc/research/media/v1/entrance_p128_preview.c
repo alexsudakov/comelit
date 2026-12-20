@@ -538,7 +538,8 @@ p139_receive_short_request(const guint8 *body, guint16 *peer_channel, guint16 vi
 /* One audio RX channel on the existing media owner. Peer RTPC offers are
  * useful only in the same transaction as a matching scoped short OPEN. */
 enum { P139_SAMPLES = 160, P139_FRAME_US = 20000, P139_TX_FRAMES = 3,
-       P139_PEER_OFFERS = 4 };
+       P139_PEER_OFFERS = 4, P139_REPORT_US = 5 * G_USEC_PER_SEC,
+       P139_TX_IDLE_US = 100000 };
 static const char p139_hex[] = "0123456789abcdef";
 static gboolean p139_ice_ready;
 typedef enum {
@@ -564,6 +565,8 @@ static struct {
     guint32 ssrc;
     guint16 sequence;
     gboolean received;
+    guint packets;
+    gint64 next_report;
 } p139_rx;
 
 static struct {
@@ -580,6 +583,8 @@ static struct {
     gint64 next_tx;
     P139TxFrame frames[P139_TX_FRAMES];
     guint head, count;
+    guint packets;
+    gint64 last_sent, next_report;
 } p139_tx;
 
 static P139Write p139_write;
@@ -633,46 +638,82 @@ p139_tx_current(void)
 }
 
 static void
-p139_report_rx_state(gboolean attached, guint64 generation, P139RxStage stage)
+p139_report_rx_count(void)
 {
-    printf("P139_AUDIO_STATE=%c%llu %s\n", attached ? 'a' : 'p',
-        (unsigned long long)generation, stage == AUDIO_RX ? "ready" : "unavailable");
+    printf("P139_AUDIO_RX_COUNT=%c%llu %u\n", p139_rx.attached ? 'a' : 'p',
+        (unsigned long long)p139_rx.generation, p139_rx.packets);
     fflush(stdout);
 }
 
 static void
-p139_rx_state(P139RxStage stage)
+p139_report_rx_state(gboolean attached, guint64 generation, P139RxStage stage,
+    const char *reason)
 {
-    p139_rx.stage = stage;
-    p139_report_rx_state(p139_rx.attached, p139_rx.generation, stage);
+    printf("P139_AUDIO_STATE=%c%llu %s %s\n", attached ? 'a' : 'p',
+        (unsigned long long)generation, stage == AUDIO_RX ? "ready" : "unavailable",
+        reason);
+    fflush(stdout);
 }
 
 static void
-p139_tx_binding(guint16 channel)
+p139_rx_state(P139RxStage stage, const char *reason)
+{
+    if (p139_rx.stage == stage)
+        return;
+    if (p139_rx.stage == AUDIO_RX && p139_rx.packets)
+        p139_report_rx_count();
+    p139_rx.stage = stage;
+    p139_report_rx_state(p139_rx.attached, p139_rx.generation, stage, reason);
+}
+
+static void
+p139_report_tx(const char *state)
+{
+    printf("P139_AUDIO_TX_COUNT=%c%llu %u %u %s\n",
+        p139_tx.attached_generation ? 'a' : 'p',
+        p139_tx.attached_generation ? (unsigned long long)p139_tx.attached_generation :
+            (unsigned long long)preview.generation,
+        p139_tx.revision, p139_tx.packets, state);
+    fflush(stdout);
+}
+
+static void
+p139_tx_stopped(const char *reason)
+{
+    if (p139_tx.last_sent) {
+        p139_tx.last_sent = 0;
+        p139_report_tx(reason);
+    }
+}
+
+static void
+p139_tx_binding(guint16 channel, const char *reason)
 {
     if (p139_tx.channel == channel)
         return;
+    p139_tx_stopped(reason);
     p139_tx.channel = channel;
     ++p139_tx.revision;
     p139_tx.count = 0;
+    p139_tx.packets = 0;
     p139_tx.next_tx = 0;
     if (channel) {
         p139_tx.sequence = (guint16)g_random_int();
         p139_tx.timestamp = g_random_int();
         p139_tx.ssrc = g_random_int();
     }
-    printf("P139_AUDIO_TX=%c%llu %u %u\n",
+    printf("P139_AUDIO_TX=%c%llu %u %u %s\n",
         p139_tx.attached_generation ? 'a' : 'p',
         p139_tx.attached_generation ? (unsigned long long)p139_tx.attached_generation :
             (unsigned long long)preview.generation,
-        p139_tx.revision, channel != 0);
+        p139_tx.revision, channel != 0, reason);
     fflush(stdout);
 }
 
 static void
-p139_peer_stop(void)
+p139_peer_stop(const char *reason)
 {
-    p139_tx_binding(0);
+    p139_tx_binding(0, reason);
     p139_tx.short_revoked = TRUE;
     p139_tx.writing = 0;
     memset(p139_tx.offers, 0, sizeof(p139_tx.offers));
@@ -684,9 +725,9 @@ p139_audio_ice_state(NiceComponentState state)
     p139_ice_ready = state == NICE_COMPONENT_STATE_READY ||
         state == NICE_COMPONENT_STATE_CONNECTED;
     if (!p139_ice_ready) {
-        p139_peer_stop();
+        p139_peer_stop("ice_lost");
         if (p139_rx.stage != AUDIO_IDLE && p139_rx.stage != AUDIO_FAILED)
-            p139_rx_state(AUDIO_FAILED);
+            p139_rx_state(AUDIO_FAILED, "ice_lost");
     }
 }
 
@@ -695,7 +736,7 @@ p139_short_changed(guint16 previous, guint16 channel)
 {
     if (previous == channel)
         return;
-    p139_tx_binding(0);
+    p139_tx_binding(0, "peer_binding_changed");
     if (p139_tx.writing == previous)
         p139_tx.writing = 0;
     for (guint i = 0; i < P139_PEER_OFFERS; ++i) {
@@ -725,7 +766,7 @@ p139_audio_control(guint32 request_id, const guint8 *body, guint len)
         p12_parse_control_response(body, len, 2, p139_rx.channel, FALSE, NULL, &word)) {
         if (word) {
             p139_rx.channel = 0;
-            p139_rx_state(AUDIO_FAILED);
+            p139_rx_state(AUDIO_FAILED, "peer_rejected");
         } else {
             p139_rx.stage = AUDIO_SHORT_PENDING;
         }
@@ -813,7 +854,7 @@ p139_audio_tx_completed(void)
             ++preview.sequence;
         }
         if (p139_rx.stage == AUDIO_SHORT_WRITING)
-            p139_rx_state(AUDIO_RX);
+            p139_rx_state(AUDIO_RX, "bound");
         break;
     case AUDIO_WRITE_PEER_CLOSE:
         if (p139_tx.attached_generation && p139_tx.close_reply == p139_tx.attached_peer_channel) {
@@ -881,13 +922,13 @@ p139_audio_drive(gint64 now)
     if (!p139_tx_current()) {
         p139_tx.count = 0;
         if (p139_tx.attached_generation)
-            p139_tx_binding(0);
+            p139_tx_binding(0, "media_ended");
     }
     if (p12_tx_pending || !pseudotcp_open || pseudotcp_graceful_stop_started ||
         p12_stage != P12_STAGE_V4_LISTEN_RING)
         return;
     if (!rx_current && p139_rx.stage == AUDIO_RX) {
-        p139_rx_state(AUDIO_FAILED);
+        p139_rx_state(AUDIO_FAILED, "media_ended");
         gboolean scoped = p139_rx.attached
             ? p139_rx.generation == g_r35_session.call_generation &&
               p139_rx.generation == p128_attached_generation &&
@@ -913,14 +954,14 @@ p139_audio_drive(gint64 now)
         guint16 channel = p139_rx.channel;
         p139_rx.channel = 0;
         p139_rx.closing_channel = channel;
-        p139_rx_state(AUDIO_FAILED);
+        p139_rx_state(AUDIO_FAILED, rx_current ? "open_timeout" : "media_ended");
         p139_write = AUDIO_WRITE_RX_CLOSE;
         if (!p12_queue_close_channel(channel, P12_TX_P139_AUDIO))
             p139_write = AUDIO_WRITE_NONE;
         return;
     }
     if (p139_rx.stage == AUDIO_REQUESTED && now >= p139_rx.deadline)
-        p139_rx_state(AUDIO_FAILED);
+        p139_rx_state(AUDIO_FAILED, "open_timeout");
     if (rx_current && p139_rx.stage == AUDIO_REQUESTED) {
         guint8 body[15] = {0xcd, 0xab, 1, 0, 7, 0, 0, 0, 'R', 'T', 'P', 'C'};
         p139_rx.channel = p128_allocate_channel();
@@ -933,7 +974,7 @@ p139_audio_drive(gint64 now)
         p139_rx.stage = AUDIO_OPEN_WRITING;
         if (!p139_rx.channel ||
             !p139_queue(0, body, sizeof(body), AUDIO_WRITE_RX_OPEN))
-            p139_rx_state(AUDIO_FAILED);
+            p139_rx_state(AUDIO_FAILED, "open_failed");
         return;
     }
     if (rx_current && p139_rx.stage == AUDIO_SHORT_PENDING &&
@@ -953,7 +994,7 @@ p139_audio_drive(gint64 now)
                 p139_rx.attached ? g_r35_session.source_logical : preview_local,
                 p139_rx.attached ? g_r35_session.dest_logical : preview_peer) ||
             !p139_queue(v4_ctpp_channel_id, packet, length, AUDIO_WRITE_SHORT))
-            p139_rx_state(AUDIO_FAILED);
+            p139_rx_state(AUDIO_FAILED, "open_failed");
         return;
     }
     gboolean attached = p139_tx.attached_generation != 0;
@@ -990,7 +1031,7 @@ p139_audio_drive(gint64 now)
                     printf("P139_CALL_BOUND=%u\n", p134_current.generation);
                     fflush(stdout);
                 }
-                p139_tx_binding(channel);
+                p139_tx_binding(channel, "bound");
                 p139_tx.offers[i].channel = 0;
             }
             continue;
@@ -1022,8 +1063,11 @@ p139_send_audio(gint64 now)
 {
     if (!p139_tx_current()) {
         p139_tx.count = 0;
+        p139_tx_stopped("media_ended");
         return;
     }
+    if (p139_tx.last_sent && now - p139_tx.last_sent >= P139_TX_IDLE_US)
+        p139_tx_stopped("no_frames");
     while (p139_tx.count && now >= p139_tx.frames[p139_tx.head].expires)
         p139_pop_tx_frame();
     if (!p139_tx.count || now < p139_tx.next_tx)
@@ -1051,11 +1095,18 @@ p139_send_audio(gint64 now)
      * media wrapper; the PseudoTCP writer is reserved for VIP control. */
     if (nice_agent_send(agent, stream_id, 1, sizeof(packet), (const gchar *)packet) !=
             (gint)sizeof(packet)) {
-        p139_peer_stop();
+        p139_peer_stop("send_failed");
         return;
     }
     ++p139_tx.sequence;
     p139_tx.timestamp += P139_SAMPLES;
+    gboolean starting = !p139_tx.last_sent;
+    p139_tx.last_sent = now;
+    ++p139_tx.packets;
+    if (starting || now >= p139_tx.next_report) {
+        p139_report_tx(starting ? "started" : "sending");
+        p139_tx.next_report = now + P139_REPORT_US;
+    }
 }
 
 static gboolean
@@ -1089,6 +1140,7 @@ p139_receive_audio(const guint8 *packet, guint len)
     p139_rx.ssrc = ssrc;
     p139_rx.sequence = sequence;
     p139_rx.next_rx = now + P139_FRAME_US / 2;
+    ++p139_rx.packets;
     struct pollfd output = { .fd = STDOUT_FILENO, .events = POLLOUT };
     if (poll(&output, 1, 0) <= 0 || !(output.revents & POLLOUT))
         return TRUE;
@@ -1103,6 +1155,10 @@ p139_receive_audio(const guint8 *packet, guint len)
     line[prefix + P139_SAMPLES * 2] = '\n';
     /* This fixed record fits within PIPE_BUF and stdout has a single writer. */
     (void)write(STDOUT_FILENO, line, prefix + P139_SAMPLES * 2 + 1);
+    if (now >= p139_rx.next_report) {
+        p139_report_rx_count();
+        p139_rx.next_report = now + P139_REPORT_US;
+    }
     return TRUE;
 }
 
@@ -1190,7 +1246,7 @@ preview_uncertain(const char *failure)
     p128_preview_rtp = FALSE;
     preview_report_release_wait();
     preview_report_refresh();
-    p139_tx_binding(0);
+    p139_tx_binding(0, "transport_error");
     preview.stage = PREVIEW_UNCERTAIN;
     preview_report("uncertain", preview.generation);
 }
@@ -1305,7 +1361,7 @@ preview_stop(const char *cause)
     if (!preview.terminal_cause)
         preview_note_terminal(cause, "NONE", "NONE", "NONE");
     preview.stop_requested = TRUE;
-    p139_tx_binding(0);
+    p139_tx_binding(0, "media_ended");
     preview.refresh_pending_at_stop = preview.refresh_pending;
     preview.refresh_pending = FALSE;
     preview.deadline = g_get_monotonic_time() +
@@ -1481,7 +1537,7 @@ preview_receive_control(const R35CtpEnvelopeView *view)
                 preview.channel);
             if (body[2] == 0x98 && body[3] == 2 && !read_le32(body + 4)) {
                 /* A scoped but conflicting STOP also revokes the TX gate. */
-                p139_peer_stop();
+                p139_peer_stop("peer_stop");
             }
             if (!valid)
                 goto reject;
@@ -2083,7 +2139,7 @@ static void
 p139_answer_fail(P134CallRx *rx)
 {
     rx->answer_phase = ANSWER_FAILED;
-    p139_peer_stop();
+    p139_peer_stop("answer_failed");
     printf("P139_CALL_UNCONFIRMED=%u\n", rx->generation);
     fflush(stdout);
 }
@@ -2492,7 +2548,7 @@ p134_receive_call(guint32 request_id, const guint8 *body, guint len,
         guint16 previous = rx->short_channel;
         guint16 channel = read_le16(inner + 8);
         if (peer_current && inner[2] == 0x98 && inner[3] == 2 && !read_le32(inner + 4))
-            p139_peer_stop();
+            p139_peer_stop("peer_stop");
         if (peer_current && inner[2] == 0x18 &&
             (channel == p139_rx.channel || channel == p139_rx.closing_channel))
             return TRUE;
@@ -2573,13 +2629,13 @@ p139_audio_command(const char *line)
     if (!p139_media_current(attached, generation)) {
         if (operation == 'r' && !*args && generation &&
             generation == (attached ? p128_attached_generation : preview.generation))
-            p139_report_rx_state(attached, generation, AUDIO_FAILED);
+            p139_report_rx_state(attached, generation, AUDIO_FAILED, "not_current");
         return;
     }
     if (operation == 'r' && !*args) {
         if (p139_rx.generation == generation && p139_rx.attached == attached) {
             if (p139_rx.stage == AUDIO_RX || p139_rx.stage == AUDIO_FAILED)
-                p139_rx_state(p139_rx.stage);
+                p139_report_rx_state(attached, generation, p139_rx.stage, "existing");
         } else if (!p139_rx.channel && !p139_rx.closing_channel) {
             memset(&p139_rx, 0, sizeof(p139_rx));
             p139_rx.generation = generation;
@@ -2594,6 +2650,7 @@ p139_audio_command(const char *line)
         return;
     if (operation == 'm' && !*args) {
         p139_tx.count = 0;
+        p139_tx_stopped("flushed");
         return;
     }
     unsigned revision;

@@ -278,6 +278,8 @@ def test_native_auto_due_defers_only_for_current_attached_viewers_and_warm_lease
         assert runtime.call_status()["event_id"] == event_id
         assert runtime._call_state_timeout_task is None
         first, second = object(), object()
+        assert owner.audio_mic is None
+        assert not owner.audio_frame(first, bytes(320))
         assert owner.audio_claim_mic(first) == "ready"
         assert owner.audio_claim_mic(second) == "busy"
         await dispatch("P139_AUDIO_TX=a3 2 0")

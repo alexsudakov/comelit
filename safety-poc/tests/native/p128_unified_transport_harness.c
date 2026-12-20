@@ -505,6 +505,7 @@ check_preview_audio(guint16 *local_rx)
     peer_ctp(R35_CTP_FLAG_DATA, preview.ack, preview.sequence, short_req, sizeof(short_req));
     tick();
     assert(p139_tx.channel == peer_channel && !audio_sends);
+    assert(!p139_tx.packets && !p139_tx.last_sent);
 
     const unsigned revision = p139_tx.revision;
     char line[64];
@@ -517,12 +518,14 @@ check_preview_audio(guint16 *local_rx)
     assert(!read_le16(audio_datagram + 6) && audio_datagram[8] == 0x80 &&
         audio_datagram[9] == 8 && r35_read_be16(audio_datagram + 10) == 65535);
     assert(audio_datagram[20] == 0x55 && p139_tx.sequence == 0 && p139_tx.timestamp == 0);
+    assert(p139_tx.packets == 1 && p139_tx.last_sent == time_us);
     preview_audio_frame(revision, time_us + 60000, '5');
     preview_audio_frame(revision, time_us + 60000, 'a');
     assert(audio_sends == 1 && p139_tx.count == 2);
     snprintf(line, sizeof(line), "audio m p%llu\n", (unsigned long long)preview.generation);
     command(line);
     assert(!p139_tx.count);
+    assert(p139_tx.packets == 1 && !p139_tx.last_sent);
     time_us += 4 * P139_FRAME_US;
     tick();
     assert(audio_sends == 1 && !p139_tx.count && p139_tx.ssrc == ssrc && p139_tx.sequence == 0);
@@ -563,6 +566,7 @@ check_preview_audio(guint16 *local_rx)
         assert(audio_datagram[20] == expected);
     }
     assert(audio_sends == 8 && !p139_tx.count);
+    assert(p139_tx.packets == 8);
 
     preview_audio_frame(revision, time_us + 60000, '9');
     assert(p139_tx.count == 1);
@@ -571,12 +575,15 @@ check_preview_audio(guint16 *local_rx)
     peer_ctp(R35_CTP_FLAG_DATA, preview.ack, preview.sequence, short_req, sizeof(short_req));
     preview_audio_frame(revision, time_us + 60000, 'a');
     assert(!p139_tx.channel && !p139_tx.count && !preview.released && audio_sends == 8);
+    assert(!p139_tx.packets && !p139_tx.last_sent);
     guint16 rx_channel = open_preview_audio_rx(peer_channel);
     *local_rx = rx_channel;
     write_le16(audio_datagram + 4, peer_channel);
     assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && !p139_rx.received);
     write_le16(audio_datagram + 4, rx_channel);
     assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && p139_rx.received);
+    assert(p139_rx.packets == 1);
+    assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && p139_rx.packets == 1);
     p139_audio_ice_state(NICE_COMPONENT_STATE_DISCONNECTED);
     tick();
     assert(p139_rx.closing_channel == rx_channel && !p139_rx.channel);
