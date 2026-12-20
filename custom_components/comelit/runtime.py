@@ -803,6 +803,8 @@ class NativeMediaReservation:
         self.call_handoff = False
         # A distinct, explicit user operation; never retry an uncertain write.
         self.app_exit_requested = False
+        self.answer_requested = False
+        self.call_phase = "ringing"
         self.audio_command: Callable[[str, str], bool] | None = None
         self.audio_rx: str | None = None
         self.audio_tx_revision: int | None = None
@@ -2105,12 +2107,14 @@ class ComelitRingRuntime:
         if key == "P139_AUDIO_STATE" and payload in {"ready", "unavailable"}:
             owner.audio_rx = payload
             owner.audio_notify()
-        elif key == "P139_AUDIO_TX" and scope[0] == "p":
+        elif key == "P139_AUDIO_TX":
             revision, _, available = payload.partition(" ")
             if not (revision.isascii() and revision.isdecimal() and len(revision) <= 10
                     and available in {"0", "1"}):
                 return
             binding = int(revision) if available == "1" else None
+            if binding is not None and scope[0] == "a" and owner.call_phase != "in_call":
+                return
             if binding == owner.audio_tx_revision:
                 return
             owner.audio_tx_revision = binding
@@ -2341,7 +2345,9 @@ class ComelitRingRuntime:
             owner = None
         if (
             owner is not None and owner.ready and not owner.stopping
-            and self._call_auto_deferred is not None and self._call_auto_deferred(owner)
+            and (owner.answer_requested or (
+                self._call_auto_deferred is not None and self._call_auto_deferred(owner)
+            ))
         ):
             return
 
@@ -2352,6 +2358,19 @@ class ComelitRingRuntime:
             owner.revoke_readiness()
             self._attached_media_open.clear()
             self._notify_status()
+
+    def request_attached_answer(self, owner: NativeMediaReservation) -> bool:
+        if (
+            owner is not self._attached_owner or owner.stopping or not owner.ready
+            or owner.answer_requested or owner.app_exit_requested
+            or owner.process is not getattr(self, "_call_transport_process", None)
+            or owner.audio_command is None or self._call_auto_dispatched
+            or self._call_state_tracker().state != "ringing"
+        ):
+            return False
+        owner.answer_requested = True
+        owner.audio_listen()
+        return self._send_media_command(owner, "call-answer")
 
     async def async_exit_attached_call(self, owner: NativeMediaReservation) -> bool:
         """End only the current incoming call owned by this admitted viewer.
@@ -2364,7 +2383,8 @@ class ComelitRingRuntime:
             owner is not self._attached_owner or owner.finished.is_set()
             or owner.stopping or not owner.ready or owner.app_exit_requested
             or getattr(self, "_attached_exit_control_process", None) is not process
-            or not self._preview_control_ready(process) or not self.call_active
+            or not self._preview_control_ready(process)
+            or not (self.call_active or owner.call_phase == "error")
         ):
             return False
         owner.app_exit_requested = True
@@ -3140,12 +3160,25 @@ class ComelitRingRuntime:
                 and getattr(self, "_call_transport_process", None) is process
             ):
                 tracker = self._call_state_tracker()
-                if line == f"P136_ATTACHED_EXIT_SENT={dispatched_generation}":
-                    if tracker.release_flushed():
-                        self._notify_status()
+                changed = False
+                if line == f"P139_CALL_ANSWERING={dispatched_generation}":
+                    changed = tracker.answer_acknowledged()
+                elif line == f"P139_CALL_BOUND={dispatched_generation}":
+                    changed = tracker.answer_bound()
+                    if changed:
+                        self._call_auto_due = None
+                        self._cancel_call_state_timeout()
+                elif line == f"P139_CALL_UNCONFIRMED={dispatched_generation}":
+                    changed = tracker.fail_active("answer_unconfirmed")
+                elif line == f"P136_ATTACHED_EXIT_SENT={dispatched_generation}":
+                    changed = tracker.release_flushed()
                 elif line == f"P136_ATTACHED_EXIT_UNCONFIRMED={dispatched_generation}":
-                    if tracker.fail_active("hangup_unconfirmed"):
-                        self._notify_status()
+                    changed = tracker.fail_active("hangup_unconfirmed")
+                if changed:
+                    self._notify_status()
+                    if owner is not None and owner.generation == dispatched_generation:
+                        owner.call_phase = tracker.state
+                        owner.audio_notify()
             if (
                 scoped_ring and dispatched_generation
                 and current_process is process

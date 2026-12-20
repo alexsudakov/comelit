@@ -47,6 +47,9 @@ Relevant current states:
 ```text
 idle
 ringing
+answering
+in_call
+ending
 error
 ```
 
@@ -61,9 +64,9 @@ conversation_active
 last_error
 ```
 
-For a real call, `ringing -> idle` is driven by backend-observed remote-release
-evidence. The automation must correlate the active `event_id`; a wall-clock timeout
-is only a defense-in-depth guard, not normal call termination.
+The automation follows the same `event_id` through ringing, answering, in_call
+and ending. Call idle requires scoped remote terminal evidence. The wall-clock
+guard only bounds the automation.
 
 Recommended automation safety guard: 600 seconds, matching the integration's Ring-media
 hard ceiling.
@@ -141,7 +144,7 @@ target:
 
 Rules:
 
-- only while the exact `sensor.comelit_call_state.event_id` is still `ringing`;
+- only while the exact `sensor.comelit_call_state.event_id` is still active in `ringing`, `answering` or `in_call`;
 - exactly one press per accepted callback;
 - no automatic retry;
 - do not stop attached media first;

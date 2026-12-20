@@ -858,6 +858,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         audio_queued = False
         audio_status_pending = False
 
+        def authorize_action() -> None:
+            if expires_at is not None:
+                self._require_session(request)
+            elif authorize_hangup is not None:
+                authorize_hangup()
+            else:
+                raise web.HTTPForbidden
+
         def audio_current() -> bool:
             if (
                 audio_owner is None or not audio_owner.ready or not client_current()
@@ -869,12 +877,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             ):
                 return False
             try:
-                if expires_at is not None:
-                    self._require_session(request)
-                elif authorize_hangup is not None:
-                    authorize_hangup()
-                else:
-                    return False
+                authorize_action()
             except web.HTTPException:
                 return False
             return True
@@ -902,7 +905,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 if detach:
                     audio_owner.audio_listeners.discard(audio_notify)
 
-        def audio_control(action: str) -> None:
+        def audio_control(action: str, binding: object = None) -> None:
             nonlocal audio_listening, audio_muted, audio_status
             if action == "off":
                 audio_revoke()
@@ -917,7 +920,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     if not audio_listening:
                         audio_status = "unavailable"
             elif action == "claim":
-                audio_status = audio_owner.audio_claim_mic(websocket)
+                audio_status = (
+                    audio_owner.audio_claim_mic(websocket)
+                    if type(binding) is int and binding == audio_owner.audio_tx_revision
+                    else "unavailable"
+                )
                 audio_muted = audio_status != "ready"
             elif audio_owner.audio_mic is websocket:
                 if action == "mute":
@@ -1096,9 +1103,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             if (action.get("type") == "audio" and action.get("v") == 1
                                 and action.get("action") in (
                                     "listen", "claim", "mute", "unmute", "release", "off",
-                                ) and len(action) == 3):
-                                if not exit_queued:
-                                    audio_control(action["action"])
+                                )):
+                                is_claim = action["action"] == "claim"
+                                expected_keys = {"type", "v", "action", "binding"} if is_claim else {
+                                    "type", "v", "action",
+                                }
+                                if not exit_queued and set(action) == expected_keys:
+                                    audio_control(action["action"], action.get("binding"))
                                 continue
                         if action == {"type": "viewer_active"} and activity_required:
                             now = time.monotonic()
@@ -1124,10 +1135,15 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             # Keep observing disconnect until the queued action
                             # is admitted; duplicate commands have no effect.
                             continue
-                        if (
-                            authorize_hangup is not None and attached_webcodecs
-                            and action == {"type": "hangup"}
-                        ):
+                        if attached_webcodecs and action == {"type": "answer"}:
+                            accepted = False
+                            if not exit_queued and audio_current():
+                                accepted = self.controller.request_attached_answer(
+                                    event_id, entrance_lease
+                                )
+                            await queue.put(("answer", "accepted" if accepted else "rejected"))
+                            continue
+                        if attached_webcodecs and action == {"type": "hangup"}:
                             if not exit_queued:
                                 exit_queued = True
                                 audio_revoke(detach=True)
@@ -1254,10 +1270,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             "type": "intercom_media_ready",
                             "server_elapsed_ms": webcodecs_mod.monotonic_ms(started),
                             **({"viewer_activity": True} if activity_required else {}),
-                            **({"hangup": True} if authorize_hangup and attached_webcodecs else {}),
+                            **({"hangup": True} if attached_webcodecs else {}),
+                            **({"call_phase": audio_owner.call_phase}
+                               if attached_webcodecs and audio_owner else {}),
                             **({
-                                "audio": 1, "talk": not attached_webcodecs,
+                                "audio": 1, "talk": True,
                                 "audio_tx": audio_owner.audio_tx_revision is not None,
+                                "binding": audio_owner.audio_tx_revision,
                             } if audio_owner else {}),
                         }
                     ):
@@ -1491,7 +1510,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                                 "unavailable" if audio_status == "unavailable" else "off"
                                             ),
                                             "tx": audio_owner.audio_tx_revision is not None,
+                                            "binding": audio_owner.audio_tx_revision,
                                             "mic": audio_status,
+                                            **({"call_phase": audio_owner.call_phase}
+                                               if attached_webcodecs else {}),
                                         }):
                                             break
                                     latest, audio_latest = audio_latest, None
@@ -1520,16 +1542,21 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     ):
                                         break
                                     continue
+                                if kind == "answer":
+                                    if not await send_json({
+                                        "type": "answer_result", "accepted": code == "accepted",
+                                    }):
+                                        break
+                                    continue
                                 if kind == "hangup":
                                     confirmed = False
                                     if (
-                                        authorize_hangup is not None and attached_webcodecs
-                                        and client_current() and lease is not None
+                                        attached_webcodecs and client_current() and lease is not None
                                         and not lease.closing and not lease.released
                                         and entrance_lease is not None
                                     ):
                                         try:
-                                            authorize_hangup()
+                                            authorize_action()
                                             confirmed = await self.controller.async_exit_attached_call(
                                                 event_id, entrance_lease
                                             )

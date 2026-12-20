@@ -104,7 +104,7 @@ automation:
               value_template: "{{ terminal_outcome == '' }}"
             - condition: template
               value_template: >-
-                {{ is_state(call_state_entity, 'ringing')
+                {{ states(call_state_entity) in ['ringing', 'answering', 'in_call', 'ending']
                    and state_attr(call_state_entity, 'event_id') | string
                        == event_id | string }}
             - condition: template
@@ -253,7 +253,7 @@ automation:
                            and wait.trigger.event.data.message is mapping
                            and wait.trigger.event.data.message.message_id | string
                                == telegram_message_id | string
-                           and is_state(call_state_entity, 'ringing')
+                           and states(call_state_entity) in ['ringing', 'answering', 'in_call']
                            and state_attr(call_state_entity, 'event_id') | string
                                == event_id | string }}
                   sequence:
@@ -294,7 +294,7 @@ automation:
                            and wait.trigger.event.data.message is mapping
                            and wait.trigger.event.data.message.message_id | string
                                == telegram_message_id | string
-                           and is_state(call_state_entity, 'ringing')
+                           and states(call_state_entity) in ['ringing', 'answering', 'in_call']
                            and state_attr(call_state_entity, 'event_id') | string
                                == event_id | string }}
                   sequence:
@@ -322,7 +322,7 @@ automation:
                   value_template: >-
                     {{ terminal_outcome == ''
                        and (
-                         not is_state(call_state_entity, 'ringing')
+                         states(call_state_entity) not in ['ringing', 'answering', 'in_call', 'ending']
                          or state_attr(call_state_entity, 'event_id') | string
                             != event_id | string
                        ) }}

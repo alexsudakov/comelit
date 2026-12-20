@@ -26,10 +26,11 @@ def transform(source: str) -> str:
         ("#include <errno.h>", "#include <errno.h>\n#include <fcntl.h>"),
         ('#define RUN_DIR     "/run/comelit-p2p"',
          '#ifndef RUN_DIR\n#define RUN_DIR     "/run/comelit-p2p"\n#endif'),
-        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P139_AUDIO,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_P136_CALL_RELEASE,\n    P12_TX_R54_INVITE_ACK,"),
+        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P139_AUDIO,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_P136_CALL_RELEASE,\n    P12_TX_P139_ANSWER,\n    P12_TX_R54_INVITE_ACK,"),
         ("static unsigned r42_attempted_call_generation = 0;",
          """static unsigned r42_attempted_call_generation = 0;
 static gboolean p128_reserve(void);
+static gboolean p139_answer_waiting(void);
 static void p137_reset_release_diag(void);
 static void p128_attached_stop(guint64 generation);
 static gboolean p128_ignore_invite(const guint8 *body, guint len);
@@ -171,6 +172,10 @@ r42_media_profile(guint16 channel)
 
         case P12_TX_P134_CALL_ACK:
             p134_ack_completed();
+            break;
+
+        case P12_TX_P139_ANSWER:
+            p139_answer_tx_completed();
             break;
 
         case P12_TX_P136_CALL_RELEASE:
@@ -658,6 +663,10 @@ p80_try_forward_wrapped_rtp("""),
         "g_r67_attached_refresh_sequence_before")
     refresh = replace(refresh, "        R35_CALL_BOUND_PACKET_LEN,\n        P12_TX_R67_ATTACHED_REFRESH);",
         "        length,\n        P12_TX_R67_ATTACHED_REFRESH);")
+    refresh = replace(refresh, "    if (!r67_attached_refresh_preconditions_ok()) {",
+        """    if (p139_answer_waiting())
+        return r67_schedule_next_attached_refresh("answer-pending");
+    if (!r67_attached_refresh_preconditions_ok()) {""")
     refresh = replace(refresh, "    memset(body, 0, sizeof(body));\n", "")
     refresh = replace(refresh, '    printf("R67_ATTACHED_REFRESH_OPCODE=0x0011\\n");\n', "")
     refresh = replace(refresh, "R67_ATTACHED_REFRESH_FRAME=MEDIAREQ26_OPEN",

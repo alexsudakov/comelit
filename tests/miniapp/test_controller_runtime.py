@@ -2265,28 +2265,30 @@ def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeyp
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 
-@pytest.mark.parametrize("message,followup,expected", [
-    ({"type": "app_exit"}, "wait", True),
-    ({"type": "app_exit"}, "duplicate", True),
-    ({"type": "app_exit"}, "cancel_result", True),
-    ({"type": "app_exit"}, "disconnect", False),
-    ({"type": "close"}, "wait", False),
-    ({"type": "app_exit", "generation": 1}, "wait", False),
-    ({"type": "viewer_active"}, "activity_timeout", False),
-    ({"type": "hangup"}, "duplicate", True),
-    ({"type": "hangup"}, "disconnect", False),
-    ({"type": "hangup", "generation": 1}, "wait", False),
-    ({"type": "hangup"}, "permission_revoked", False),
+@pytest.mark.parametrize("message,followup,expected,host", [
+    ({"type": "app_exit"}, "wait", True, "miniapp"),
+    ({"type": "app_exit"}, "duplicate", True, "miniapp"),
+    ({"type": "app_exit"}, "cancel_result", True, "miniapp"),
+    ({"type": "app_exit"}, "disconnect", False, "miniapp"),
+    ({"type": "close"}, "wait", False, "miniapp"),
+    ({"type": "app_exit", "generation": 1}, "wait", False, "miniapp"),
+    ({"type": "viewer_active"}, "activity_timeout", False, "miniapp"),
+    ({"type": "hangup"}, "duplicate", True, "ha"),
+    ({"type": "hangup"}, "disconnect", False, "ha"),
+    ({"type": "hangup", "generation": 1}, "wait", False, "ha"),
+    ({"type": "hangup"}, "permission_revoked", False, "ha"),
+    ({"type": "hangup"}, "duplicate", True, "miniapp"),
+    ({"type": "hangup"}, "disconnect", False, "miniapp"),
 ])
 def test_attached_call_end_requires_exact_explicit_command(
-    monkeypatch, caplog, message, followup, expected,
+    monkeypatch, caplog, message, followup, expected, host,
 ):
     controller, hass = _controller(surveillance_label="Outside")
     _install_webcodecs_entrance_runtime(hass)
     coordinator = _install_attached_ring_coordinator(hass)
     token, _session = controller.sessions.create(424242, 12345678)
     runtime = hass.data[controller_mod.DOMAIN][controller_mod.DATA_RUNTIMES]["entry-1"]
-    ha_hangup = message["type"] == "hangup"
+    hangup = message["type"] == "hangup"
     sent = []
     opened = asyncio.Event()
     if followup == "activity_timeout":
@@ -2341,7 +2343,7 @@ def test_attached_call_end_requires_exact_explicit_command(
             monkeypatch.setattr(
                 views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
             )
-            if ha_hangup:
+            if host == "ha":
                 view = views_mod.HAEntranceWebCodecsView(controller)
             else:
                 view = views_mod.MiniAppCameraWebCodecsView(controller)
@@ -2352,7 +2354,7 @@ def test_attached_call_end_requires_exact_explicit_command(
             else:
                 await view.get(request, "camera.comelit_entrance")
 
-    request = _HAEntranceRequest() if ha_hangup else _mse_request(controller, token)
+    request = _HAEntranceRequest() if host == "ha" else _mse_request(controller, token)
     with caplog.at_level(logging.INFO, logger="custom_components.comelit.miniapp.views"):
         asyncio.run(run())
     if expected:
@@ -2360,7 +2362,7 @@ def test_attached_call_end_requires_exact_explicit_command(
             record.getMessage() for record in caplog.records
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
-        reason = "intercom_media_ended" if ha_hangup else "client_close"
+        reason = "intercom_media_ended" if hangup else "client_close"
         assert len(summaries) == 1 and f"reason={reason}" in summaries[0]
     if followup == "activity_timeout":
         summaries = [
@@ -2369,7 +2371,7 @@ def test_attached_call_end_requires_exact_explicit_command(
         ]
         assert len(summaries) == 1 and "reason=viewer_inactive" in summaries[0]
     assert len(sent) == int(expected)
-    result_type = "hangup_result" if ha_hangup else "app_exit_result"
+    result_type = "hangup_result" if hangup else "app_exit_result"
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
                if r["type"] == result_type]
     assert results == (

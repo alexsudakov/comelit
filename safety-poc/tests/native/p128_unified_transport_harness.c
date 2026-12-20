@@ -1461,6 +1461,140 @@ main(int argc, char **argv)
         peer_message(0x4314, 0, p134_current.cursor, p134_current.exit_ack, NULL, 0);
         assert(!r35_call_ready(&g_r35_session) && sends == before_exit + 1 && !p128_reserved);
         printf("P136_NATIVE_CALL_AUTO=PASS\n");
+
+        /* An attached Answer uses the current CTP pair and only binds after
+         * CONNECT and the two matching peer OPENs on the same transport. */
+        const guint16 answer_pair = 0x4351;
+        p139_audio_ice_state(NICE_COMPONENT_STATE_READY);
+        incoming_ring(answer_pair, 0);
+        incoming_capabilities(answer_pair);
+        assert(p128_attached_generation == 16);
+        gint64 unattended = p136_call_deadline;
+        guint16 answered_video = p128_attached_channel;
+        guint16 talk_channel = answered_video + 131;
+        guint8 talk_open[15] = {0xcd, 0xab, 1, 0, 7, 0, 0, 0, 'R', 'T', 'P', 'C'};
+        guint8 talk_short[10] = {0, 0x11, 0x18, 2};
+        write_le16(talk_open + 12, talk_channel);
+        talk_open[14] = 1;
+        write_le16(talk_short + 8, talk_channel);
+        receive(0, talk_open, sizeof(talk_open));
+        command("audio r a16\n");
+        guint16 answered_rx = p139_rx.channel;
+        assert(answered_rx && !p139_tx.channel && p134_current.answer_phase == ANSWER_NONE);
+        rtpc_response(2, answered_rx);
+        tick();
+        assert(p139_rx.stage == AUDIO_RX);
+
+        before_exit = sends;
+        command("call-answer 15\n");
+        assert(sends == before_exit);
+        command("call-answer 16\n");
+        assert(p134_current.answer_phase == ANSWER_VOICE_SENT);
+        assert(r35_read_be16(sent_frame + 14) == 14 &&
+            r35_read_be16(sent_frame + 16) == 0x0070 &&
+            !memcmp(sent_frame + 18, p134_current.source, 10) && sent_frame[28] == 1);
+        cursor = p134_current.cursor;
+        guint8 voice_ack = p134_current.answer_ack;
+        peer_message(answer_pair, 0, cursor, voice_ack, NULL, 0);
+        assert(p134_current.answer_phase == ANSWER_CONNECT_READY);
+        partial_next_write = 11;
+        tick();
+        assert(p134_current.answer_phase == ANSWER_CONNECT_WRITING);
+        guint8 connect_ack = p134_current.answer_ack;
+        peer_message(answer_pair, 0, cursor, connect_ack, NULL, 0);
+        receive(0, talk_open, sizeof(talk_open));
+        assert(p134_current.answer_phase == ANSWER_CONNECT_WRITING && !p139_tx.channel);
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        assert(p134_current.answer_phase == ANSWER_CONNECT_SENT &&
+            r35_read_be16(sent_frame + 14) == 2 &&
+            r35_read_be16(sent_frame + 16) == 0x000c);
+        before_exit = sends;
+        command("call-answer 16\n");
+        peer_message(answer_pair + 1, 0, cursor, connect_ack, NULL, 0);
+        peer_message(answer_pair, 0, cursor + 2, connect_ack, NULL, 0);
+        peer_message(answer_pair, 0, cursor, voice_ack, NULL, 0);
+        assert(sends == before_exit && p134_current.answer_phase == ANSWER_CONNECT_SENT);
+        peer_message(answer_pair, 0, cursor, connect_ack, NULL, 0);
+        assert(p134_current.answer_phase == ANSWER_MEDIA && !p139_tx.channel);
+        peer_message(answer_pair, R35_CTP_FLAG_DATA, cursor, connect_ack,
+            talk_short, sizeof(talk_short));
+        tick(); /* The RTPC from before CONNECT ACK cannot bind. */
+        assert(!p139_tx.channel && p136_call_deadline == unattended);
+        receive(0, talk_open, sizeof(talk_open));
+        partial_next_write = 11;
+        tick();
+        assert(p12_tx_pending && !p139_tx.channel);
+        block_write = FALSE;
+        assert(p12_flush_tx());
+        tick();
+        assert(p134_current.answer_phase == ANSWER_BOUND && p139_tx.channel == talk_channel &&
+            !p136_call_deadline && p139_rx.stage == AUDIO_RX);
+
+        char talk_line[400], talk_pcm[2 * P139_SAMPLES + 1];
+        memset(talk_pcm, '5', sizeof(talk_pcm) - 1);
+        talk_pcm[sizeof(talk_pcm) - 1] = 0;
+        snprintf(talk_line, sizeof(talk_line), "audio t a16 %u %lld %s\n",
+            p139_tx.revision, (long long)(time_us + 60000), talk_pcm);
+        command(talk_line);
+        assert(read_le16(audio_datagram + 4) == talk_channel && audio_sends == 1);
+        command("audio m a16\n");
+        assert(!p139_tx.count && p139_tx.channel == talk_channel);
+        write_le16(audio_datagram + 4, answered_rx);
+        assert(p139_receive_audio(audio_datagram, sizeof(audio_datagram)) && p139_rx.received);
+        talk_short[2] = 0x98;
+        peer_message(answer_pair, R35_CTP_FLAG_DATA, p134_current.cursor, connect_ack,
+            talk_short, sizeof(talk_short));
+        command(talk_line);
+        assert(!p139_tx.channel && audio_sends == 1 && p139_peer_close_pending(16));
+
+        time_us = unattended;
+        before_exit = sends;
+        command("call-auto 16\n");
+        assert(sends == before_exit && !p128_attached_stopping);
+        time_us = p128_attached_deadline;
+        tick();
+        assert(p128_attached_stopping && !p80_media_forwarding_enabled &&
+            p134_current.exit_phase == P136_EXIT_SENT && r35_call_ready(&g_r35_session));
+        auto_ack = p134_current.exit_ack;
+        tick();
+        assert(p134_current.exit_ack == auto_ack && !p128_attached_release);
+        peer_message(answer_pair, 0, p134_current.cursor, auto_ack, NULL, 0);
+        tick();
+        assert(!r35_call_ready(&g_r35_session) && p128_reserved);
+        rtpc_response(4, answered_rx);
+        rtpc_response(4, answered_video);
+        peer_message(answer_pair, 0, p134_current.cursor,
+            (guint8)(p128_attached_sequence + 1u), NULL, 0);
+        assert(p128_reserved && p139_peer_close_pending(16));
+        guint8 talk_close[10] = {0xef, 1, 3, 0, 2, 0, 0, 0};
+        write_le16(talk_close + 8, talk_channel);
+        receive(0, talk_close, sizeof(talk_close));
+        tick();
+        assert(!p128_reserved && !p128_attached_generation);
+
+        /* The same scoped ACK is stale after the Answer wait expires. */
+        incoming_ring(answer_pair + 2, 0);
+        incoming_capabilities(answer_pair + 2);
+        command("call-answer 17\n");
+        peer_message(answer_pair + 2, 0, p134_current.cursor, p134_current.answer_ack, NULL, 0);
+        tick();
+        assert(p134_current.answer_phase == ANSWER_CONNECT_SENT);
+        time_us = p134_current.answer_deadline;
+        peer_message(answer_pair + 2, 0, p134_current.cursor, p134_current.answer_ack, NULL, 0);
+        tick();
+        assert(p134_current.answer_phase == ANSWER_FAILED && !p139_tx.channel &&
+            r35_call_ready(&g_r35_session) && p128_reserved);
+        before_exit = sends;
+        command("call-answer 17\n");
+        assert(sends == before_exit);
+        peer_message(answer_pair + 2, R37_CTP_FLAG_FIN, p134_current.cursor,
+            0, release, sizeof(release));
+        guint16 failed_video = p128_attached_channel;
+        tick();
+        rtpc_response(4, failed_video);
+        assert(!p128_reserved);
+        printf("P139_NATIVE_ATTACHED_ANSWER_CAP=PASS\n");
         return 0;
     }
 

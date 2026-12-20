@@ -1092,40 +1092,61 @@ async function main() {
     assert.deepEqual(exitResult, {disconnected: false, same: true, released: true, sent: 1});
     console.log("P136_EXPLICIT_EXIT_BROWSER_MOCK=PASS");
 
-    const haHangup = await page.evaluate(async () => {
-      const viewer = document.createElement("miniapp-webcodecs-viewer");
-      viewer.hass = {callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
-      viewer.embedded = true;
-      viewer.eventId = "synthetic-ring";
-      viewer.cameras = [{entityId: "camera.comelit_entrance",
-        name: "Entrance", kind: "intercom_entrance"}];
-      document.body.append(viewer);
-      try {
-        await viewer._start();
-        const socket = viewer._socket;
-        await new Promise(resolve => setTimeout(resolve, 20));
-        const button = viewer.shadowRoot.querySelector("[data-hangup]");
-        const hiddenBeforeAdmission = button.hidden;
-        socket.emitText({type: "intercom_media_ready", hangup: true});
-        viewer.blockPresentation(true);
-        button.click();
-        viewer.blockPresentation(false);
-        button.click();
-        button.click();
-        socket.emitText({type: "hangup_result", released: false});
-        return {
-          hiddenBeforeAdmission, offered: !button.hidden, attempted: button.disabled,
-          status: viewer.shadowRoot.querySelector("[data-hangup-status]").textContent,
-          commands: socket.sent.map(raw => JSON.parse(raw).type),
-        };
-      } finally {
-        viewer.remove();
-      }
-    });
-    assert.deepEqual(haHangup, {
-      hiddenBeforeAdmission: true, offered: true, attempted: true,
-      status: "Завершение вызова не подтверждено.", commands: ["webcodecs", "hangup"],
-    });
+    for (const miniApp of [false, true]) {
+      const result = await page.evaluate(async miniApp => {
+        const viewer = document.createElement("miniapp-webcodecs-viewer");
+        viewer.hass = {comelitMiniApp: miniApp,
+          callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
+        viewer.embedded = true;
+        viewer.eventId = "synthetic-ring";
+        viewer.cameras = [{entityId: "camera.comelit_entrance",
+          name: "Entrance", kind: "intercom_entrance"}];
+        document.body.append(viewer);
+        try {
+          await viewer._start();
+          const socket = viewer._socket;
+          await new Promise(resolve => setTimeout(resolve, 20));
+          const answer = viewer.shadowRoot.querySelector("[data-answer]");
+          const hangup = viewer.shadowRoot.querySelector("[data-hangup]");
+          const mic = viewer.shadowRoot.querySelector("[data-mic]");
+          const hiddenBeforeAdmission = answer.hidden && hangup.hidden;
+          socket.emitText({
+            type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing",
+          });
+          const answerOffered = !answer.hidden;
+          const micBeforeAnswer = mic.disabled;
+          viewer.blockPresentation(true);
+          answer.click();
+          hangup.click();
+          viewer.blockPresentation(false);
+          answer.click();
+          answer.click();
+          socket.emitText({type: "answer_result", accepted: true});
+          socket.emitText({type: "audio", v: 1, tx: false, call_phase: "answering"});
+          const micBeforeBinding = mic.disabled;
+          socket.emitText({type: "audio", v: 1, tx: true, binding: 4, call_phase: "in_call"});
+          const micAfterBinding = !mic.disabled;
+          hangup.click();
+          hangup.click();
+          socket.emitText({type: "hangup_result", released: false});
+          return {
+            hiddenBeforeAdmission, answerOffered, answerHidden: answer.hidden,
+            micBeforeAnswer, micBeforeBinding, micAfterBinding,
+            offered: !hangup.hidden, attempted: hangup.disabled,
+            status: viewer.shadowRoot.querySelector("[data-hangup-status]").textContent,
+            commands: socket.sent.map(raw => JSON.parse(raw).type),
+          };
+        } finally {
+          viewer.remove();
+        }
+      }, miniApp);
+      assert.deepEqual(result, {
+        hiddenBeforeAdmission: true, answerOffered: true, answerHidden: true,
+        micBeforeAnswer: true, micBeforeBinding: true, micAfterBinding: true,
+        offered: true, attempted: true,
+        status: "Завершение вызова не подтверждено.", commands: ["webcodecs", "answer", "hangup"],
+      });
+    }
 
     for (const [miniApp, sampleRate] of [
       [false, 44100], [false, 48000], [true, 44100], [true, 48000],
@@ -1156,7 +1177,12 @@ async function main() {
           createBuffer(channels, size, rate) {
             return {duration: size / rate, getChannelData: () => new Float32Array(size)};
           }
-          createBufferSource() { return {...node(), start() { played += 1; }}; }
+          createBufferSource() {
+            return {...node(), start() {
+              played += 1;
+              queueMicrotask(() => this.onended?.());
+            }, stop() {}};
+          }
         };
         const devices = {async getUserMedia(options) {
           echoCancellation = options.audio.echoCancellation;
@@ -1176,16 +1202,17 @@ async function main() {
           await viewer._start();
           const socket = viewer.liveSocket || viewer._socket;
           await new Promise(resolve => setTimeout(resolve, 20));
-          socket.emitText({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true});
+          socket.emitText({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true, binding: 4});
           const packet = new Uint8Array(321);
           packet[0] = 0xa1;
           socket.emitBinary(packet.buffer);
           const initiallySilent = played === 0 && requests === 0;
-          viewer.shadowRoot.querySelector("[data-listen]").click();
+          const listen = viewer.shadowRoot.querySelector("[data-listen]");
+          listen.click();
           await Promise.resolve();
           const listenRequest = socket.sent.some(item =>
             typeof item === "string" && JSON.parse(item).action === "listen");
-          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "off"});
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "off"});
           socket.emitBinary(packet.buffer);
           await viewer._toggleMic();
           const denied = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
@@ -1194,8 +1221,27 @@ async function main() {
           const missing = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
           setDevices(devices);
           await viewer._toggleMic();
-          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "ready"});
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "ready"});
           const process = viewer._micProcessor.onaudioprocess;
+          const commandsBeforeMute = socket.sent.length;
+          listen.click();
+          socket.emitBinary(packet.buffer);
+          const speakerOff = listen.textContent === "Включить звук" &&
+            played === 1 && !track.stopped && track.enabled;
+          listen.click();
+          await Promise.resolve();
+          socket.emitBinary(packet.buffer);
+          await Promise.resolve();
+          const speakerOn = listen.textContent === "Выключить звук" &&
+            played === 2 && socket.sent.length === commandsBeforeMute &&
+            viewer.liveSocket === socket && viewer._micProcessor.onaudioprocess === process;
+          viewer._audioContext.createBuffer = () => { throw new Error("playback fixture"); };
+          socket.emitBinary(packet.buffer);
+          const playbackError = listen.textContent === "Включить звук" &&
+            viewer.shadowRoot.querySelector("[data-audio-status]").textContent
+              .includes("Ошибка воспроизведения звука.") &&
+            !track.stopped && viewer.liveSocket === socket &&
+            socket.sent.length === commandsBeforeMute;
           const event = {playbackTime: 0, inputBuffer: {
             getChannelData: () => new Float32Array(512).fill(0.1),
           }};
@@ -1215,7 +1261,7 @@ async function main() {
           process(event);
           const muted = !track.enabled && frames() === beforeMute;
           await viewer._toggleMic();
-          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "ready"});
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "ready"});
           track.dispatchEvent(new Event("ended"));
           process(event);
           process(event);
@@ -1223,7 +1269,7 @@ async function main() {
             frames() === beforeMute && socket.sent.some(item =>
               typeof item === "string" && JSON.parse(item).action === "release");
           await viewer._toggleMic();
-          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, mic: "ready"});
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "ready"});
           const afterPermission = viewer._micProcessor.onaudioprocess;
           Object.defineProperty(document, "hidden", {configurable: true, value: true});
           document.dispatchEvent(new Event("visibilitychange"));
@@ -1234,11 +1280,22 @@ async function main() {
           document.dispatchEvent(new Event("visibilitychange"));
           const videoOpen = viewer.liveSocket === socket;
           const noAutoResume = requests === 3 && !viewer._audioStream;
+          let resolvePermission;
+          setDevices({getUserMedia: () => new Promise(resolve => { resolvePermission = resolve; })});
+          const pendingMic = viewer._toggleMic();
+          const rawBeforeRebind = socket.sent.length;
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 6, mic: "off"});
+          const staleTrack = {stopped: false, stop() { this.stopped = true; }};
+          resolvePermission({getTracks: () => [staleTrack]});
+          await pendingMic;
+          const noStaleClaim = staleTrack.stopped && !viewer._audioStream &&
+            socket.sent.length === rawBeforeRebind;
           const lateMessage = socket.onmessage;
           socket.close();
           lateMessage({data: packet.buffer});
-          return {initiallySilent, listenRequest, frameCallbacks, beforeMute, played, muted, denied, missing,
-            echoCancellation, permissionRevoked, noAutoResume, stopped: track.stopped,
+          return {initiallySilent, listenRequest, speakerOff, speakerOn, playbackError,
+            frameCallbacks, beforeMute, played, muted, denied, missing,
+            echoCancellation, permissionRevoked, noAutoResume, noStaleClaim, stopped: track.stopped,
             afterHide: frames(), videoOpen};
         } finally {
           viewer.remove();
@@ -1255,14 +1312,80 @@ async function main() {
         (_, index) => Math.ceil((index + 1) * samplesPerFrame / 512));
       assert(expectedCallbacks.some((block, index) => block - expectedCallbacks[index - 1] === 1));
       assert.deepEqual(result, {
-        initiallySilent: true, listenRequest: true, frameCallbacks: expectedCallbacks,
-        beforeMute: expectedFrames, played: 1, muted: true,
+        initiallySilent: true, listenRequest: true, speakerOff: true, speakerOn: true,
+        playbackError: true,
+        frameCallbacks: expectedCallbacks, beforeMute: expectedFrames, played: 2, muted: true,
         denied: "Звук включён · Микрофон недоступен.", echoCancellation: true,
         missing: "Звук включён · Микрофон недоступен.", permissionRevoked: true,
-        noAutoResume: true,
+        noAutoResume: true, noStaleClaim: true,
         stopped: true, afterHide: expectedFrames, videoOpen: true,
       });
     }
+
+    // Let Chromium render PCM through the real AudioContext and speaker graph.
+    await page.evaluate(async () => {
+      const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.id = "real-audio-viewer";
+      window.__audioViewer = viewer;
+      viewer.hass = {comelitMiniApp: true};
+      viewer.embedded = true;
+      viewer.cameras = [{entityId: "camera.comelit_entrance",
+        name: "Entrance", kind: "intercom_entrance"}];
+      document.body.append(viewer);
+      await viewer._start();
+      const socket = viewer._socket;
+      await new Promise(resolve => setTimeout(resolve, 20));
+      socket.emitText({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true, binding: 4});
+    });
+    const speaker = page.locator("#real-audio-viewer [data-listen]");
+    await speaker.click();
+    await page.waitForFunction(() => window.__audioViewer._audioListenSocket);
+    const playback = await page.evaluate(() => {
+      const viewer = window.__audioViewer;
+      const socket = viewer.liveSocket;
+      socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "off"});
+      const waiting = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
+      const packet = new ArrayBuffer(321);
+      const pcm = new DataView(packet);
+      pcm.setUint8(0, 0xa1);
+      for (let i = 0; i < 160; i++) pcm.setInt16(1 + i * 2, 8192, true);
+      window.__audioPacket = packet;
+      socket.emitBinary(packet);
+      const [source] = viewer._audioSources;
+      return {waiting, samples: source?.buffer.getChannelData(0)[0],
+        realSource: source instanceof AudioBufferSourceNode};
+    });
+    assert.deepEqual(playback, {waiting: "Ожидаем аудио…", samples: 0.25, realSource: true});
+    await page.waitForFunction(() =>
+      window.__audioViewer.shadowRoot.querySelector("[data-audio-status]").textContent ===
+        "Звук включён"
+    );
+    const interruptedPlayback = await page.evaluate(async () => {
+      const viewer = window.__audioViewer;
+      const socket = viewer.liveSocket;
+      const listen = viewer.shadowRoot.querySelector("[data-listen]");
+      socket.emitBinary(window.__audioPacket);
+      const queued = viewer._audioSources.size;
+      listen.click();
+      socket.emitBinary(window.__audioPacket);
+      const cleared = viewer._audioSources.size === 0;
+      listen.click();
+      viewer.blockPresentation(true);
+      await Promise.resolve();
+      viewer.blockPresentation(false);
+      const result = {
+        queued, cleared, socketOpen: viewer.liveSocket === socket,
+        reset: listen.textContent === "Включить звук",
+        commands: socket.sent.map(item => JSON.parse(item).action).filter(Boolean),
+      };
+      viewer.remove();
+      delete window.__audioViewer;
+      delete window.__audioPacket;
+      return result;
+    });
+    assert.deepEqual(interruptedPlayback, {
+      queued: 1, cleared: true, socketOpen: true, reset: true, commands: ["listen", "off"],
+    });
 
     // Activity is sent only on the negotiated current Mini App Entrance
     // socket, and never while hidden, blocked, or Telegram-deactivated.
