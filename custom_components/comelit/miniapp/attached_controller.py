@@ -107,13 +107,26 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
             return None
         call = runtime.call_status()
         if (
-            call["state"] == "ringing"
+            (call["state"] in {"ringing", "answering", "in_call"}
+             or call.get("last_error") == "answer_unconfirmed")
             and call["panel"] == "entrance"
             and call["event_id"] == event_id
             and call["media_attached"] is True
         ):
             return owner
         return None
+
+    def request_attached_answer(
+        self, event_id: str, lease: MiniAppAttachedWebCodecsEntranceLease,
+    ) -> bool:
+        owner = lease.native_owner
+        session, runtime, _ = self._miniapp_attached_runtime()
+        return bool(
+            not lease.released and runtime is not None and session is lease.session
+            and owner is not None
+            and self.attached_webcodecs_owner(event_id, check_sdp=False) is owner
+            and runtime.request_attached_answer(owner)
+        )
 
     async def async_exit_attached_call(
         self, event_id: str, lease: MiniAppAttachedWebCodecsEntranceLease,

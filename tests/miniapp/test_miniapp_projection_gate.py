@@ -214,6 +214,10 @@ def test_projected_call_state_controls_attached_join_without_auto_open(tmp_path)
             "media_attached": True, "private_runtime_field": "not-projected"}
     cases = [
         _case("attached", _RELEASED, call_state="ringing", call_attributes=live),
+        _case("answering", _RELEASED, call_state="answering", call_attributes=live),
+        _case("in-call", _RELEASED, call_state="in_call", call_attributes=live),
+        _case("answer-unknown", _RELEASED, call_state="error",
+              call_attributes=dict(live, last_error="answer_unconfirmed")),
         _case("waiting", _RELEASED, call_state="ringing",
               call_attributes=dict(live, media_attached=False)),
         _case("foreign-panel", _RELEASED, call_state="ringing",
@@ -249,7 +253,9 @@ def test_projected_call_state_controls_attached_join_without_auto_open(tmp_path)
         assert row["after"] == row["before"], row
         assert row["registryError"] is None, row
         assert row["viewerOpen"] is False, row
-    for name in set(rows) - {"attached"}:
+    for name in ("answering", "in-call", "answer-unknown"):
+        assert rows[name]["before"] == joined, rows[name]
+    for name in set(rows) - {"attached", "answering", "in-call", "answer-unknown"}:
         assert rows[name]["before"]["disabled"] is True, rows[name]
 
 def test_p136_b02_projection_requires_literal_scoped_admission(tmp_path):

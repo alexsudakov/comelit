@@ -353,10 +353,14 @@ class ComelitCard extends HTMLElement {
     const panel = state?.attributes?.panel || null;
     const eventId = state?.attributes?.event_id || null;
     const active = ACTIVE_CALL_STATES.has(callState);
+    const error = callState === "error" ? state?.attributes?.last_error : null;
+    const label = error === "answer_unconfirmed" ? "Ответ на вызов не подтверждён"
+      : error === "hangup_unconfirmed" ? "Завершение вызова не подтверждено"
+      : CALL_STATE_LABELS[callState] || callState;
 
     return {
       state: callState,
-      label: CALL_STATE_LABELS[callState] || callState,
+      label,
       panel,
       eventId,
       active,
@@ -942,7 +946,8 @@ class ComelitCard extends HTMLElement {
       if (call?.state === "idle" && callAttrs.media_attached === false) {
         channelState = previewReady ? "idle" : "connecting";
       } else if (
-        call?.state === "ringing" &&
+        (["ringing", "answering", "in_call"].includes(call?.state) ||
+          callAttrs.last_error === "answer_unconfirmed") &&
         callAttrs.panel === "entrance" &&
         typeof callAttrs.event_id === "string" &&
         callAttrs.event_id.length > 0
@@ -1525,9 +1530,10 @@ class ComelitCard extends HTMLElement {
     }
     if (this._intercomViewerElement?.hangupPending) {
       return state?.state === "idle" || (attrs?.event_id === intent.eventId &&
-        ["ringing", "ending", "error"].includes(state?.state));
+        (ACTIVE_CALL_STATES.has(state?.state) || state?.state === "error"));
     }
-    return state?.state === "ringing" && attrs?.panel === "entrance" &&
+    return (["ringing", "answering", "in_call"].includes(state?.state) ||
+      attrs?.last_error === "answer_unconfirmed") && attrs?.panel === "entrance" &&
       attrs.event_id === intent.eventId && attrs.media_attached === true;
   }
 

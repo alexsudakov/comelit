@@ -200,9 +200,11 @@ P122 важный урок: старый predicate `ENTRANCE_SIGNAL_OBSERVE_MEDI
 
 ## 6. Входящий звонок и call state
 
+Реконструкция явно принятого и завершённого входящего вызова приведена в §8.7. Здесь описана база P139B/C.
+
 ### 6.1 Listener и detection
 
-`ring_event.py`: closed mapping, только DEVICE_TO_CLIENT CALL_INIT с согласованным panel, отсутствие/conflict/unknown fail closed. Первичный [Ring Event Contract](../safety-poc/docs/RING_EVENT_CONTRACT.md) физически подтверждает Entrance, но не глобальный call_id. `runtime.py` нормализует native markers, backend event `comelit_ring`, локальный event_id связывает snapshot, recording, UI и interaction. `sensor.comelit_call_state` — backend authority, не DOM/video state. `call_state.py` содержит idle/ringing/answering/in_call/ending/error; текущий tracker begin→ringing, remote_release→idle, ошибки active call→error; наличие enum answering/in_call не реализует Answer/duplex. Runtime timeout 120 s — bounded local call state error, не remote release.
+`ring_event.py`: closed mapping, только DEVICE_TO_CLIENT CALL_INIT с согласованным panel, отсутствие/conflict/unknown fail closed. Первичный [Ring Event Contract](../safety-poc/docs/RING_EVENT_CONTRACT.md) физически подтверждает Entrance, но не глобальный call_id. `runtime.py` нормализует native markers, backend event `comelit_ring`, локальный event_id связывает snapshot, recording, UI и interaction. `sensor.comelit_call_state` — backend authority, не DOM/video state. `call_state.py` содержит idle/ringing/answering/in_call/ending/error; tracker публикует переходы по native evidence из §8.7. Таймер 120 s сам по себе не подтверждает завершение вызова.
 
 ### 6.2 Входящая attached media: почему bare MEDIAREQ26 не работает
 
@@ -328,6 +330,30 @@ All 2759 C2D packets in these four contexts have wrapper bytes 0–1 = 00 06, by
 P2P TX uses the same observed UDP flow as the PseudoTCP control packets (opposite direction for RX); the media datagram itself is not a PseudoTCP segment. Direct capture instead carries control over TCP and the same wrapper over UDP. The capture-derived TX serializer is therefore: 00 06 + LE16(RTP length) + LE16(peer RTPC channel) + 00 00 + RTP. For this profile 180 bytes total. Do not copy captured IDs, RTP seeds, or use length alone for demux. Require generation-scoped peer RTPC OPEN/response and short request binding, explicit mic permission and valid current transport; no TX on ambiguous binding. Peer STOP may carry zero channel in historical teardown (observed August and September); do not generalize current receive-only nonzero-channel rejection to all official STOP forms, or interpret it as call RELEASE.
 
 This supersedes §8.5's unknown wrapper byte/channel mapping for the observed profile: TX_WIRE_FORMAT=CAPTURE_VALIDATED, PEER_CHANNEL_BINDING=CAPTURE_CORRELATED, P2P_DATAGRAM_EGRESS=CAPTURE_VALIDATED. Exact proprietary viper_channel_send internal call chain remains NOT_PROVEN; it is not required to reproduce the observed datagram using the existing native ICE datagram API, but the new helper path must be implemented and qualified offline and physically accepted separately. No production code, runtime tests or live TX performed. AUDIO_TRANSPORT_WIRE_RESEARCH_READY for the observed profile; implementation and physical acceptance remain NOT_RUN. Other uploaded captures were screened for wrapped RTP, not exhaustively decoded. No raw payloads or device identifiers published.
+
+### 8.7 P139D — Answer и Hangup входящего вызова (2026-12-20)
+
+Источник — переданная владельцем реконструкция PseudoTCP/CTP официального клиента, SHA-256 `bf6d9eb8ea4cf274832e44c96046224798c3e5a919a1d1c9f121b9f1085fd66a`. Владелец подтвердил нажатия зелёной и красной трубок. Исходный захват здесь повторно не анализировался.
+
+**OBSERVED**
+
+- После последнего входящего INVITE клиент открыл локальный RTPC для RX и отправил MEDIAREQ10 OPEN для этого канала. Позже клиент отправил MEDIAREQ26 OPEN для отдельного видеоканала.
+- Клиент отправил VOICE_STATUS (BE opcode `0x0070`, длина 14, десять байтов логического источника текущего CTP и `01 00`) и получил ACK. Следом отправил CONNECT (`0x000c`, DATA, длина 2) и получил scoped ACK.
+- После этого peer прислал RTPC OPEN с transport=1 и MEDIAREQ10 OPEN на один и тот же peer-канал. Зафиксирован ответ клиента со status=0. Затем зарегистрированы 897 пакетов PT8 TX по peer-каналу и 1064 пакета PT8 RX по локальному каналу. В двух других входящих вызовах без CONNECT PT8 не наблюдался.
+- Клиент закрыл локальные RX-аудио и видео RTPC с успешными ответами и отправил RELEASE (DATA, reason=0). Получил scoped empty ACK и отдельный FIN. После этого peer прислал CLOSE своего канала и получил ответ клиента. Клиент отправил audio STOP `0x98` и video STOP `0x94` как DATA, затем VOICE_STATUS с `00 00` как DATA+FIN. Все три последние CTP записи получили подтверждение.
+
+**INFERRED — сопоставление с реализацией**
+
+- §8.5 — исторический аудит. §8.6 подтверждает аудиообёртку и направленность привязки для исследованных preview-профилей. Новое наблюдение расширяет доказательства направленности на один отвеченный incoming context и связывает появление PT8 с отдельной фазой Answer. Локальный RX OPEN и запуск видео возможны до CONNECT. VOICE_STATUS с флагами 1/0 наблюдался при ответе и завершении. Значение этих флагов при mute и условия, при которых обязателен VOICE_STATUS, неизвестны.
+- Для §6 подтверждение CONNECT должно соответствовать отправленной через P12 операции текущего native вызова. Существующая проверка P136 RELEASE показывает, как сопоставлять пару логических ролей, обратное CTP-соединение, receive cursor и ожидаемый ACK после полного flush. Для Answer нужен также связанный post-CONNECT media exchange. Совпадающие peer short OPEN текущего CTP и RTPC OPEN текущего транспорта дают привязку, когда локальный status=0 действительно отправлен. Сам status=0 является локальным ответом, поэтому не заменяет scoped подтверждение CONNECT или peer OPEN. Media binding доказывает готовность пути. Фактическое локальное воспроизведение устанавливается отдельно по данным аудио.
+- На базе P139B/C `p134_receive_call` разбирает входящий CONNECT и короткий media request, а `p139_audio_control` принимает peer RTPC OPEN для preview. В базе отсутствуют исходящая операция Answer и attached TX binding. `p136_exit_drive` уже отправляет RELEASE reason=0 и `p136_exit_receive_ack` проверяет scoped ACK. Подтверждение call terminal и STOP/CLOSE для reservation остаются самостоятельными доказательствами.
+- Наблюдавшийся порядок teardown относится к одному вызову. Реконструкция не устанавливает обязательность отдельного FIN, порядок относительно STOP/CLOSE или поведение при потере/пересечении сообщений. Номера каналов, CTP sequence и интервалы из записи не являются константами реализации.
+
+**Реализация P139D**
+
+- Источник команды Answer — явное действие авторизованного attached viewer текущего события. Native принимает VOICE_STATUS ACK и CONNECT ACK после полного flush соответствующей записи. Проверяются та же native generation, внешний CTPP канал, обратная CTP-пара, логические роли, RX cursor и ожидаемый TX ACK. На время Answer ACK окна обычный empty-DATA refresh отложен, поскольку он мог бы получить такой же ACK. CONNECT ACK публикует `answering`; переход в `in_call` требует matching short OPEN и RTPC OPEN, полученных после CONNECT ACK, и полного flush локального ответа RTPC.
+- Hangup, scoped explicit app_exit и cap отвеченного вызова используют существующую one-shot операцию RELEASE reason=0. Scoped RELEASE или подтверждение отправленного RELEASE устанавливают call terminal. Локальные media close, подтверждение video STOP и закрытие принятого peer RTPC проверяются независимо при освобождении reservation. Для teardown используется действующий P136 профиль. Обязательность дополнительного VOICE_STATUS с `00 00` или отдельного FIN по одному наблюдению не установлена.
+- При неизвестном результате Answer TX закрыт и попытка не повторяется. Политика unattended применяется к вызову без начатого явного Answer. При неопределённом исходе автоматически завершать его как неотвеченный нельзя. Готовность binding не устанавливает слышимость, акустическое эхо или фактическую задержку.
 
 ## 9. Media refresh, lifetime и cutoff
 

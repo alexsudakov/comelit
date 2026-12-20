@@ -115,6 +115,8 @@
       };
       this._audioPageHide = () => this._stopAudio();
       this._audioRequest = 0;
+      this._playbackRequest = 0;
+      this._audioSources = new Set();
       this._backlogSince = null;
       this._pendingReceives = [];
       this._pendingDecodeStarts = [];
@@ -266,6 +268,27 @@
       return Boolean(this._running && this._hangupAttempted && !this._hangupSettled);
     }
 
+    _requestAnswer() {
+      const socket = this.liveSocket;
+      if (!socket || this._callPhase !== "ringing" || this._answerAttempted ||
+          this._hangupAttempted || this._presentationBlocked || document.hidden) return;
+      this._answerAttempted = true;
+      this._answerMessage = "Запрос ответа…";
+      try {
+        socket.send(JSON.stringify({type: "answer"}));
+      } catch (_) {
+        this._answerMessage = "Ответ на вызов не подтверждён.";
+      }
+      this._syncControls();
+    }
+
+    _setCallPhase(phase) {
+      this._callPhase = phase;
+      if (phase === "answering") this._answerMessage = "Подключение разговора…";
+      if (phase === "in_call" || phase === "ending") this._answerMessage = "";
+      if (phase === "error") this._answerMessage = "Ответ на вызов не подтверждён.";
+    }
+
     _requestHangup() {
       const socket = this.liveSocket;
       if (!socket || !this._hangupAvailable || this._hangupAttempted ||
@@ -329,7 +352,8 @@
     _audioCommand(action, socket = this.liveSocket) {
       if (!socket) return false;
       try {
-        socket.send(JSON.stringify({type: "audio", v: 1, action}));
+        const binding = action === "claim" ? {binding: this._micBinding} : {};
+        socket.send(JSON.stringify({type: "audio", v: 1, action, ...binding}));
         return true;
       } catch (_) {
         return false;
@@ -354,25 +378,40 @@
 
     async _listenAudio() {
       const socket = this.liveSocket;
-      if (!this._audioAvailable || !this._audioCurrent(socket) || this._audioListening) return;
+      if (!this._audioAvailable || !this._audioCurrent(socket)) return;
+      if (this._audioListening) {
+        this._stopPlayback();
+        return;
+      }
+      if (this._audioListenSocket === socket && this._audioRxState === "unavailable") {
+        this._stopPlayback("Звук недоступен.");
+        return;
+      }
+      const request = ++this._playbackRequest;
       this._audioListening = true;
-      this._audioRxMessage = "Запрашиваем звук…";
+      this._audioRxMessage = "Ожидаем аудио…";
       this._syncControls();
       try {
         const context = this._audioContextForGesture();
         await context.resume();
-        if (context !== this._audioContext || !this._audioCurrent(socket)) return;
-        if (!this._audioCommand("listen", socket)) throw new Error("audio_transport");
-      } catch (_) {
-        if (socket === this.liveSocket && this._audioListening) {
-          this._stopAudio("Не удалось включить звук.");
+        if (request !== this._playbackRequest) return;
+        if (context !== this._audioContext || !this._audioCurrent(socket)) {
+          this._stopPlayback();
+          return;
         }
+        if (context.state !== "running") throw new Error("audio_unavailable");
+        if (this._audioListenSocket !== socket) {
+          if (!this._audioCommand("listen", socket)) throw new Error("audio_transport");
+          this._audioListenSocket = socket;
+        }
+      } catch (_) {
+        if (request === this._playbackRequest) this._stopPlayback("Не удалось включить звук.");
       }
     }
 
     async _toggleMic() {
       const socket = this.liveSocket;
-      if (!this._audioCurrent(socket) || !this._audioTx) return;
+      if (!this._audioCurrent(socket) || !this._audioTx || this._micBinding === null) return;
       if (this._audioStream) {
         const mute = this._micState !== "muted";
         this._micState = mute ? "muted" : "pending";
@@ -491,8 +530,10 @@
 
     _playAudio(data) {
       const context = this._audioContext;
+      const socket = this.liveSocket;
       if (!this._audioListening || context?.state !== "running" ||
-          !this._audioCurrent(this.liveSocket) || data.byteLength !== 1 + AUDIO_SAMPLES * 2) return;
+          this._audioListenSocket !== socket || !this._audioCurrent(socket) ||
+          data.byteLength !== 1 + AUDIO_SAMPLES * 2) return;
       const now = context.currentTime;
       const next = this._audioPlayAt || 0;
       if (next - now > 0.08) return;
@@ -503,14 +544,41 @@
         const samples = buffer.getChannelData(0);
         for (let i = 0; i < samples.length; i++) samples[i] = pcm.getInt16(i * 2, true) / 32768;
         const source = context.createBufferSource();
+        this._audioSources.add(source);
         source.buffer = buffer;
         source.connect(context.destination);
-        source.onended = () => source.disconnect();
+        source.onended = () => {
+          if (!this._audioSources.delete(source)) return;
+          source.disconnect();
+          if (this._audioCurrent(socket) && this._audioRxMessage !== "Звук включён") {
+            this._audioRxMessage = "Звук включён";
+            this._syncControls();
+          }
+        };
         source.start(start);
         this._audioPlayAt = start + buffer.duration;
       } catch (_) {
-        this._stopAudio("Ошибка воспроизведения звука.");
+        this._stopPlayback("Ошибка воспроизведения звука.");
       }
+    }
+
+    _stopPlayback(message = "") {
+      ++this._playbackRequest;
+      this._audioListening = false;
+      this._audioRxMessage = message;
+      this._audioPlayAt = 0;
+      for (const source of this._audioSources) {
+        source.onended = null;
+        source.disconnect();
+        try {
+          source.stop();
+        } catch (_) {
+          // A buffer source that failed before start is already disconnected.
+        }
+      }
+      this._audioSources.clear();
+      if (!this._audioStream && this._micState !== "pending") this._closeAudioContext();
+      this._syncControls();
     }
 
     _stopMic(message = "", release = true) {
@@ -539,28 +607,32 @@
     }
 
     _stopAudio(message = "") {
-      if (this._audioListening || this._audioStream || this._micState === "pending") {
+      if (this._audioListenSocket || this._audioStream || this._micState === "pending") {
         this._audioCommand("off");
       }
-      this._audioListening = false;
-      this._audioRxMessage = message;
+      this._audioListenSocket = null;
+      this._audioRxState = null;
+      this._stopPlayback(message);
       this._stopMic("", false);
     }
 
     _audioStatus(message) {
-      this._audioTx = message.tx === true;
-      if (this._audioListening) {
-        if (message.rx === "ready") this._audioRxMessage = "Звук включён";
-        if (message.rx === "unavailable") {
-          this._audioListening = false;
-          this._audioRxMessage = "Звук недоступен.";
-          if (!this._audioStream) this._closeAudioContext();
+      if (message.call_phase) this._setCallPhase(message.call_phase);
+      const binding = Number.isInteger(message.binding) ? message.binding : null;
+      const bindingChanged = binding !== this._micBinding;
+      this._micBinding = binding;
+      this._audioTx = message.tx === true && binding !== null;
+      if (this._audioListenSocket) {
+        this._audioRxState = message.rx;
+        if (this._audioListening && message.rx === "unavailable") {
+          this._stopPlayback("Звук недоступен.");
         }
       }
       if (message.mic === "busy") {
         this._stopMic("Микрофон уже используется в другом окне.", false);
       } else if (message.mic === "unavailable" ||
-                 (!this._audioTx && (this._audioStream || this._micState === "pending"))) {
+                 ((!this._audioTx || bindingChanged) &&
+                   (this._audioStream || this._micState === "pending"))) {
         this._stopMic("Передача звука недоступна.", false);
       } else if (this._audioStream && message.mic === "ready" && this._micState === "pending") {
         this._micState = "ready";
@@ -771,11 +843,13 @@
               Статус: <b data-status>${this._running ? "подключение" : "ожидание"}</b>
             </div>
             <div data-audio-controls hidden>
-              <button type="button" data-listen>Включить звук</button>
+              <button type="button" data-listen aria-pressed="false">Включить звук</button>
               <button type="button" data-mic>Включить микрофон</button>
               <span role="status" data-audio-status></span>
             </div>
-            <button type="button" data-hangup hidden>Положить трубку</button>
+            <button type="button" data-answer hidden>Ответить</button>
+            <span data-answer-status role="status" hidden></span>
+            <button type="button" data-hangup hidden>Завершить вызов</button>
             <span data-hangup-status role="status" hidden></span>
           </div>
         `;
@@ -784,6 +858,9 @@
         );
         this.shadowRoot.querySelector("[data-mic]").addEventListener(
           "click", () => this._toggleMic()
+        );
+        this.shadowRoot.querySelector("[data-answer]").addEventListener(
+          "click", () => this._requestAnswer()
         );
         this.shadowRoot.querySelector("[data-hangup]").addEventListener(
           "click", () => this._requestHangup()
@@ -841,7 +918,9 @@
       if (audio) {
         audio.hidden = !this._running || !this._audioAvailable;
         const listen = audio.querySelector("[data-listen]");
-        listen.disabled = Boolean(this._audioListening || this._presentationBlocked);
+        listen.disabled = this._presentationBlocked;
+        listen.textContent = this._audioListening ? "Выключить звук" : "Включить звук";
+        listen.setAttribute("aria-pressed", String(Boolean(this._audioListening)));
         const mic = audio.querySelector("[data-mic]");
         mic.hidden = !this._audioTalk;
         mic.disabled = !this._audioTx || this._micState === "pending" || this._presentationBlocked;
@@ -849,6 +928,15 @@
           : this._audioStream ? "Выключить микрофон" : "Включить микрофон";
         audio.querySelector("[data-audio-status]").textContent =
           [this._audioRxMessage, this._micMessage].filter(Boolean).join(" · ");
+      }
+      const answer = this.shadowRoot?.querySelector("[data-answer]");
+      if (answer) {
+        answer.hidden = !this._running || this._callPhase !== "ringing";
+        answer.disabled = Boolean(this._presentationBlocked || this._answerAttempted ||
+          this._hangupAttempted);
+        const status = this.shadowRoot.querySelector("[data-answer-status]");
+        status.hidden = !this._answerMessage;
+        status.textContent = this._answerMessage || "";
       }
       const hangup = this.shadowRoot?.querySelector("[data-hangup]");
       if (hangup) {
@@ -918,6 +1006,10 @@
       this._audioAvailable = false;
       this._audioTalk = false;
       this._audioTx = false;
+      this._micBinding = null;
+      this._callPhase = null;
+      this._answerAttempted = false;
+      this._answerMessage = "";
       this._hangupAvailable = false;
       this._hangupAttempted = false;
       this._hangupConfirmed = false;
@@ -1034,6 +1126,13 @@
         this._finishAppExit?.(message.released === true);
         return;
       }
+      if (message.type === "answer_result" && this._answerAttempted) {
+        if (message.accepted !== true && this._callPhase === "ringing") {
+          this._answerMessage = "Ответ на вызов не подтверждён.";
+          this._syncControls();
+        }
+        return;
+      }
       if (message.type === "hangup_result" && this._hangupAttempted) {
         this._hangupSettled = true;
         this._hangupConfirmed = message.released === true;
@@ -1100,8 +1199,10 @@
       if (message.type === "intercom_media_ready") {
         this._audioAvailable = this._embedded && message.audio === 1;
         this._audioTalk = this._audioAvailable && message.talk === true;
-        this._audioTx = this._audioTalk && message.audio_tx === true;
-        this._hangupAvailable = this._embedded && !this._hass?.comelitMiniApp &&
+        this._micBinding = Number.isInteger(message.binding) ? message.binding : null;
+        this._audioTx = this._audioTalk && message.audio_tx === true && this._micBinding !== null;
+        if (this._audioAvailable && message.call_phase) this._setCallPhase(message.call_phase);
+        this._hangupAvailable = this._embedded &&
           this._selectedCamera()?.kind === "intercom_entrance" && message.hangup === true;
         this._syncControls();
         if (message.viewer_activity === true) {

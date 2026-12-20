@@ -256,6 +256,43 @@ def test_native_auto_due_defers_only_for_current_attached_viewers_and_warm_lease
         await dispatch("P128_CALL_RELEASED=2")
         assert runtime.call_status()["state"] == "idle"
         assert not runtime.call_active
+        await dispatch(
+            "P139_AUDIO_READY=true", *_ring(3), "P128_ATTACHED_OWNER=3",
+            "P128_ATTACHED_ACTIVE=3",
+        )
+        owner = runtime.attached_media_owner
+        event_id = runtime.call_status()["event_id"]
+        await dispatch("P139_AUDIO_TX=a3 1 1")
+        assert owner.audio_tx_revision is None
+        assert runtime.request_attached_answer(owner)
+        assert not runtime.request_attached_answer(owner)
+        assert commands[-2:] == [b"audio r a3\n", b"call-answer 3\n"]
+        await dispatch("P139_CALL_ANSWERING=2", "P139_CALL_BOUND=3")
+        assert runtime.call_status()["state"] == "ringing"
+        await dispatch("P139_CALL_ANSWERING=3")
+        assert runtime.call_status()["state"] == "answering"
+        assert not runtime.call_status()["conversation_active"]
+        await dispatch("P139_CALL_BOUND=3", "P139_AUDIO_TX=a3 1 1")
+        assert runtime.call_status()["state"] == "in_call"
+        assert runtime.call_status()["conversation_active"]
+        assert runtime.call_status()["event_id"] == event_id
+        assert runtime._call_state_timeout_task is None
+        first, second = object(), object()
+        assert owner.audio_claim_mic(first) == "ready"
+        assert owner.audio_claim_mic(second) == "busy"
+        await dispatch("P139_AUDIO_TX=a3 2 0")
+        assert owner.audio_mic is None
+        assert owner.audio_claim_mic(second) == "unavailable"
+        await dispatch("P128_ATTACHED_STOPPING=3", "P136_ATTACHED_EXIT_SENT=3")
+        assert runtime.call_status()["state"] == "ending"
+        assert not runtime.call_status()["conversation_active"]
+        assert runtime.call_status()["event_id"] == event_id
+        assert runtime.attached_media_busy
+        await dispatch("P128_CALL_RELEASED=3")
+        assert runtime.call_status()["state"] == "idle"
+        assert runtime.attached_media_busy
+        await dispatch("P128_ATTACHED_TERMINAL=3")
+        assert not runtime.attached_media_busy
         await dispatch()
 
     asyncio.run(scenario())

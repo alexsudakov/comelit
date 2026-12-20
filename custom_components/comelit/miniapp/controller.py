@@ -336,6 +336,8 @@ class ComelitMiniAppController:
             elif (entry.get("platform") == DOMAIN
                   and entry.get("unique_id") == LISTENER_STATUS_UNIQUE_ID):
                 allowed = SAFE_STATE_ATTRIBUTES | {"preview_transport_ready"}
+            elif entry.get("platform") == DOMAIN and entry.get("unique_id") == "comelit_call_state":
+                allowed = SAFE_STATE_ATTRIBUTES | {"last_error"}
             payload[entity_id] = self._safe_state(
                 entity_id,
                 self.hass.states.get(entity_id),

@@ -34,6 +34,7 @@ _ALLOWED_ERRORS = frozenset(
         "listener_stopped_during_call",
         "call_state_timeout",
         "hangup_unconfirmed",
+        "answer_unconfirmed",
     }
 )
 
@@ -119,10 +120,26 @@ class ComelitCallStateTracker:
         self._last_error = next_snapshot.last_error
         return changed
 
-    def release_flushed(self) -> bool:
-        """Project the current native RELEASE write without ending the call."""
+    def answer_acknowledged(self) -> bool:
         if self._state != CALL_STATE_RINGING:
             return False
+        self._state = CALL_STATE_ANSWERING
+        return True
+
+    def answer_bound(self) -> bool:
+        if self._state != CALL_STATE_ANSWERING:
+            return False
+        self._state = CALL_STATE_IN_CALL
+        self._conversation_active = True
+        return True
+
+    def release_flushed(self) -> bool:
+        """Project the current native RELEASE write without ending the call."""
+        can_end = self.active or self._last_error == "answer_unconfirmed"
+        if not can_end or self._state == CALL_STATE_ENDING:
+            return False
+        self._last_error = None
+        self._conversation_active = False
         self._state = CALL_STATE_ENDING
         return True
 

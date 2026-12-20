@@ -17,4 +17,10 @@
 - R11. В карточке Telegram Mini App заменить текст кнопки «Закрыть» красной иконкой телефонной трубки (положить трубку), сохранив существующий handler, scoped explicit app_exit, подтверждение и обработку ошибок. Accessible name/title «Положить трубку»; обычный viewer close не получает новой call-ending authority. В preview сохраняется scoped lease cleanup.
 
 ## Решение владельца 2026-12-17
-R1–R11 согласованы, включая preview talk без искусственного Ring, отмену unattended deadline после подтверждённого Answer, существующую авторизацию без новых ролей, одну scoped Hangup operation при 600 s cap отвеченного вызова и независимое terminal proof. Разговор не записывать. При уходе с экрана микрофон немедленно выключается, обычный viewer close не Hangup; действующий explicit Mini App exit сохраняется. Точный Answer/Hangup wire contract требует проверки incoming evidence. Эти требования расширяют PROJECT_SPEC в scope P139, не отменяя остальные инварианты.
+R1–R11 согласованы, включая preview talk без искусственного Ring, отмену unattended deadline после подтверждённого Answer, существующую авторизацию без новых ролей, одну scoped Hangup operation при 600 s cap отвеченного вызова и независимое terminal proof. Разговор не записывать. При уходе с экрана микрофон немедленно выключается, обычный viewer close не Hangup; действующий explicit Mini App exit сохраняется. Incoming evidence и границы принятого wire contract приведены в §8.7 справочника. Эти требования расширяют PROJECT_SPEC в scope P139, не отменяя остальные инварианты.
+
+## Уточнение 2026-12-20
+
+**OBSERVED.** В реконструкции владельца локальный RX был открыт до Answer. CONNECT получил scoped ACK, затем прошла привязка peer-канала и появился PT8 в обе стороны. При Hangup наблюдался RELEASE с отдельным подтверждением от обмена STOP/CLOSE. [Protocol reference §8.7](../comelit-protocol-reference.md#87-p139d--answer-и-hangup-входящего-вызова-2026-12-20)
+
+**INFERRED для R1/R4/R5/R7.** Включение динамика остаётся локальным действием. Повторный on/off управляет только playback. Подтверждение исходящего CONNECT относится к текущей операции после её полного flush, а переход в `in_call` требует связанного media exchange. Подтверждение RELEASE и доказательство освобождения каналов проверяются независимо. Флаг VOICE_STATUS сам по себе не устанавливает состояние вызова или mute.
