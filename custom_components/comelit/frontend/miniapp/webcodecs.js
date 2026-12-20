@@ -345,7 +345,7 @@
 
     _audioCurrent(socket) {
       return Boolean(socket && socket === this.liveSocket && this._running &&
-        this.isConnected && !this._presentationBlocked && !document.hidden &&
+        this.isConnected && !this._presentationBlocked && !this._hangupAttempted && !document.hidden &&
         window.Telegram?.WebApp?.isActive !== false);
     }
 
@@ -381,10 +381,6 @@
       if (!this._audioAvailable || !this._audioCurrent(socket)) return;
       if (this._audioListening) {
         this._stopPlayback();
-        return;
-      }
-      if (this._audioListenSocket === socket && this._audioRxState === "unavailable") {
-        this._stopPlayback("Звук недоступен.");
         return;
       }
       const request = ++this._playbackRequest;
@@ -513,13 +509,14 @@
           if (socket.bufferedAmount > 0) continue;
           try {
             socket.send(packet);
+            this._stats.audioMicWsFrames += 1;
           } catch (_) {
             this._stopMic("Связь с микрофоном потеряна.");
             return;
           }
           if (this._micState === "ready") {
             this._micState = "active";
-            this._micMessage = "Передаём звук";
+            this._micMessage = "Микрофон включён";
             this._syncControls();
           }
         }
@@ -531,9 +528,10 @@
     _playAudio(data) {
       const context = this._audioContext;
       const socket = this.liveSocket;
+      if (data.byteLength !== 1 + AUDIO_SAMPLES * 2) return;
+      this._stats.audioWsRxFrames += 1;
       if (!this._audioListening || context?.state !== "running" ||
-          this._audioListenSocket !== socket || !this._audioCurrent(socket) ||
-          data.byteLength !== 1 + AUDIO_SAMPLES * 2) return;
+          this._audioListenSocket !== socket || !this._audioCurrent(socket)) return;
       const now = context.currentTime;
       const next = this._audioPlayAt || 0;
       if (next - now > 0.08) return;
@@ -550,6 +548,7 @@
         source.onended = () => {
           if (!this._audioSources.delete(source)) return;
           source.disconnect();
+          this._stats.audioPlaybackCompleted += 1;
           if (this._audioCurrent(socket) && this._audioRxMessage !== "Звук включён") {
             this._audioRxMessage = "Звук включён";
             this._syncControls();
@@ -564,6 +563,10 @@
 
     _stopPlayback(message = "") {
       ++this._playbackRequest;
+      if (this._audioListenSocket) {
+        this._audioCommand("unlisten", this._audioListenSocket);
+        this._audioListenSocket = null;
+      }
       this._audioListening = false;
       this._audioRxMessage = message;
       this._audioPlayAt = 0;
@@ -611,7 +614,6 @@
         this._audioCommand("off");
       }
       this._audioListenSocket = null;
-      this._audioRxState = null;
       this._stopPlayback(message);
       this._stopMic("", false);
     }
@@ -622,11 +624,8 @@
       const bindingChanged = binding !== this._micBinding;
       this._micBinding = binding;
       this._audioTx = message.tx === true && binding !== null;
-      if (this._audioListenSocket) {
-        this._audioRxState = message.rx;
-        if (this._audioListening && message.rx === "unavailable") {
-          this._stopPlayback("Звук недоступен.");
-        }
+      if (this._audioListenSocket && this._audioListening && message.rx === "unavailable") {
+        this._stopPlayback("Звук недоступен.");
       }
       if (message.mic === "busy") {
         this._stopMic("Микрофон уже используется в другом окне.", false);
@@ -798,6 +797,10 @@
         comelitEntranceOpen: false,
         comelitMediaStarted: false,
         attachedWebCodecs: false,
+        audioScope: null,
+        audioWsRxFrames: 0,
+        audioPlaybackCompleted: 0,
+        audioMicWsFrames: 0,
         unsupported: false,
         error: null,
       };
@@ -918,12 +921,13 @@
       if (audio) {
         audio.hidden = !this._running || !this._audioAvailable;
         const listen = audio.querySelector("[data-listen]");
-        listen.disabled = this._presentationBlocked;
+        listen.disabled = this._presentationBlocked || this._hangupAttempted;
         listen.textContent = this._audioListening ? "Выключить звук" : "Включить звук";
         listen.setAttribute("aria-pressed", String(Boolean(this._audioListening)));
         const mic = audio.querySelector("[data-mic]");
         mic.hidden = !this._audioTalk;
-        mic.disabled = !this._audioTx || this._micState === "pending" || this._presentationBlocked;
+        mic.disabled = !this._audioTx || this._micState === "pending" ||
+          this._presentationBlocked || this._hangupAttempted;
         mic.textContent = this._micState === "muted" ? "Включить микрофон"
           : this._audioStream ? "Выключить микрофон" : "Включить микрофон";
         audio.querySelector("[data-audio-status]").textContent =
@@ -1198,6 +1202,10 @@
       }
       if (message.type === "intercom_media_ready") {
         this._audioAvailable = this._embedded && message.audio === 1;
+        if (this._audioAvailable && typeof message.audio_scope === "string" &&
+            /^[ap][0-9]{1,20}$/.test(message.audio_scope)) {
+          this._stats.audioScope = message.audio_scope;
+        }
         this._audioTalk = this._audioAvailable && message.talk === true;
         this._micBinding = Number.isInteger(message.binding) ? message.binding : null;
         this._audioTx = this._audioTalk && message.audio_tx === true && this._micBinding !== null;
@@ -1422,7 +1430,11 @@
       const entrance = this._selectedCamera()?.kind === "intercom_entrance";
       if (entrance) this._clearCanvas();
       this._setStatus("остановлено");
-      if (emit) this._emitFinal(reason);
+      if (emit) {
+        this._emitFinal(reason);
+      } else if (reason === "disconnect" && this._stats.audioScope) {
+        console.log(this._audioReportLines().join("\n"));
+      }
       this._syncControls();
       if (
         (entrance && reason !== "disconnect") ||
@@ -1431,6 +1443,16 @@
         this._notifyEmbeddedTerminal(this._hangupConfirmed ? "call_hangup"
           : this._hangupAttempted ? "call_hangup_unconfirmed" : reason);
       }
+    }
+
+    _audioReportLines() {
+      const s = this._stats;
+      return [
+        `P139_AUDIO_SCOPE=${s.audioScope}`,
+        `P139_AUDIO_BROWSER_RX_FRAMES=${s.audioWsRxFrames}`,
+        `P139_AUDIO_PLAYBACK_COMPLETED_FRAMES=${s.audioPlaybackCompleted}`,
+        `P139_AUDIO_MIC_WS_FRAMES=${s.audioMicWsFrames}`,
+      ];
     }
 
     _emitFinal(reason) {
@@ -1480,6 +1502,7 @@
         `CODEC=${s.codec}`,
         `ZERO_TRANSCODE=${s.zeroTranscode === null ? "n/a" : s.zeroTranscode ? "true" : "false"}`,
         `SOURCE_KIND=${s.sourceKind}`,
+        ...(s.audioScope ? this._audioReportLines() : []),
         "",
         `WS_CONNECT_MS=${s.wsOpenAt ? fmt(s.wsOpenAt - s.startedAt) : "n/a"}`,
         `INTERCOM_MEDIA_READY_MS=${s.intercomMediaReadyAt !== null ? fmt(s.intercomMediaReadyAt - s.startedAt) : "n/a"}`,

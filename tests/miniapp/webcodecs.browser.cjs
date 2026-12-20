@@ -1152,7 +1152,9 @@ async function main() {
       [false, 44100], [false, 48000], [true, 44100], [true, 48000],
     ]) {
       const callbackCount = 40;
-      const result = await page.evaluate(async ({miniApp, sampleRate, callbackCount}) => {
+      const localClose = sampleRate === 48000;
+      const logStart = logs.length;
+      const result = await page.evaluate(async ({miniApp, sampleRate, callbackCount, localClose}) => {
         const viewer = document.createElement("miniapp-webcodecs-viewer");
         viewer.hass = {comelitMiniApp: miniApp,
           callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
@@ -1202,7 +1204,8 @@ async function main() {
           await viewer._start();
           const socket = viewer.liveSocket || viewer._socket;
           await new Promise(resolve => setTimeout(resolve, 20));
-          socket.emitText({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true, binding: 4});
+          socket.emitText({type: "intercom_media_ready", audio: 1, talk: true,
+            audio_tx: true, binding: 4, audio_scope: "p1"});
           const packet = new Uint8Array(321);
           packet[0] = 0xa1;
           socket.emitBinary(packet.buffer);
@@ -1227,13 +1230,17 @@ async function main() {
           listen.click();
           socket.emitBinary(packet.buffer);
           const speakerOff = listen.textContent === "Включить звук" &&
-            played === 1 && !track.stopped && track.enabled;
+            played === 1 && viewer._stats.audioPlaybackCompleted === 1 &&
+            !track.stopped && track.enabled &&
+            JSON.parse(socket.sent.at(-1)).action === "unlisten";
           listen.click();
           await Promise.resolve();
           socket.emitBinary(packet.buffer);
           await Promise.resolve();
           const speakerOn = listen.textContent === "Выключить звук" &&
-            played === 2 && socket.sent.length === commandsBeforeMute &&
+            played === 2 && viewer._stats.audioPlaybackCompleted === 2 &&
+            socket.sent.length === commandsBeforeMute + 2 &&
+            JSON.parse(socket.sent.at(-1)).action === "listen" &&
             viewer.liveSocket === socket && viewer._micProcessor.onaudioprocess === process;
           viewer._audioContext.createBuffer = () => { throw new Error("playback fixture"); };
           socket.emitBinary(packet.buffer);
@@ -1241,7 +1248,8 @@ async function main() {
             viewer.shadowRoot.querySelector("[data-audio-status]").textContent
               .includes("Ошибка воспроизведения звука.") &&
             !track.stopped && viewer.liveSocket === socket &&
-            socket.sent.length === commandsBeforeMute;
+            socket.sent.length === commandsBeforeMute + 3 &&
+            JSON.parse(socket.sent.at(-1)).action === "unlisten";
           const event = {playbackTime: 0, inputBuffer: {
             getChannelData: () => new Float32Array(512).fill(0.1),
           }};
@@ -1255,6 +1263,9 @@ async function main() {
             for (let frame = previous; frame < frames(); frame++) frameCallbacks.push(block);
           }
           const beforeMute = frames();
+          const scopedAudioCounters = viewer._stats.audioScope === "p1" &&
+            viewer._stats.audioWsRxFrames > viewer._stats.audioPlaybackCompleted &&
+            viewer._stats.audioMicWsFrames === beforeMute;
           event.playbackTime = viewer._audioContext.currentTime;
           await viewer._toggleMic();
           process(event);
@@ -1291,12 +1302,23 @@ async function main() {
           const noStaleClaim = staleTrack.stopped && !viewer._audioStream &&
             socket.sent.length === rawBeforeRebind;
           const lateMessage = socket.onmessage;
-          socket.close();
+          if (localClose) {
+            if (miniApp) {
+              const exit = viewer.requestAppExit();
+              socket.emitText({type: "app_exit_result", released: true});
+              if (!await exit) throw new Error("Expected a confirmed Mini App exit");
+            }
+            // The card removes the element and then calls close().
+            viewer.remove();
+            viewer.close();
+          } else {
+            socket.close();
+          }
           lateMessage({data: packet.buffer});
-          return {initiallySilent, listenRequest, speakerOff, speakerOn, playbackError,
+          return {initiallySilent, listenRequest, speakerOff, speakerOn, playbackError, scopedAudioCounters,
             frameCallbacks, beforeMute, played, muted, denied, missing,
             echoCancellation, permissionRevoked, noAutoResume, noStaleClaim, stopped: track.stopped,
-            afterHide: frames(), videoOpen};
+            afterHide: frames(), videoOpen, socketClosed: socket.readyState === WebSocket.CLOSED};
         } finally {
           viewer.remove();
           window.AudioContext = originalContext;
@@ -1305,7 +1327,7 @@ async function main() {
           if (hiddenDescriptor) Object.defineProperty(document, "hidden", hiddenDescriptor);
           else delete document.hidden;
         }
-      }, {miniApp, sampleRate, callbackCount});
+      }, {miniApp, sampleRate, callbackCount, localClose});
       const samplesPerFrame = sampleRate / 50;
       const expectedFrames = Math.floor(callbackCount * 512 / samplesPerFrame);
       const expectedCallbacks = Array.from({length: expectedFrames},
@@ -1313,13 +1335,23 @@ async function main() {
       assert(expectedCallbacks.some((block, index) => block - expectedCallbacks[index - 1] === 1));
       assert.deepEqual(result, {
         initiallySilent: true, listenRequest: true, speakerOff: true, speakerOn: true,
-        playbackError: true,
+        playbackError: true, scopedAudioCounters: true,
         frameCallbacks: expectedCallbacks, beforeMute: expectedFrames, played: 2, muted: true,
         denied: "Звук включён · Микрофон недоступен.", echoCancellation: true,
         missing: "Звук включён · Микрофон недоступен.", permissionRevoked: true,
         noAutoResume: true, noStaleClaim: true,
-        stopped: true, afterHide: expectedFrames, videoOpen: true,
+        stopped: true, afterHide: expectedFrames, videoOpen: true, socketClosed: true,
       });
+      if (localClose) {
+        assert.deepEqual(logs.slice(logStart).filter(line => line.includes("P139_AUDIO_SCOPE=")), [
+          [
+            "P139_AUDIO_SCOPE=p1",
+            "P139_AUDIO_BROWSER_RX_FRAMES=6",
+            "P139_AUDIO_PLAYBACK_COMPLETED_FRAMES=2",
+            `P139_AUDIO_MIC_WS_FRAMES=${expectedFrames}`,
+          ].join("\n"),
+        ]);
+      }
     }
 
     // Let Chromium render PCM through the real AudioContext and speaker graph.
@@ -1384,7 +1416,7 @@ async function main() {
       return result;
     });
     assert.deepEqual(interruptedPlayback, {
-      queued: 1, cleared: true, socketOpen: true, reset: true, commands: ["listen", "off"],
+      queued: 1, cleared: true, socketOpen: true, reset: true, commands: ["listen", "unlisten"],
     });
 
     // Activity is sent only on the negotiated current Mini App Entrance

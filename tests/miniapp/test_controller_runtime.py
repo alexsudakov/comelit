@@ -2486,7 +2486,7 @@ def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_termina
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 
-def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason(monkeypatch):
+def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason(monkeypatch, caplog):
     controller, hass = _controller(surveillance_label="Outside")
     _install_webcodecs_entrance_runtime(hass)
     coordinator = _install_attached_ring_coordinator(hass)
@@ -2495,7 +2495,9 @@ def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason
     async def closing_after_open(_source):
         class _ClosingSource(_AsyncUnitSource):
             async def __anext__(self):
-                raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
+                raise webcodecs_mod.WebCodecsSourceError("source_open_failed") from (
+                    webcodecs_mod.WebCodecsProtocolError("invalid input")
+                )
 
         return _ClosingSource([])
 
@@ -2513,7 +2515,7 @@ def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason
     )
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
-    with _MSEWebSocketPatch(
+    with caplog.at_level(logging.INFO), _MSEWebSocketPatch(
         monkeypatch,
         _attached_command(),
         messages=("wait_forever",),
@@ -2531,6 +2533,8 @@ def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason
         "type": "error",
         "code": "attached_webcodecs_transport_closed",
     }
+    assert "owner=1 cause=source_access_unit_invalid" in caplog.text
+    assert "invalid input" not in caplog.text
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 
@@ -3577,7 +3581,10 @@ class _FakeAttachedRingCoordinator:
 
 
 def _bind_attached_call(hass, coordinator, transport):
-    owner = types.SimpleNamespace(call_handoff=False, inactive=asyncio.Event())
+    owner = types.SimpleNamespace(
+        generation=1, ready=True, call_handoff=False, inactive=asyncio.Event(),
+        finished=asyncio.Event(),
+    )
     transport.owner = owner
     runtime = types.SimpleNamespace(
         attached_media_owner=owner,
@@ -5782,12 +5789,16 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
                     scope = f"p{old.generation}"
                     other = f"p{old.generation + 1}"
                     await lines(p1, f"P139_AUDIO_TX={other} 2 1",
-                                f"P139_AUDIO_RX={other} " + "d5" * 160)
+                                f"P139_AUDIO_RX={other} " + "d5" * 160,
+                                f"P139_AUDIO_RX_COUNT={other} 50")
                     assert old.audio_tx_revision is None and not subscription
                     await lines(p1, f"P139_AUDIO_TX={scope} 2 1",
                                 f"P139_AUDIO_STATE={scope} ready",
+                                f"P139_AUDIO_RX_COUNT={scope} 3",
                                 f"P139_AUDIO_RX={scope} " + "d5" * 160)
                     assert subscription == [None, None, b"\x08\x00" * 160]
+                    assert old.audio_rx_packets == 3 and old.audio_ipc_rx_frames == 1
+                    assert old.audio_tx_packets == 0
                     microphone = object()
                     second_client = object()
                     assert old.audio_claim_mic(microphone) == "ready"
@@ -5810,14 +5821,23 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
                                 f"audio t {scope} 2 {now_us + 60_000} ".encode() + b"55" * 160 + b"\n",
                             ]
                             now_us += 25_000
+                    assert old.audio_tx_packets == 0
+                    await lines(p1, f"P139_AUDIO_TX_COUNT={scope} 2 3 started",
+                                f"P139_AUDIO_TX_COUNT={other} 2 50 sending")
+                    assert old.audio_tx_packets == 3
                     old.audio_release_mic(microphone, mute=True)
                     assert old.audio_mic is microphone
+                    assert not old.audio_frame(microphone, bytes(320))
                     assert commands[-1][1] == f"audio m {scope}\n".encode()
                     command_count = len(commands)
                     old.audio_release_mic(microphone, mute=True)
                     await lines(p1, f"P139_AUDIO_TX={scope} 2 1")
                     assert old.audio_mic is microphone and len(commands) == command_count
+                    assert old.audio_unmute_mic(microphone)
                     await lines(p1, f"P139_AUDIO_TX={scope} 3 0")
+                    await lines(p1, f"P139_AUDIO_TX={scope} 2 1",
+                                f"P139_AUDIO_TX_COUNT={scope} 2 4 sending")
+                    assert old.audio_tx_packets == 0 and not old.audio_unmute_mic(microphone)
                     assert old.audio_mic is None
                     assert not old.audio_frame(microphone, bytes(320))
                     assert old.audio_claim_mic(second_client) == "unavailable"
