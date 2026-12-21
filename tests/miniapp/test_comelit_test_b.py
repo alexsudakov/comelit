@@ -90,6 +90,10 @@ class Harness:
             return None
         receipt = {"reservation": self.reservation, **self.records.sample(scope)}
         if scope is not None:
+            if self.case == "pre_native_only":
+                receipt["native_rx_packets"] = 1
+            if self.case == "pre_ws_only":
+                receipt["first_ws_rx"] = True
             if self.case == "incomplete_evidence":
                 del receipt["native_rx_packets"]
             if self.case == "contradictory_evidence":
@@ -287,9 +291,12 @@ class Harness:
             self.observer_closed.set()
 
     async def audio_status(self, writer):
+        rx = "ready" if self.subscribed else "off"
+        if self.subscribed and self.case == "pre_pending":
+            rx = "pending"
         await self.send(writer, {
             "type": "audio", "v": 1, "audio_scope": "a1", "subscribed": self.subscribed,
-            "rx": "ready" if self.subscribed else "off", "mic": self.mic,
+            "rx": rx, "mic": self.mic,
             "tx": self.binding is not None, "binding": self.binding,
             "call_phase": self.call["state"],
         })
@@ -312,7 +319,8 @@ class Harness:
                 await self.send(writer, header + payload)
                 self.video_units = sequence
             phase = self.call["state"]
-            no_rx = ((phase == "ringing" and self.case == "no_pre_rx")
+            no_rx = ((phase == "ringing" and self.case in {
+                "no_pre_rx", "pre_pending", "pre_native_only", "pre_ws_only"})
                      or (phase == "in_call" and self.case == "no_post_rx"))
             if attached and self.subscribed and not no_rx:
                 self.rx += 1
@@ -408,7 +416,7 @@ class Harness:
         self.operations.append(action)
         assert self.operations.count(action) == 1
         if action == "listen":
-            self.subscribed = True
+            self.subscribed = self.case != "pre_unsubscribed"
             if self.case == "repeated_ring":
                 await self.change(self.call, replace=True)
             if self.case == "replacement":
@@ -530,7 +538,11 @@ class Harness:
     ("open_failed", "FAIL", "media_open_failed", True, False, False),
     ("no_frames", "FAIL", "first_video_missing", True, False, False),
     ("video_stops", "FAIL", "video_stalled", True, False, False),
-    ("no_pre_rx", "FAIL", None, True, True, True),
+    ("no_pre_rx", "PASS", None, True, True, True),
+    ("pre_pending", "HOLD", "pre_answer_rx_not_ready", True, False, False),
+    ("pre_unsubscribed", "HOLD", "pre_answer_rx_not_ready", True, False, False),
+    ("pre_native_only", "HOLD", "contradictory_rx_evidence", True, False, False),
+    ("pre_ws_only", "HOLD", "contradictory_rx_evidence", True, False, False),
     ("no_post_rx", "FAIL", None, True, True, True),
     ("answer_unbound", "HOLD", "answer_or_binding_unconfirmed", True, True, False),
     ("no_binding", "HOLD", "answer_or_binding_unconfirmed", True, True, False),
@@ -562,8 +574,15 @@ def test_one_call(case, outcome, reason, opened, answered, hung_up):
     } == report["operations"]
     assert report["client_tx_frames"] == len(harness.tx_times)
     if case == "no_pre_rx":
-        assert report["functional_failures"] == ["before_answer_rx_missing"]
+        assert report["functional_failures"] == []
+        phases = {row["phase"]: row for row in report["phases"]}
+        assert phases["before_answer"]["client_rx_frames"] == 0
+        assert phases["after_answer"]["client_rx_frames"] > 0
+        assert phases["tx_window"]["client_rx_frames"] > 0
+        assert phases["muted_and_released"]["native_tx_stopped"] is True
         assert report["phases"][-1]["phase"] == "preview_closed"
+    if case == "no_post_rx":
+        assert "after_answer_rx_missing" in report["functional_failures"]
     if case in {"binding_changed", "mic_revoke"}:
         assert 4 <= len(harness.tx_times) < 100
     if case in {"success", "no_pre_rx", "no_post_rx", "tx_after_mute"}:
