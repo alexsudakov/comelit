@@ -1,6 +1,7 @@
 """Finite Test B scenarios across real loopback HTTP and WebSocket connections."""
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 import importlib.util
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import struct
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,13 +34,22 @@ TIMING = client.Timing(ring=0.25, io=1, phase=0.35, terminal=0.45,
 
 
 class Harness:
-    def __init__(self, case):
+    def __init__(self, case, *, deferred=False, clock=None):
         self.case = case
+        self.deferred = deferred
+        self.clock = clock
         self.call = self.call_state("idle", None, None)
         self.ready_at = (client.utcnow() - timedelta(seconds=1)).isoformat()
         self.reconnects = 0
+        self.listener_phase = "ready"
+        self.listener_cycle = 3300
         self.observer = None
         self.armed = asyncio.Event()
+        self.observer_closed = asyncio.Event()
+        self.pings = asyncio.Queue()
+        self.cancelled = False
+        self.logs_alive = True
+        self.second_ring = False
         self.tasks = set()
         self.writers = set()
         self.operations = []
@@ -66,11 +77,12 @@ class Harness:
         }}
 
     def listener_state(self):
-        return {"entity_id": client.LISTENER, "state": "ready", "attributes": {
+        return {"entity_id": client.LISTENER, "state": self.listener_phase, "attributes": {
             "last_ready": self.ready_at, "reconnect_count": self.reconnects,
-            "listener_ready": True, "supervisor_running": True, "runtime_running": True,
+            "listener_ready": self.listener_phase == "ready", "supervisor_running": True,
+            "runtime_running": self.listener_phase != "reconnecting",
             "preview_transport_ready": True, "media_paused": False,
-            "cycle_duration_seconds": 2 if self.case == "rotation" else 3300,
+            "cycle_duration_seconds": 2 if self.case == "rotation" else self.listener_cycle,
         }}
 
     async def probe(self, scope):
@@ -112,13 +124,19 @@ class Harness:
         if replace:
             previous = self.call_state("idle", None, None)
         self.call = value
+        await self.state_event(previous, value)
+
+    async def state_event(self, previous, value):
         await self.send(self.observer, {"id": 1, "type": "event", "event": {
             "event_type": "state_changed", "time_fired": client.utcnow().isoformat(),
-            "data": {"entity_id": client.CALL, "old_state": previous, "new_state": value},
+            "data": {"entity_id": value["entity_id"], "old_state": previous, "new_state": value},
         }})
 
     async def roll_call(self):
         await self.armed.wait()
+        if self.deferred:
+            await self.deferred_events()
+            return
         if self.case in {"no_call", "before_arm"}:
             return
         await asyncio.sleep(0.02)
@@ -127,6 +145,72 @@ class Harness:
         self.reservation = True
         self.audio_log("native_ipc=available")
         await self.change(self.call_state("ringing", "one", started, attached=True))
+
+    async def listener_event(self, phase, *, reconnect=False, new_ready=False):
+        old = self.listener_state()
+        self.listener_phase = phase
+        self.reconnects += int(reconnect)
+        if new_ready:
+            self.ready_at = client.utcnow().isoformat()
+        await self.state_event(old, self.listener_state())
+
+    async def deferred_events(self):
+        if self.case in {"success", "cancel_after_ring"}:
+            for count in range(3, 6):
+                self.clock.offset += 3300
+                await self.listener_event("ready", reconnect=True)
+                await self.listener_event("reconnecting")
+                await self.listener_event("starting")
+                await self.listener_event("ready", new_ready=True)
+                assert await self.pings.get() == count
+                assert not self.operations and not self.reservation and not self.signature
+
+        if self.case == "closed_ws":
+            self.observer.close()
+            return
+        if self.case == "listener_error":
+            await self.listener_event("error")
+            return
+        if self.case in {"expired", "missing_pong", "logs_eof", "cancel_before_ring"}:
+            if self.case == "expired":
+                self.clock.offset += self.timing.ring + 0.1
+            elif self.case == "missing_pong":
+                self.clock.offset += self.timing.ping
+            elif self.case == "logs_eof":
+                self.logs_alive = False
+            else:
+                self.cancelled = True
+            await self.change(self.call)
+            return
+
+        if self.case == "rotation_budget":
+            self.clock.offset += 3299
+        if self.case == "rotation_before_ready":
+            await self.listener_event("ready", reconnect=True)
+        started = (client.utcnow() - timedelta(seconds=int(self.case == "stale"))).isoformat()
+        if self.case == "missed_transition":
+            await self.state_event(self.call_state("ringing", "one", started),
+                                   self.call_state("ringing", "one", started, attached=True))
+            return
+        if self.case == "contradictory_idle":
+            await self.change(self.call_state("idle", None, None, attached=True))
+            return
+        if self.case == "cancel_with_ring":
+            self.cancelled = True
+        await self.change(self.call_state("ringing", "one", started))
+        self.reservation = True
+        self.audio_log("native_ipc=available")
+        await self.change(self.call_state("ringing", "one", started, attached=True))
+        if self.case == "duplicate":
+            await self.change(self.call)
+        if self.case == "replacement":
+            await self.change(self.call_state("ringing", "two", started, attached=True))
+        if self.case == "rotation_on_ring":
+            await self.listener_event("ready", reconnect=True)
+        if self.case == "viewer_then_second":
+            await self.observer_closed.wait()
+            self.call = self.call_state("ringing", "two", client.utcnow().isoformat(), attached=True)
+            self.second_ring = True
 
     async def http(self, reader, writer):
         first, headers = await client.read_head(reader)
@@ -137,8 +221,10 @@ class Harness:
             entity = raw_path.removeprefix("/api/states/")
             states = {client.CALL: self.call, client.LISTENER: self.listener_state(), ENTITY: {
                 "entity_id": ENTITY, "state": "idle", "attributes": {
-                    "camera_view_owner": "ha_stream" if self.case == "viewer_conflict" else None,
-                    "media_active": self.preview or self.case == "media_owner_conflict",
+                    "camera_view_owner": "ha_stream" if self.case == "viewer_conflict" or
+                    (self.case == "viewer_then_second" and self.reservation) else None,
+                    "media_active": self.preview or self.case == "media_owner_conflict" or
+                    (self.case == "admission_media_owner" and self.reservation),
                     "media_phase": "active" if self.preview else "inactive",
                     "media_recovery_admitted": False, "video_forwarding": self.preview,
                     "attached_media_active": self.call["attributes"]["media_attached"],
@@ -184,7 +270,17 @@ class Harness:
             if self.case == "race":
                 await self.change(self.call_state("ringing", "race", client.utcnow().isoformat()))
             await self.send(writer, {"id": 2, "type": "pong"})
-            assert await self.read(reader) is None
+            if not self.deferred:
+                assert await self.read(reader) is None
+                return
+            ping_id = 3
+            while (message := await self.read(reader)) is not None:
+                assert message == {"id": ping_id, "type": "ping"}
+                if self.case != "missing_pong":
+                    await self.send(writer, {"id": ping_id, "type": "pong"})
+                self.pings.put_nowait(ping_id)
+                ping_id += 1
+            self.observer_closed.set()
 
     async def audio_status(self, writer):
         await self.send(writer, {
@@ -231,6 +327,8 @@ class Harness:
         assert opened == {"type": "webcodecs", "value": "h264",
                           **({"event_id": "one"} if attached else {})}
         self.operations.append("attached_open" if attached else "preview_open")
+        if attached and self.case == "cancel_after_ring":
+            self.cancelled = True
         self.video_units = 0
         if not attached and self.case == "success":
             await self.send(writer, {"type": "session_closing"})
@@ -381,16 +479,26 @@ class Harness:
         server = await asyncio.start_server(self.connected, "127.0.0.1", 0)
         self.origin = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         trigger = asyncio.create_task(self.roll_call())
-        ha = client.HA(self.origin, TOKEN, TIMING.io)
+        self.timing = replace(TIMING, ring=86400) if self.deferred else TIMING
+        ha = client.HA(self.origin, TOKEN, self.timing.io)
 
         def emit(row):
             if row["phase"] == "ready":
+                self.ready_row = row
                 self.armed.set()
 
         try:
             async with server, asyncio.timeout(9):
-                scenario = client.TestB(ha, ENTITY, IPCMDecoder, self.probe, TIMING, emit)
-                return await scenario.run()
+                scenario = client.TestB(ha, ENTITY, IPCMDecoder, self.probe, self.timing, emit,
+                                        deferred=self.deferred, cancel=lambda: self.cancelled,
+                                        observer_alive=lambda: self.logs_alive)
+                report = await scenario.run()
+                if self.deferred:
+                    assert all(socket.writer.is_closing() and socket.receiving.done()
+                               for socket in scenario.sockets)
+                if self.case == "viewer_then_second":
+                    await trigger
+                return report
         finally:
             trigger.cancel()
             await asyncio.gather(trigger, return_exceptions=True)
@@ -471,6 +579,63 @@ def test_one_call(case, outcome, reason, opened, answered, hung_up):
             "session_open", "intercom_media_ready", "source_open", "source_open_failed", "pyav_source_terminal",
             "session_close", "attached_webcodecs_transport_closed",
         ]
+
+
+@pytest.mark.parametrize(("case", "outcome", "reason"), [
+    ("success", "PASS", None),
+    ("stale", "HOLD", "ring_predates_ready_or_wrong_panel"),
+    ("duplicate", "HOLD", "repeated_or_replaced_ring"),
+    ("replacement", "HOLD", "repeated_or_replaced_ring"),
+    ("closed_ws", "HOLD", None),
+    ("missing_pong", "HOLD", "observer_transport_lost"),
+    ("logs_eof", "HOLD", "observer_transport_lost"),
+    ("listener_error", "HOLD", "listener_not_ready"),
+    ("missed_transition", "HOLD", "call_event_discontinuity"),
+    ("contradictory_idle", "HOLD", "contradictory_call_state"),
+    ("rotation_before_ready", "HOLD", "listener_not_ready"),
+    ("rotation_on_ring", "HOLD", "listener_changed_or_reconnected"),
+    ("rotation_budget", "HOLD", "listener_rotation_too_close"),
+    ("viewer_then_second", "HOLD", "conflicting_viewer"),
+    ("admission_media_owner", "HOLD", "conflicting_media_owner"),
+    ("expired", "EXPIRED", "wait_expired"),
+    ("cancel_before_ring", "CANCELLED", "cancelled_before_ring"),
+    ("cancel_with_ring", "CANCELLED", "cancelled_before_ring"),
+    ("cancel_after_ring", "PASS", None),
+])
+def test_deferred_wait(case, outcome, reason, monkeypatch):
+    clock = SimpleNamespace(offset=0)
+    utcnow = client.utcnow
+    monkeypatch.setattr(client, "utcnow", lambda: utcnow() + timedelta(seconds=clock.offset))
+    monkeypatch.setattr(client, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + clock.offset))
+    harness = Harness(case, deferred=True, clock=clock)
+    report = asyncio.run(harness.run())
+    assert report["outcome"] == outcome, report
+    if case == "closed_ws":
+        assert report["reason"] in {"observer_disconnected", "websocket_closed"}
+    else:
+        assert report.get("reason") == reason
+    assert harness.ready_row["deferred"] is True
+    assert harness.ready_row["reservation"] is False
+    assert harness.ready_row["wait_seconds"] == 86400
+    assert (client.timestamp(harness.ready_row["ring_until"])
+            - client.timestamp(harness.ready_row["at"]) - timedelta(days=1)).total_seconds() == (
+                pytest.approx(0, abs=0.1))
+    assert report.get("cancel_ignored", False) == (case == "cancel_after_ring")
+    if outcome == "PASS":
+        assert report["operations"] == dict.fromkeys(report["operations"], 1)
+        assert all(harness.operations.count(operation) == 1 for operation in report["operations"])
+        assert report["client_tx_frames"] == len(harness.tx_times) == 100
+        terminal = next(row for row in report["phases"] if row["phase"] == "terminal")
+        assert terminal["reconnect_count"] == 3 and terminal["reservation"] is False
+        assert report["phases"][-1]["phase"] == "preview_closed"
+    else:
+        assert report["operations"] == dict.fromkeys(report["operations"], 0)
+        assert not harness.operations and not harness.signature
+        assert report["client_tx_frames"] == 0
+    if case == "viewer_then_second":
+        assert harness.second_ring and harness.observer_closed.is_set()
+    if case == "missing_pong":
+        assert harness.pings.get_nowait() == 3
 
 
 def test_refuses_non_loopback_before_connect(monkeypatch):

@@ -1,0 +1,226 @@
+"""Offline tests of the Test B host adapter with stubbed host transports."""
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+
+path = Path(__file__).resolve().parents[2] / "ops" / "comelit_live_test_b.py"
+spec = importlib.util.spec_from_file_location("comelit_live_test_b_under_test", path)
+assert spec is not None and spec.loader is not None
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+PINS = ["--execute-live", "--v4-sha", "a" * 64, "--media-sha", "b" * 64]
+READY = {"phase": "ready", "deferred": True, "wait_seconds": 86400,
+         "ring_window_seconds": 86400, "ring_until": "2026-12-22T00:00:00+00:00"}
+
+
+def test_runner_defaults_and_guest_config():
+    short = runner.parse_args(PINS)
+    assert (short.ring_window, short.detach, short.notify_target) == (45, False, None)
+    assert runner.guest_config(short, "abc") == {
+        "version": "1.8.1b3", "ring": 45, "comelit-v4": "a" * 64, "comelit-media": "b" * 64,
+    }
+    deferred = runner.parse_args([*PINS, "--deferred", "--detach"])
+    assert (deferred.wait_window, deferred.detach, deferred.notify_target) == (
+        86400, True, "telegram:-1004336513883:5")
+    assert runner.guest_config(deferred, "abc") == {
+        "version": "1.8.1b3", "ring": 86400, "comelit-v4": "a" * 64, "comelit-media": "b" * 64,
+        "deferred": True, "cancel_path": "/run/comelit-test-b-abc.cancel",
+    }
+    assert runner.parse_args([*PINS, "--deferred", "--wait-window", "5"]).wait_window == 5
+    for window in (5, 120):
+        assert runner.parse_args([*PINS, "--ring-window", str(window)]).ring_window == window
+
+
+@pytest.mark.parametrize("options", [
+    ["--ring-window", "4"],
+    ["--ring-window", "121"],
+    ["--deferred", "--ring-window", "45"],
+    ["--wait-window", "45"],
+    ["--deferred", "--wait-window", "4"],
+    ["--deferred", "--wait-window", "86401"],
+    ["--detach", "--foreground"],
+])
+def test_runner_rejects_conflicting_or_out_of_range_options(options):
+    with pytest.raises(SystemExit) as exc:
+        runner.parse_args([*PINS, *options])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_runner_delivers_ready_and_full_report(monkeypatch, capsys, fails):
+    args = runner.parse_args([*PINS, "--deferred"])
+    report = {"outcome": "EXPIRED", "reason": "wait_expired", "phases": [READY]}
+    calls = []
+
+    def subprocess_run(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs["start_new_session"] is True
+        return subprocess.CompletedProcess(argv, int(fails), b"", b"fixture-token never logged")
+
+    def run(config, run_id, *, target, **kwargs):
+        runner.publish_ready(READY, target)
+        return report
+
+    monkeypatch.setattr(runner, "parse_args", lambda: args)
+    monkeypatch.setattr(runner.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(runner.subprocess, "run", subprocess_run)
+    monkeypatch.setattr(runner, "run", run)
+    assert runner.main(SimpleNamespace(call_budget=lambda: 132)) == 1
+    assert len(calls) == 2
+    for argv in calls:
+        assert argv[:-1] == [
+            "pct", "exec", "122", "--", "runuser", "-u", "hermes", "--", "env",
+            "HOME=/home/hermes", "HERMES_HOME=/home/hermes/.hermes",
+            "/home/hermes/.local/bin/hermes", "send", "-q", "--to",
+            "telegram:-1004336513883:5", "--",
+        ]
+    assert READY["ring_until"] in calls[0][-1] and "86400" in calls[0][-1]
+    assert "независимо от личности посетителя" in calls[0][-1]
+    assert calls[1][-1].startswith("TEST_B_REPORT=")
+    assert json.loads(calls[1][-1].removeprefix("TEST_B_REPORT=")) == report
+    output = capsys.readouterr().out
+    assert calls[1][-1] in output
+    result = "FAILED:OperatorHold" if fails else "SENT"
+    assert f"TEST_B_DELIVERY=READY:{result}" in output
+    assert f"TEST_B_DELIVERY=REPORT:{result}" in output
+    assert "fixture-token" not in output and "fixture-token" not in str(calls)
+
+
+@pytest.mark.parametrize("failure", [None, "status", "marker"])
+def test_runner_sends_cancel_marker_and_waits_for_guest(monkeypatch, tmp_path, capsys, failure):
+    config = runner.guest_config(runner.parse_args([*PINS, "--deferred"]), "abc")
+    report = {"outcome": "CANCELLED", "reason": "cancelled_before_ring"}
+    ready = "TEST_B_READY=" + json.dumps(READY)
+    statuses = iter([{"exited": 0}, {"exited": 0},
+                     {"exited": 1, "exitcode": 0, "out-data":
+                      ready + "\nTEST_B_REPORT=" + json.dumps(report)}])
+    touches = []
+    sleeps = []
+    status_polls = 0
+    cancel_lines = []
+
+    def command(argv, **kwargs):
+        nonlocal status_polls
+        if argv[:1] == ["pct"]:
+            return b"fixture-token"
+        assert argv == ["qm", "guest", "exec-status", "100", "321"]
+        status_polls += 1
+        assert touches
+        cancel_lines.extend(line for line in capsys.readouterr().out.splitlines()
+                            if line.startswith("TEST_B_CANCEL="))
+        status = next(statuses)
+        if failure == "status" and status_polls == 1:
+            raise runner.OperatorHold("operator_transport_failed")
+        if failure == "marker" and status_polls == 1:
+            assert cancel_lines == ["TEST_B_CANCEL=UNCONFIRMED:TimeoutExpired"]
+        return json.dumps(status)
+
+    def qga(argv, payload=None, *, detached=False, isolated=False):
+        assert isolated
+        if detached:
+            token, framing, _ = payload.split(b"\n", 2)
+            assert token == b"fixture-token" and json.loads(framing)[0] == config
+            return 321
+        if argv[0] == "docker":
+            touches.append(argv)
+            if failure == "marker" and len(touches) == 1:
+                raise subprocess.TimeoutExpired(argv, 25)
+            return ""
+        assert argv[-1] == "/run/comelit-test-b-abc"
+        return ready
+
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(runner, "open", lambda *args: (tmp_path / "lock").open("a"), raising=False)
+    monkeypatch.setattr(runner, "command", command)
+    monkeypatch.setattr(runner, "qga", qga)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: 0, sleep=sleeps.append))
+    assert runner.run(config, "abc", cancelled=lambda: True, call_budget=132) == report
+    attempts = 2 if failure == "marker" else 1
+    assert touches == [["docker", "exec", "homeassistant", "touch", config["cancel_path"]]] * attempts
+    expected = ["TEST_B_CANCEL=UNCONFIRMED:TimeoutExpired"] if failure == "marker" else []
+    assert cancel_lines == [*expected, "TEST_B_CANCEL=REQUESTED"]
+    assert sleeps == [5, 5]
+
+
+@pytest.mark.parametrize("cancel_status", ["not_requested", "confirmed", "unconfirmed"])
+def test_runner_delivers_hold_after_status_loss(monkeypatch, tmp_path, capsys, cancel_status):
+    args = runner.parse_args([*PINS, "--deferred"])
+    now = 0
+    status_polls = 0
+    signal_handlers = {}
+    deliveries = []
+    touches = []
+    marker = ["docker", "exec", "homeassistant", "touch", "/run/comelit-test-b-abc.cancel"]
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def subprocess_run(argv, **kwargs):
+        nonlocal status_polls
+        if argv[:3] == ["qm", "guest", "exec-status"]:
+            assert argv == ["qm", "guest", "exec-status", "100", "321"]
+            status_polls += 1
+            if status_polls == 1:
+                return subprocess.CompletedProcess(argv, 0, b'{"exited": 0}')
+            if status_polls == 2 and cancel_status != "not_requested":
+                signal_handlers[runner.signal.SIGINT](runner.signal.SIGINT, None)
+            if status_polls % 2:
+                return subprocess.CompletedProcess(argv, 0, b"{")
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if argv[3:5] == ["--", "python3"]:
+            return subprocess.CompletedProcess(argv, 0, b"fixture-token")
+        assert "send" in argv and args.notify_target in argv
+        deliveries.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, b"")
+
+    def qga(argv, payload=None, *, detached=False, isolated=False):
+        assert isolated
+        if detached:
+            return 321
+        if argv == marker:
+            touches.append(argv)
+            if cancel_status == "unconfirmed":
+                raise OSError("QGA unavailable")
+            return ""
+        assert argv[-1] == "/run/comelit-test-b-abc"
+        return "TEST_B_READY=" + json.dumps(READY)
+
+    monkeypatch.setattr(runner, "parse_args", lambda: args)
+    monkeypatch.setattr(runner.secrets, "token_hex", lambda _: "abc")
+    monkeypatch.setattr(runner.signal, "signal", signal_handlers.__setitem__)
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(runner, "open", lambda *args: (tmp_path / "lock").open("a"), raising=False)
+    monkeypatch.setattr(runner.subprocess, "run", subprocess_run)
+    monkeypatch.setattr(runner, "qga", qga)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+
+    assert runner.main(SimpleNamespace(call_budget=lambda: 132)) == 1
+    assert status_polls == 1 + runner.DEFERRED_POLL_FAILURE_LIMIT
+    assert len(deliveries) == 2
+    report_line = deliveries[-1]
+    assert report_line.startswith("TEST_B_REPORT=")
+    report = json.loads(report_line.removeprefix("TEST_B_REPORT="))
+    assert report["outcome"] == "HOLD"
+    assert report["reason"] == "guest_poll_unavailable"
+    assert report["guest_may_remain_armed"] is True
+    assert report["run_id"] == "abc"
+    assert report["cancel_status"] == cancel_status
+    recovery = "qm guest exec 100 -- docker exec homeassistant touch /run/comelit-test-b-abc.cancel"
+    assert recovery in report["operator_action"]
+    output = capsys.readouterr().out
+    assert report_line in output
+    assert "TEST_B_DELIVERY=REPORT:SENT" in output
+    if cancel_status == "unconfirmed":
+        assert len(touches) == runner.DEFERRED_POLL_FAILURE_LIMIT
+        assert output.count("TEST_B_CANCEL=UNCONFIRMED:OSError") == 1
+        assert "TEST_B_CANCEL=REQUESTED" not in output
+    else:
+        assert len(touches) == int(cancel_status == "confirmed")
