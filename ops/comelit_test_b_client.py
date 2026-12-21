@@ -35,6 +35,10 @@ class Fail(Exception):
     """Observed functional failure."""
 
 
+class WaitCancelled(Exception):
+    """Cancellation observed before accepting a Ring."""
+
+
 def require(condition, reason):
     if not condition:
         raise Hold(reason)
@@ -272,6 +276,7 @@ class Timing:
     observation: float = 3
     mute: float = 6
     poll: float = 0.02
+    ping: float = 5
 
     def __post_init__(self):
         if any(not math.isfinite(value) or value <= 0 for value in vars(self).values()):
@@ -280,6 +285,9 @@ class Timing:
     def run_budget(self):
         return (self.ring + 9 * self.phase + 4 * self.observation + 2 * self.terminal
                 + self.mute + TX_FRAMES * FRAME_SECONDS)
+
+    def call_budget(self):
+        return self.run_budget() - self.ring
 
 
 class PyAVDecoder:
@@ -333,7 +341,7 @@ def call_identity(state):
 
 
 class Observer:
-    def __init__(self, socket):
+    def __init__(self, socket, *, deferred=False, cancel=None):
         self.socket = socket
         self.event = None
         self.state = None
@@ -343,6 +351,17 @@ class Observer:
         self.started_at = None
         self.attached = False
         self.listener_epoch = None
+        self.deferred = deferred
+        self.cancel = cancel
+        self.waiting_ready = False
+        self.ready_epoch = None
+
+    async def barrier(self, ping_id, timeout):
+        await self.socket.send({"type": "ping", "id": ping_id})
+        async with asyncio.timeout(timeout):
+            while (pong := await self.socket.next()) != {"id": ping_id, "type": "pong"}:
+                self.change(pong)
+        self.drain()
 
     def change(self, message):
         require(isinstance(message, dict) and message.get("type") == "event"
@@ -354,10 +373,28 @@ class Observer:
         if data.get("entity_id") == LISTENER and self.listener_epoch is not None:
             listener = data.get("new_state")
             require(isinstance(listener, dict) and listener.get("entity_id") == LISTENER
-                    and listener.get("state") == "ready"
                     and isinstance(listener.get("attributes"), dict), "listener_not_ready")
             attrs = listener["attributes"]
-            require((attrs.get("last_ready"), attrs.get("reconnect_count")) == self.listener_epoch
+            phase = listener.get("state")
+            epoch = attrs.get("last_ready"), attrs.get("reconnect_count")
+            if self.deferred and self.prepared_at is not None and self.event is None:
+                require(phase in {"ready", "reconnecting", "starting"}
+                        and attrs.get("media_paused") is False, "listener_not_ready")
+                require(type(epoch[1]) is int and epoch[1] >= self.listener_epoch[1],
+                        "listener_evidence_missing")
+                ready_at = timestamp(epoch[0])
+                # The supervisor publishes the new count before the next ready
+                # timestamp. That intermediate ready cannot admit a Ring.
+                self.waiting_ready = (
+                    phase == "ready" and all(attrs.get(key) is True for key in READY_FIELDS)
+                    and (ready_at > timestamp(self.ready_epoch[0]) or epoch == self.ready_epoch)
+                )
+                if self.waiting_ready:
+                    self.ready_epoch = epoch
+                self.listener_epoch = epoch
+                return
+            require(phase == "ready", "listener_not_ready")
+            require(epoch == self.listener_epoch
                     and attrs.get("listener_ready") is True
                     and attrs.get("runtime_running") is True
                     and attrs.get("supervisor_running") is True
@@ -375,12 +412,19 @@ class Observer:
         require(previous == self.state, "call_event_discontinuity")
         phase, event_id = current
         require(phase != "error", "call_state_error")
+        if self.deferred and self.event is None:
+            require(old["attributes"]["media_attached"] == self.attached
+                    and (phase != "idle" or not new["attributes"]["media_attached"]),
+                    "contradictory_call_state")
         started = new["attributes"].get("started_at")
         if phase == "ringing":
             if self.event is None:
                 require(previous == ("idle", None) and self.prepared_at < timestamp(started)
                         <= fired <= self.ring_until
                         and new["attributes"].get("panel") == "entrance", "ring_predates_ready_or_wrong_panel")
+                require(not self.deferred or self.waiting_ready, "listener_not_ready")
+                if self.cancel is not None and self.cancel():
+                    raise WaitCancelled
                 self.event, self.started_at = event_id, started
             else:
                 require(previous == current and event_id == self.event
@@ -660,12 +704,19 @@ class TestB:
 
     __test__ = False
 
-    def __init__(self, ha, entity, decoder, probe, timing=Timing(), emit=None):
+    def __init__(self, ha, entity, decoder, probe, timing=Timing(), emit=None, *,
+                 deferred=False, cancel=None, observer_alive=None):
         require(isinstance(entity, str) and re.fullmatch(r"camera\.[a-z0-9_]+", entity),
                 "invalid_entrance_entity")
         self.ha, self.entity, self.decoder, self.probe = ha, entity, decoder, probe
         self.time = timing
         self.emit = emit
+        self.deferred = deferred
+        self.cancel = cancel
+        self.observer_alive = observer_alive
+        self.ping_id = 2
+        if deferred and (timing.ring > 86400 or timing.ping > 60):
+            raise ValueError("deferred wait or ping interval exceeds its limit")
         self.report = {"outcome": "HOLD", "phases": [], "functional_failures": [],
                        "operations": {"attached_open": 0, "answer": 0, "hangup": 0,
                                       "preview_open": 0}, "client_tx_frames": 0}
@@ -699,10 +750,10 @@ class TestB:
                 and math.isfinite(cycle) and age >= 0, "listener_evidence_missing")
         require(self.listener_epoch in {None, epoch}, "listener_changed_or_reconnected")
         self.listener_epoch = epoch
-        if self.obs is not None:
+        if self.obs is not None and (not self.deferred or self.obs.prepared_at is None):
             self.obs.listener_epoch = epoch
         remaining = cycle - age
-        require(remaining > budget, "listener_rotation_too_close")
+        require(budget is None or remaining > budget, "listener_rotation_too_close")
         return remaining
 
     async def evidence(self, scope=None):
@@ -762,7 +813,8 @@ class TestB:
     async def arm(self):
         socket = await self.ha.authenticated()
         self.sockets.append(socket)
-        self.obs = Observer(socket)
+        self.obs = Observer(socket, deferred=self.deferred,
+                            cancel=self.cancel if self.deferred else None)
         await socket.send({"type": "subscribe_events", "event_type": "state_changed", "id": 1})
         ack = await socket.next()
         require(ack.get("id") == 1 and ack.get("type") == "result"
@@ -771,27 +823,89 @@ class TestB:
         require(call_identity(baseline) == ("idle", None)
                 and baseline["attributes"]["media_attached"] is False, "call_not_idle_at_arm")
         self.obs.state = ("idle", None)
-        remaining = await self.listener(self.time.run_budget(), preview_ready=True)
+        remaining = await self.listener(None if self.deferred else self.time.run_budget(),
+                                        preview_ready=True)
         data = await self.evidence()
         require(not data["reservation"] and data["camera_idle"], "reservation_at_arm")
         # A same-socket barrier exposes events queued during the baseline reads.
-        await socket.send({"type": "ping", "id": 2})
-        async with asyncio.timeout(self.time.io):
-            while (pong := await socket.next()) != {"id": 2, "type": "pong"}:
-                self.obs.change(pong)
-        self.obs.drain()
+        await self.barrier()
+        if self.deferred:
+            self.check_observer()
         self.obs.prepared_at = utcnow()
         self.obs.ring_until = self.obs.prepared_at + timedelta(seconds=self.time.ring)
+        self.obs.waiting_ready = True
+        self.obs.ready_epoch = self.listener_epoch
+        if self.deferred:
+            self.wait_deadline = time.monotonic() + self.time.ring
         self.mark("ready", ring_window_seconds=self.time.ring, rotation_seconds=int(remaining),
                   ring_until=self.obs.ring_until.isoformat(),
                   listener_last_ready=self.listener_epoch[0], reconnect_count=self.listener_epoch[1],
-                  reservation=False)
+                  reservation=False, **({"deferred": True, "wait_seconds": self.time.ring}
+                                        if self.deferred else {}))
 
-    async def open(self, event=None):
+    def check_observer(self):
+        require(self.observer_alive is None or self.observer_alive(), "observer_transport_lost")
+        self.obs.drain()
+
+    async def barrier(self):
+        await self.obs.barrier(self.ping_id, self.time.io)
+        self.ping_id += 1
+
+    async def wait_deferred(self):
+        next_ping = min(self.wait_deadline, time.monotonic() + self.time.ping)
+        while True:
+            self.check_observer()
+            if self.obs.event is not None:
+                return True
+            if self.cancel is not None and self.cancel():
+                raise WaitCancelled
+            now = time.monotonic()
+            if now >= next_ping:
+                try:
+                    await self.barrier()
+                except (OSError, EOFError, TimeoutError) as exc:
+                    raise Hold("observer_transport_lost") from exc
+                self.check_observer()
+                if self.obs.event is not None:
+                    return True
+                if now >= self.wait_deadline:
+                    return False
+                next_ping = min(self.wait_deadline, now + self.time.ping)
+                continue
+            try:
+                item = await self.obs.socket.next(next_ping - now)
+            except TimeoutError:
+                continue
+            self.obs.change(item)
+
+    async def finish_deferred_wait(self):
+        # Freeze the observed generation for the final idle proof.
+        require(self.obs.waiting_ready, "listener_not_ready")
+        self.listener_epoch = self.obs.listener_epoch
+        state = await self.state()
+        require(call_identity(state) == ("idle", None) and not self.obs.attached,
+                "ring_readback_disagrees")
+        await self.listener(None)
+        data = await self.evidence()
+        require(not data["reservation"] and data["camera_idle"], "reservation_after_wait")
+        await self.barrier()
+        self.check_observer()
+        require(self.obs.waiting_ready and self.obs.listener_epoch == self.listener_epoch
+                and self.obs.event is None, "wait_final_state_changed")
+        self.report.update(outcome="EXPIRED", reason="wait_expired")
+
+    async def open(self, event=None, *, rotation_limit=None):
+        require(rotation_limit is None or time.monotonic() < rotation_limit,
+                "listener_rotation_too_close")
         socket = await self.ha.media(self.entity)
         self.sockets.append(socket)
         self.media = Media(socket, self.decoder(), event is not None, self.mark)
-        self.obs.drain()
+        if self.deferred and event is not None:
+            self.check_observer()
+            require(self.obs.attached, "ring_changed_before_open")
+            require(time.monotonic() < rotation_limit, "listener_rotation_too_close")
+        else:
+            self.obs.drain()
         require(self.obs.state == (("ringing", event) if event is not None else ("idle", None)),
                 "call_changed_before_open")
         label = "attached_open" if event is not None else "preview_open"
@@ -950,7 +1064,12 @@ class TestB:
 
     async def scenario(self):
         await self.arm()
-        if not await self.wait(lambda: self.obs.event is not None, self.time.ring):
+        if self.deferred:
+            if not await self.wait_deferred():
+                await self.finish_deferred_wait()
+                return
+            self.listener_epoch = self.obs.listener_epoch
+        elif not await self.wait(lambda: self.obs.event is not None, self.time.ring):
             require(call_identity(await self.state()) == ("idle", None), "ring_readback_disagrees")
             await self.listener()
             data = await self.evidence()
@@ -958,16 +1077,25 @@ class TestB:
             raise Fail("no_call_in_window")
         self.mark("ring", event_id=self.obs.event, ring_started_at=self.obs.started_at)
         if not await self.wait(lambda: self.obs.attached, self.time.phase):
+            require(not self.deferred, "attached_owner_not_ready")
             raise Fail("attached_owner_not_ready")
         state = await self.state()
         require(call_identity(state) == ("ringing", self.obs.event)
                 and state["attributes"]["media_attached"], "ring_readback_disagrees")
-        await self.listener()
-        require((await self.evidence())["reservation"], "attached_reservation_missing")
-        self.obs.drain()
+        call_budget = self.time.call_budget() if self.deferred else 0
+        remaining = await self.listener(call_budget)
+        rotation_limit = time.monotonic() + remaining - call_budget if self.deferred else None
+        data = await self.evidence()
+        require(data["reservation"], "attached_reservation_missing")
+        if self.deferred:
+            require(data.get("release_uncertain") is False, "server_release_uncertain")
+            await self.barrier()
+            self.check_observer()
+        else:
+            self.obs.drain()
         require(self.obs.state == ("ringing", self.obs.event) and self.obs.attached,
                 "ring_changed_before_open")
-        await self.open(self.obs.event)
+        await self.open(self.obs.event, rotation_limit=rotation_limit)
         if not await self.wait(lambda: self.media.decoded > 0, self.time.phase):
             raise Fail("first_video_missing")
         self.first_video = True
@@ -1047,7 +1175,10 @@ class TestB:
     async def run(self):
         try:
             await self.scenario()
-            self.report["outcome"] = "FAIL" if self.report["functional_failures"] else "PASS"
+            if self.report["outcome"] != "EXPIRED":
+                self.report["outcome"] = "FAIL" if self.report["functional_failures"] else "PASS"
+        except WaitCancelled:
+            self.report.update(outcome="CANCELLED", reason="cancelled_before_ring")
         except Fail as exc:
             self.report["reason"] = str(exc)
             self.report["outcome"] = "FAIL"
@@ -1079,4 +1210,7 @@ class TestB:
                     "end it with the normal controls if still active. Confirm idle and reservation "
                     "clear before another run."
                 )
+            if (self.deferred and self.obs is not None and self.obs.event is not None
+                    and self.cancel is not None and self.cancel()):
+                self.report["cancel_ignored"] = True
         return self.report
