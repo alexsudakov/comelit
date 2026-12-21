@@ -217,7 +217,10 @@ class Harness:
         method, raw_path, _ = first.decode().split()
         assert method == "GET"
         if raw_path.startswith("/api/states/"):
-            assert headers[b"authorization"] == f"Bearer {TOKEN}".encode()
+            if self.unix:
+                assert b"authorization" not in headers
+            else:
+                assert headers[b"authorization"] == f"Bearer {TOKEN}".encode()
             entity = raw_path.removeprefix("/api/states/")
             states = {client.CALL: self.call, client.LISTENER: self.listener_state(), ENTITY: {
                 "entity_id": ENTITY, "state": "idle", "attributes": {
@@ -250,8 +253,9 @@ class Harness:
             await self.media_socket(reader, writer)
 
     async def command_socket(self, reader, writer):
-        await self.send(writer, {"type": "auth_required"})
-        assert await self.read(reader) == {"type": "auth", "access_token": TOKEN}
+        if not self.unix:
+            await self.send(writer, {"type": "auth_required"})
+            assert await self.read(reader) == {"type": "auth", "access_token": TOKEN}
         await self.send(writer, {"type": "auth_ok"})
         message = await self.read(reader)
         if message["type"] == "auth/sign_path":
@@ -475,12 +479,17 @@ class Harness:
         self.writers.add(writer)
         task.add_done_callback(lambda _: writer.close())
 
-    async def run(self):
-        server = await asyncio.start_server(self.connected, "127.0.0.1", 0)
-        self.origin = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    async def run(self, unix=False):
+        self.unix = unix
+        if unix:
+            server = await asyncio.start_unix_server(self.connected, client.CORE_SOCKET)
+            self.origin = "http://127.0.0.1:8123"
+        else:
+            server = await asyncio.start_server(self.connected, "127.0.0.1", 0)
+            self.origin = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         trigger = asyncio.create_task(self.roll_call())
         self.timing = replace(TIMING, ring=86400) if self.deferred else TIMING
-        ha = client.HA(self.origin, TOKEN, self.timing.io)
+        ha = client.HA(self.origin, None if unix else TOKEN, self.timing.io, supervisor=unix)
 
         def emit(row):
             if row["phase"] == "ready":
@@ -663,3 +672,32 @@ def test_fixture_pyav():
     first = decoder(access_unit(1))
     second = decoder(access_unit(2))
     assert first and second and first != second
+
+
+def test_supervisor_socket_one_call(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(client, "CORE_SOCKET", "core.sock")
+    report = asyncio.run(Harness("success").run(unix=True))
+    assert report["outcome"] == "PASS", report
+    assert report["client_tx_frames"] == 100
+    assert report["phases"][-1]["phase"] == "preview_closed"
+
+
+def test_supervisor_requires_pre_authenticated_socket(monkeypatch):
+    ha = client.HA("http://127.0.0.1", None, 1, supervisor=True)
+
+    async def connect(path):
+        async def greeting():
+            return {"type": "auth_required"}
+
+        async def close():
+            pass
+
+        from types import SimpleNamespace
+        return SimpleNamespace(next=greeting, close=close)
+
+    monkeypatch.setattr(ha, "ws", connect)
+    with pytest.raises(client.Hold, match="supervisor_auth_failed"):
+        asyncio.run(ha.authenticated())
+    with pytest.raises(ValueError):
+        client.HA("http://127.0.0.1", TOKEN, 1, supervisor=True)

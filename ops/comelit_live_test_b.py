@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the one-shot Test B client from the owner-authorized Proxmox console."""
+"""Run the one-shot Test B client from Proxmox or CT122."""
 
 import argparse
 import asyncio
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
@@ -49,7 +50,7 @@ sys.stdout.buffer.write(data)
 
 # Read the exact framed payload without buffering any subsequent Docker logs.
 LOADER = r"""
-import json, os, sys, types
+import fcntl, json, os, sys, types
 def line():
     result = bytearray()
     while (byte := os.read(0, 1)) and byte != b"\n":
@@ -69,6 +70,14 @@ token = line().decode("ascii")
 cfg, client_len, adapter_len = json.loads(line())
 client = exact(client_len)
 adapter = exact(adapter_len)
+# Both launchers enter the same HA container. Keep the descriptor open
+# until the diagnostic interpreter exits, even if its parent disappears.
+lock = os.open("/run/comelit-live-test.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print('TEST_B_REPORT={"outcome":"HOLD","reason":"diagnostic_busy"}', flush=True)
+    sys.exit(0)
 module = types.ModuleType("comelit_test_b_client")
 sys.modules[module.__name__] = module
 exec(compile(client, "comelit_test_b_client.py", "exec"), module.__dict__)
@@ -82,6 +91,7 @@ adapter_ns["guest_main"](module, token, cfg)
 GUEST_RUN = r"""
 umask 077
 dir=$1
+docker_prefix=${4:-}
 echo_ready=${3:-0}
 mkdir "$dir"
 feed=
@@ -97,10 +107,10 @@ trap cleanup EXIT
 mkfifo "$dir/input"
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 exec 3<&0
-(cat <&3; exec 3<&-; exec docker logs --timestamps --since "$since" --follow homeassistant 2>&1) >"$dir/input" &
+(cat <&3; exec 3<&-; exec $docker_prefix docker logs --timestamps --since "$since" --follow homeassistant 2>&1) >"$dir/input" &
 feed=$!
 exec 3<&-
-docker exec -i homeassistant python3 -I -B -c "$2" <"$dir/input" |
+$docker_prefix docker exec -i homeassistant python3 -I -B -c "$2" <"$dir/input" |
     while IFS= read -r line; do
         case "$line" in
             TEST_B_READY=*)
@@ -161,7 +171,9 @@ async def guest_run(client, token, config):
     deferred = config.get("deferred", False)
     cancel_path = config.get("cancel_path")
     timing = client.Timing(ring=config["ring"])
-    ha = client.HA("http://127.0.0.1:8123", token, timing.io)
+    supervisor = config.get("supervisor", False)
+    ha = client.HA("http://127.0.0.1:8123", None if supervisor else token, timing.io,
+                   supervisor=supervisor)
     # Detect missing PyAV before reporting readiness.
     client.PyAVDecoder()
     records = client.LogEvidence()
@@ -277,10 +289,12 @@ def tagged(output, tag):
     return json.loads(lines[0])
 
 
-def delivery(target, kind, message):
+def delivery(target, kind, message, *, local=False):
     args = ["pct", "exec", CT, "--", "runuser", "-u", "hermes", "--", "env",
             "HOME=/home/hermes", "HERMES_HOME=/home/hermes/.hermes",
             "/home/hermes/.local/bin/hermes", "send", "-q", "--to", target, "--", message]
+    if local:
+        args = [str(Path.home() / ".local/bin/hermes"), "send", "-q", "--to", target, "--", message]
     try:
         command(args, isolated=True)
     except (OperatorHold, OSError, subprocess.TimeoutExpired) as exc:
@@ -289,7 +303,7 @@ def delivery(target, kind, message):
         print(f"TEST_B_DELIVERY={kind}:SENT", flush=True)
 
 
-def publish_ready(row, target):
+def publish_ready(row, target, *, local=False):
     print("TEST_B_READY=" + json.dumps(row, separators=(",", ":")), flush=True)
     if target is not None:
         message = (f"Comelit Test B готов. Ожидание {row['ring_window_seconds']} с, "
@@ -297,7 +311,7 @@ def publish_ready(row, target):
         if row.get("deferred"):
             message += (" Первый подходящий физический звонок запускает тест автоматически, "
                         "независимо от личности посетителя.")
-        delivery(target, "READY", message)
+        delivery(target, "READY", message, local=local)
 
 
 def guest_config(args, run_id):
@@ -412,11 +426,129 @@ def run(config, run_id, *, target=None, cancelled=None, call_budget=None):
         }
 
 
+def ssh_command(*args):
+    # ssh-ha forwards one shell command. Only fixed commands and a locally
+    # generated hex run ID are used. Python sources travel over stdin.
+    return [str(Path.home() / "bin/ssh-ha"), shlex.join(args)]
+
+
+async def request_ssh_cancel(argv, status):
+    for attempt in range(DEFERRED_POLL_FAILURE_LIMIT):
+        status["cancel_status"] = "unconfirmed"
+        try:
+            await asyncio.to_thread(command, argv, timeout=8, isolated=True)
+        except TRANSPORT_ERRORS:
+            print("TEST_B_CANCEL=UNCONFIRMED", flush=True)
+            if attempt + 1 < DEFERRED_POLL_FAILURE_LIMIT:
+                await asyncio.sleep(DEFERRED_POLL_INTERVAL)
+        else:
+            status["cancel_status"] = "requested"
+            print("TEST_B_CANCEL=REQUESTED", flush=True)
+            return
+    raise OperatorHold("ssh_cancel_unconfirmed")
+
+
+async def ssh_exchange(proc, payload, config, target, started):
+    proc.stdin.write(payload)
+    await proc.stdin.drain()
+    proc.stdin.close()
+    ready = report = None
+    async for line in proc.stdout:
+        if line.startswith(b"TEST_B_READY="):
+            if ready is not None or report is not None:
+                raise OperatorHold("unexpected_ready")
+            ready = tagged(line.decode(), "TEST_B_READY=")
+            if (not isinstance(ready, dict) or ready.get("phase") != "ready"
+                    or ready.get("deferred") is not True
+                    or ready.get("ring_window_seconds") != config["ring"]
+                    or not isinstance(ready.get("ring_until"), str)):
+                raise OperatorHold("invalid_ready")
+            started.set()
+            await asyncio.to_thread(publish_ready, ready, target, local=True)
+        elif line.startswith(b"TEST_B_REPORT="):
+            if report is not None:
+                raise OperatorHold("duplicate_report")
+            report = tagged(line.decode(), "TEST_B_REPORT=")
+    if await proc.wait() != 0 or not isinstance(report, dict):
+        raise OperatorHold("ssh_completion_unconfirmed")
+    outcome = report.get("outcome")
+    if outcome not in ("PASS", "FAIL", "HOLD", "CANCELLED", "EXPIRED"):
+        raise OperatorHold("invalid_guest_report")
+    if outcome in ("PASS", "FAIL", "EXPIRED"):
+        phases = report.get("phases")
+        if not ready or not isinstance(phases, list) or not phases or phases[0] != ready:
+            raise OperatorHold("missing_ready_evidence")
+    return report
+
+
+async def run_ssh(config, run_id, target, cancelled, call_budget):
+    config = dict(config, supervisor=True)
+    client = Path(__file__).with_name("comelit_test_b_client.py").read_bytes()
+    adapter = Path(__file__).read_bytes()
+    framing = json.dumps([config, len(client), len(adapter)], separators=(",", ":")).encode()
+    payload = b"\n" + framing + b"\n" + client + adapter
+    launch = ssh_command("/bin/sh", "-eu", "-c", GUEST_RUN, "test-b",
+                         "/tmp/comelit-test-b-" + run_id, LOADER, "1", "sudo -n")
+    cancel = ssh_command("sudo", "-n", "docker", "exec", "homeassistant",
+                         "touch", config["cancel_path"])
+    status = {"cancel_status": "not_requested"}
+    started = asyncio.Event()
+    proc = exchange = marker = None
+    try:
+        async with asyncio.timeout(config["ring"] + call_budget + GUEST_SETUP_ALLOWANCE + 60):
+            proc = await asyncio.create_subprocess_exec(
+                *launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+            ready_by = time.monotonic() + GUEST_SETUP_ALLOWANCE
+            exchange = asyncio.create_task(ssh_exchange(proc, payload, config, target, started))
+            while not exchange.done():
+                if cancelled() and marker is None:
+                    marker = asyncio.create_task(request_ssh_cancel(cancel, status))
+                if not started.is_set() and time.monotonic() >= ready_by:
+                    raise OperatorHold("ssh_ready_unconfirmed")
+                if marker is not None and marker.done():
+                    marker.result()
+                await asyncio.wait({exchange}, timeout=0.5)
+            return exchange.result()
+    except (OperatorHold, OSError, ValueError, TimeoutError, TypeError, KeyError) as exc:
+        # Even a failed launch reply can follow successful remote admission.
+        if marker is None and (cancelled() or (proc is not None and not started.is_set())):
+            marker = asyncio.create_task(request_ssh_cancel(cancel, status))
+        if marker is not None:
+            await asyncio.gather(marker, return_exceptions=True)
+        return {
+            "outcome": "HOLD", "reason": str(exc) if isinstance(exc, OperatorHold)
+            else "ssh_completion_unconfirmed", "run_id": run_id, **status,
+            "guest_may_remain_armed": True,
+            "operator_action": (
+                "Guest may still be armed. Request cancellation on CT122 with "
+                + shlex.join(cancel) + ". Check HA and end any active test call using normal "
+                "controls. Wait for the guest deadline and verify idle and reservation clear."
+            ),
+        }
+    finally:
+        tasks = [task for task in (exchange, marker) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute-live", action="store_true", required=True)
     parser.add_argument("--ring-window", type=int, metavar="SECONDS")
     parser.add_argument("--deferred", action="store_true")
+    parser.add_argument("--ct122", action="store_true", help="SSH to HA with Supervisor socket")
     parser.add_argument("--wait-window", type=int, metavar="SECONDS")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--detach", action="store_true")
@@ -427,6 +559,8 @@ def parse_args(argv=None):
     parser.add_argument("--v4-sha", required=True)
     parser.add_argument("--media-sha", required=True)
     args = parser.parse_args(argv)
+    if args.ct122 and not args.deferred:
+        parser.error("--ct122 requires --deferred")
     if args.deferred:
         if args.ring_window is not None:
             parser.error("--ring-window cannot be used with --deferred")
@@ -447,8 +581,11 @@ def parse_args(argv=None):
     return args
 
 
-def detach(run_id, ring, *, deferred=False):
-    directory = Path("/run") / f"comelit-test-b-{run_id}"
+def detach(run_id, ring, *, deferred=False, local=False):
+    base = Path.home() / ".local/state" if local else Path("/run")
+    if local:
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = base / f"comelit-test-b-{run_id}"
     directory.mkdir(mode=0o700)
     log = directory / "run.log"
     with os.fdopen(os.open(log, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
@@ -485,12 +622,16 @@ def main(timing):
         signal.signal(signal.SIGTERM, request_cancel)
     try:
         if args.detach:
-            if os.geteuid() != 0:
+            if not args.ct122 and os.geteuid() != 0:
                 raise OperatorHold("root_required")
-            if detach(run_id, config["ring"], deferred=args.deferred):
+            if detach(run_id, config["ring"], deferred=args.deferred, local=args.ct122):
                 return 0
-        report = run(config, run_id, target=args.notify_target, cancelled=lambda: cancel_requested,
-                     call_budget=timing.call_budget())
+        if args.ct122:
+            report = asyncio.run(run_ssh(config, run_id, args.notify_target,
+                                           lambda: cancel_requested, timing.call_budget()))
+        else:
+            report = run(config, run_id, target=args.notify_target, cancelled=lambda: cancel_requested,
+                         call_budget=timing.call_budget())
     except OperatorHold as exc:
         report = {"outcome": "HOLD", "reason": str(exc)}
     except (Exception, KeyboardInterrupt) as exc:
@@ -504,7 +645,7 @@ def main(timing):
     message = "TEST_B_REPORT=" + json.dumps(report, separators=(",", ":"))
     print(message, flush=True)
     if args.notify_target is not None:
-        delivery(args.notify_target, "REPORT", message)
+        delivery(args.notify_target, "REPORT", message, local=args.ct122)
     return 0 if report["outcome"] == "PASS" else 1
 
 

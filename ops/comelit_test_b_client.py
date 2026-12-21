@@ -171,14 +171,21 @@ class WebSocket:
             await close_writer(self.writer)
 
 
+CORE_SOCKET = "/run/supervisor/core.sock"
+
+
 class HA:
-    def __init__(self, base_url, token, timeout):
+    def __init__(self, base_url, token, timeout, *, supervisor=False):
         parsed = urlsplit(base_url)
         if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1"}
                 or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
                 or parsed.username is not None or parsed.password is not None):
             raise ValueError("HA URL must use a numeric loopback address")
-        if not isinstance(token, str) or re.fullmatch(r"[!-~]{1,4096}", token) is None:
+        self.supervisor = supervisor
+        if supervisor:
+            if token is not None:
+                raise ValueError("unexpected token for supervisor socket")
+        elif not isinstance(token, str) or re.fullmatch(r"[!-~]{1,4096}", token) is None:
             raise ValueError("invalid HA authentication input")
         self.host = parsed.hostname
         self.port = parsed.port or 80
@@ -190,7 +197,10 @@ class HA:
     async def request(self, path, headers):
         require(path.startswith("/") and not path.startswith("//") and
                 all(33 <= ord(char) <= 126 for char in path), "invalid_ha_path")
-        reader, writer = await asyncio.open_connection(self.host, self.port, limit=65536)
+        if self.supervisor:
+            reader, writer = await asyncio.open_unix_connection(CORE_SOCKET, limit=65536)
+        else:
+            reader, writer = await asyncio.open_connection(self.host, self.port, limit=65536)
         try:
             lines = [f"GET {path} HTTP/1.1", f"Host: {self.authority}"]
             lines.extend(f"{name}: {value}" for name, value in headers.items())
@@ -206,6 +216,7 @@ class HA:
         async with asyncio.timeout(self.timeout):
             code, headers, reader, writer = await self.request(
                 f"/api/states/{entity}",
+                {"Connection": "close"} if self.supervisor else
                 {"Authorization": f"Bearer {self.token}", "Connection": "close"},
             )
             try:
@@ -241,7 +252,11 @@ class HA:
     async def authenticated(self):
         ws = await self.ws("/api/websocket")
         try:
-            require((await ws.next()).get("type") == "auth_required", "ha_auth_required")
+            greeting = (await ws.next()).get("type")
+            if self.supervisor:
+                require(greeting == "auth_ok", "supervisor_auth_failed")
+                return ws
+            require(greeting == "auth_required", "ha_auth_required")
             await ws.send({"type": "auth", "access_token": self.token})
             require((await ws.next()).get("type") == "auth_ok", "ha_auth_failed")
             return ws
