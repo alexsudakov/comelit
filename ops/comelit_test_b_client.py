@@ -964,10 +964,17 @@ class TestB:
         require(type(native) is int and native >= 0 and type(first) is bool,
                 "rx_evidence_missing")
         require(data["reservation"], "attached_reservation_lost")
+        before_answer = label == "before_answer"
+        if before_answer:
+            require(self.media.audio.get("subscribed") is True
+                    and self.media.audio.get("rx") == "ready", "pre_answer_rx_not_ready")
         if rx > 0:
             require(native > 0 and first and self.media.audio.get("subscribed") is True,
                     "contradictory_rx_evidence")
-        if not rx:
+        elif before_answer:
+            # A silent ringing panel is valid only with consistent upstream evidence.
+            require(native == 0 and not first, "contradictory_rx_evidence")
+        else:
             self.report["functional_failures"].append(f"{label}_rx_missing")
         self.mark("rx_evidence", window=label, native_rx_packets=native, first_ws_rx=first,
                   rx=self.media.audio.get("rx"), subscribed=self.media.audio.get("subscribed"))
