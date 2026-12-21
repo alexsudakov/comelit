@@ -561,6 +561,9 @@ def test_one_call(case, outcome, reason, opened, answered, hung_up):
         "preview_open": int(case in {"success", "no_pre_rx", "no_post_rx"}),
     } == report["operations"]
     assert report["client_tx_frames"] == len(harness.tx_times)
+    if case == "no_pre_rx":
+        assert report["functional_failures"] == ["before_answer_rx_missing"]
+        assert report["phases"][-1]["phase"] == "preview_closed"
     if case in {"binding_changed", "mic_revoke"}:
         assert 4 <= len(harness.tx_times) < 100
     if case in {"success", "no_pre_rx", "no_post_rx", "tx_after_mute"}:

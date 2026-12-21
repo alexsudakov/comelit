@@ -123,6 +123,7 @@ $docker_prefix docker exec -i homeassistant python3 -I -B -c "$2" <"$dir/input" 
     done
 """
 
+SGR_RUN = re.compile(r"(?:\x1b\[[0-9;:]*m)+")
 HA_LOG = re.compile(
     r"(?P<at>\S+) .*?\[custom_components\.comelit\."
     r"(?:miniapp\.(?:views|webcodecs)|[a-z_]+)\] (?P<message>[^\r\n]+)"
@@ -160,6 +161,16 @@ def check_install(client, config):
 LOG_LINE_LIMIT = 64 * 1024
 
 
+def log_message(message):
+    """Remove HA colour wrappers without joining fragments inside a marker."""
+    if start := SGR_RUN.match(message):
+        message = message[start.end():]
+    escape = message.find("\x1b")
+    if escape >= 0 and SGR_RUN.fullmatch(message, escape):
+        return message[:escape].rstrip()
+    return message
+
+
 async def log_stream(reader, records):
     # Docker multiplexes all HA loggers. Keep at most one bounded prefix and
     # never parse a discarded line's tail as a fresh evidence record.
@@ -181,7 +192,7 @@ async def log_stream(reader, records):
             if not skipping:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if match := HA_LOG.fullmatch(text):
-                    records.record(match["at"], match["message"])
+                    records.record(match["at"], log_message(match["message"]))
             line.clear()
             skipping = False
     # A partial final record cannot prove anything.

@@ -374,3 +374,80 @@ def test_log_stream_reader_error_is_sanitized():
         return runner.log_stream_status(task)
 
     assert asyncio.run(broken()) == "ha_log_stream_error"
+
+
+@pytest.fixture
+def evidence_client(monkeypatch):
+    client_spec = importlib.util.spec_from_file_location(
+        "test_b_log_client", path.with_name("comelit_test_b_client.py"))
+    module = importlib.util.module_from_spec(client_spec)
+    monkeypatch.setitem(sys.modules, client_spec.name, module)
+    client_spec.loader.exec_module(module)
+    return module
+
+
+def replay(data, client):
+    rows = []
+    assert asyncio.run(feed_logs(data, rows)) == "ha_log_stream_eof"
+    records = client.LogEvidence()
+    for at, message in rows:
+        records.record(at, message)
+    return records
+
+
+@pytest.mark.parametrize("colour,reset", [
+    (b"", b""), (b"\x1b[32m", b"\x1b[0m"), (b"\x1b[1;32m", b"\x1b[39m\x1b[m"),
+])
+def test_docker_log_audio_evidence(evidence_client, colour, reset):
+    def row(marker, logger=b"runtime"):
+        return (b"2026-12-21T19:42:13.447Z " + colour
+                + b"2026-12-21 22:42:13 INFO (MainThread) [custom_components.comelit."
+                + logger + b"] Comelit audio scope=a2 " + marker + reset + b"\r\n")
+
+    before = (row(b"native_ipc=available") + row(b"native_rx=pending")
+              + row(b"viewer_action=listen subscribed=True backend_mic=off", b"miniapp.views")
+              + row(b"native_rx=ready reason=bound"))
+    # Split the first reset across reader feeds, after an unrelated long line.
+    padding = 12 * 8191 - len(row(b"native_ipc=available")) + len(reset)
+    data = RECORDER.ljust(padding, b"x") + b"\n" + before
+    records = replay(data, evidence_client)
+    early = records.sample("a2")
+    assert early["native_ipc"] and early["native_rx_packets"] == 0
+    assert early["first_ws_rx"] is False and early["native_tx_packets"] == 0
+    assert early["binding"] is None
+    assert "native_rx_packets" not in records.sample("a1")
+
+    # Synthetic continuation checks strict fullmatch markers after Answer.
+    data += (row(b"native_tx=bound revision=1 reason=bound")
+             + row(b"native_rx_packets=37")
+             + row(b"viewer=first_ws_rx", b"miniapp.views")
+             + row(b"revision=1 native_tx_packets=100 state=flushed")
+             + row(b"viewer=closed ws_rx_frames=37 ipc_rx_frames=37", b"miniapp.views"))
+    records = replay(data, evidence_client)
+    late = records.sample("a2")
+    assert late["binding"] == 1 and late["tx_stopped"]
+    assert late["native_tx_packets"] == 100 and late["first_ws_rx"]
+    assert late["native_rx_packets"] == late["ipc_rx_frames"] == late["ws_rx_frames"] == 37
+    with pytest.raises(evidence_client.Hold, match="duplicate_audio_viewer_close"):
+        records.record("unused", "Comelit audio scope=a2 viewer=closed ws_rx_frames=0 ipc_rx_frames=0")
+
+
+@pytest.mark.parametrize("marker", [
+    b"native_ipc=avail\x1b[0mable", b"native_ipc=available\x1b[2K",
+    b"native_ipc=available\x1b[0mextra", b"native_ipc=available\x1b[",
+])
+def test_invalid_log_marker_cannot_supply_evidence(evidence_client, marker):
+    records = replay(LOG_PREFIX + b"Comelit audio scope=a1 " + marker + b"\n", evidence_client)
+    assert "native_rx_packets" not in records.sample("a1")
+
+
+def test_coloured_terminal_evidence_and_ambiguous_open(evidence_client):
+    start = b"COMELIT_MINIAPP_WEBCODECS entity=camera.test event=session_open elapsed_ms=1 units=0 bytes=0"
+    data = (LOG_PREFIX + b"\x1b[32m" + start + b"\x1b[0m\n" + LOG_PREFIX
+            + b"Comelit native admission: P135_RESERVATION_RECOVERY=LOCAL_STALE_CLEARED\x1b[0m\n")
+    at = evidence_client.timestamp("2026-12-21T18:55:09Z")
+    sample = replay(data, evidence_client).sample(None)
+    assert sample["release_uncertain"]
+    assert evidence_client.open_timeline(sample["open_logs"], "camera.test", at)[0]["marker"] == "session_open"
+    both = replay(data + data, evidence_client).sample(None)
+    assert evidence_client.open_timeline(both["open_logs"], "camera.test", at) == []
