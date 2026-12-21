@@ -1,6 +1,9 @@
 """Offline tests of the Test B host adapter with stubbed host transports."""
 
+import asyncio
+import fcntl
 import importlib.util
+import sys
 import json
 from pathlib import Path
 import subprocess
@@ -224,3 +227,102 @@ def test_runner_delivers_hold_after_status_loss(monkeypatch, tmp_path, capsys, c
         assert "TEST_B_CANCEL=REQUESTED" not in output
     else:
         assert len(touches) == int(cancel_status == "confirmed")
+
+
+def test_ct122_requires_deferred():
+    with pytest.raises(SystemExit):
+        runner.parse_args([*PINS, "--ct122"])
+
+
+@pytest.mark.parametrize("failure", [None, "disconnect", "no_report", "duplicate", "launch"])
+def test_ct122_exchange(monkeypatch, failure):
+    args = runner.parse_args([*PINS, "--ct122", "--deferred", "--detach"])
+    config = runner.guest_config(args, "abc")
+    sent = []
+    launches = []
+    report = {"outcome": "EXPIRED", "phases": [READY]}
+
+    class Input:
+        def write(self, payload):
+            token, header, body = payload.split(b"\n", 2)
+            guest, client_size, adapter_size = json.loads(header)
+            assert not token and guest["supervisor"] is True
+            assert len(body) == client_size + adapter_size
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            pass
+
+    async def launch(*argv, **kwargs):
+        launches.append(argv)
+        assert argv[0].endswith("/bin/ssh-ha")
+        assert "sudo -n" in argv[1] and "docker exec -i" in argv[1]
+        if failure == "launch":
+            raise OSError
+        stream = asyncio.StreamReader()
+        stream.feed_data(b"TEST_B_READY=" + json.dumps(READY).encode() + b"\n")
+        if failure != "no_report":
+            line = b"TEST_B_REPORT=" + json.dumps(report).encode() + b"\n"
+            stream.feed_data(line * (2 if failure == "duplicate" else 1))
+        stream.feed_eof()
+
+        async def wait():
+            return 255 if failure == "disconnect" else 0
+
+        return SimpleNamespace(stdin=Input(), stdout=stream, wait=wait, returncode=0)
+
+    def send(argv, **kwargs):
+        assert argv[0].endswith("/.local/bin/hermes")
+        assert args.notify_target in argv
+        sent.append(argv[-1])
+
+    monkeypatch.setattr(runner, "command", send)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    result = asyncio.run(runner.run_ssh(config, "abc", args.notify_target, lambda: False, 132))
+    assert len(launches) == 1
+    assert len(sent) == int(failure != "launch")
+    if failure:
+        assert result["outcome"] == "HOLD" and result["guest_may_remain_armed"]
+        assert "comelit-test-b-abc.cancel" in result["operator_action"]
+    else:
+        assert result == report
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_ssh_cancel_retry(monkeypatch, recover):
+    attempts = []
+    status = {}
+
+    def send(argv, **kwargs):
+        attempts.append(argv)
+        if not recover or len(attempts) == 1:
+            raise OSError
+
+    monkeypatch.setattr(runner, "command", send)
+    monkeypatch.setattr(runner, "DEFERRED_POLL_INTERVAL", 0)
+    if recover:
+        asyncio.run(runner.request_ssh_cancel(["marker"], status))
+        assert status["cancel_status"] == "requested"
+        assert len(attempts) == 2
+    else:
+        with pytest.raises(runner.OperatorHold, match="ssh_cancel_unconfirmed"):
+            asyncio.run(runner.request_ssh_cancel(["marker"], status))
+        assert status["cancel_status"] == "unconfirmed"
+        assert len(attempts) == runner.DEFERRED_POLL_FAILURE_LIMIT
+
+
+def test_guest_refuses_concurrent_diagnostic(tmp_path):
+    lock = tmp_path / "common.lock"
+    loader = runner.LOADER.replace("/run/comelit-live-test.lock", str(lock))
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for token in (b"fixture", b""):
+            output = subprocess.check_output(
+                [sys.executable, "-I", "-B", "-c", loader],
+                input=token + b"\n[{},0,0]\n", timeout=5,
+            )
+            assert runner.tagged(output.decode(), "TEST_B_REPORT=") == {
+                "outcome": "HOLD", "reason": "diagnostic_busy",
+            }
