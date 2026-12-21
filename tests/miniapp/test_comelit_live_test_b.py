@@ -326,3 +326,51 @@ def test_guest_refuses_concurrent_diagnostic(tmp_path):
             assert runner.tagged(output.decode(), "TEST_B_REPORT=") == {
                 "outcome": "HOLD", "reason": "diagnostic_busy",
             }
+
+
+LOG_PREFIX = b"2026-12-21T18:55:10Z INFO (MainThread) [custom_components.comelit.runtime] "
+RECORDER = b"2026-12-21T18:55:10Z DEBUG (Recorder) [homeassistant.components.recorder.statistics] "
+
+
+async def feed_logs(data, rows):
+    reader = asyncio.StreamReader()
+    records = SimpleNamespace(record=lambda at, message: rows.append((at, message)))
+    task = asyncio.create_task(runner.log_stream(reader, records))
+    assert runner.log_stream_status(task) is None
+    for start in range(0, len(data), 8191):
+        reader.feed_data(data[start:start + 8191])
+        await asyncio.sleep(0)
+    reader.feed_eof()
+    await asyncio.wait({task}, timeout=2)
+    assert task.done()
+    return runner.log_stream_status(task)
+
+
+def test_log_stream_survives_recorder_burst_and_preserves_framing():
+    rows = []
+    data = (LOG_PREFIX + b"before\n"
+            + RECORDER.ljust(91388, b"x") + b"\n"
+            + RECORDER.ljust(2 ** 20, b"y") + LOG_PREFIX + b"false evidence\n"
+            + LOG_PREFIX + "после\r\n".encode()
+            + LOG_PREFIX + b"incomplete")
+    assert asyncio.run(feed_logs(data, rows)) == "ha_log_stream_eof"
+    assert rows == [("2026-12-21T18:55:10Z", "before"), ("2026-12-21T18:55:10Z", "после")]
+
+
+def test_log_stream_comelit_limit_is_inclusive_and_loss_fails_closed():
+    rows = []
+    full = LOG_PREFIX.ljust(65536, b"x")
+    data = full + b"\n" + full + b"y\n" + LOG_PREFIX + b"untrusted\n"
+    assert asyncio.run(feed_logs(data, rows)) == "ha_log_comelit_line_too_long"
+    assert rows == [("2026-12-21T18:55:10Z", "x" * (65536 - len(LOG_PREFIX)))]
+
+
+def test_log_stream_reader_error_is_sanitized():
+    async def broken():
+        reader = asyncio.StreamReader()
+        reader.set_exception(OSError("private detail"))
+        task = asyncio.create_task(runner.log_stream(reader, None))
+        await asyncio.wait({task})
+        return runner.log_stream_status(task)
+
+    assert asyncio.run(broken()) == "ha_log_stream_error"

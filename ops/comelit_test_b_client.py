@@ -859,7 +859,7 @@ class TestB:
                                         if self.deferred else {}))
 
     def check_observer(self):
-        require(self.observer_alive is None or self.observer_alive(), "observer_transport_lost")
+        require(self.observer_alive is None or self.observer_alive(), "ha_log_stream_eof")
         self.obs.drain()
 
     async def barrier(self):
@@ -879,7 +879,7 @@ class TestB:
                 try:
                     await self.barrier()
                 except (OSError, EOFError, TimeoutError) as exc:
-                    raise Hold("observer_transport_lost") from exc
+                    raise Hold("observer_ws_barrier_failed") from exc
                 self.check_observer()
                 if self.obs.event is not None:
                     return True

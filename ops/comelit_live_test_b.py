@@ -157,11 +157,44 @@ def check_install(client, config):
                    "reservation_guard_unavailable")
 
 
+LOG_LINE_LIMIT = 64 * 1024
+
+
 async def log_stream(reader, records):
-    while line := await reader.readline():
-        text = line.decode("utf-8", errors="replace").rstrip()
-        if match := HA_LOG.fullmatch(text):
-            records.record(match["at"], match["message"])
+    # Docker multiplexes all HA loggers. Keep at most one bounded prefix and
+    # never parse a discarded line's tail as a fresh evidence record.
+    line = bytearray()
+    skipping = False
+    while chunk := await reader.read(16384):
+        parts = chunk.split(b"\n")
+        for index, part in enumerate(parts):
+            if not skipping:
+                space = LOG_LINE_LIMIT - len(line)
+                line.extend(part[:space])
+                if len(part) > space:
+                    if b"[custom_components.comelit." in line:
+                        return "ha_log_comelit_line_too_long"
+                    skipping = True
+                    line.clear()
+            if index == len(parts) - 1:
+                break
+            if not skipping:
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if match := HA_LOG.fullmatch(text):
+                    records.record(match["at"], match["message"])
+            line.clear()
+            skipping = False
+    # A partial final record cannot prove anything.
+    return "ha_log_stream_eof"
+
+
+def log_stream_status(logs):
+    if not logs.done():
+        return None
+    if logs.cancelled() or logs.exception() is not None:
+        # Never include exception text or raw HA log bytes in a report.
+        return "ha_log_stream_error"
+    return logs.result()
 
 
 async def guest_run(client, token, config):
@@ -183,9 +216,14 @@ async def guest_run(client, token, config):
     )
     logs = asyncio.create_task(log_stream(reader, records))
 
+    def observer_alive():
+        if reason := log_stream_status(logs):
+            raise client.Hold(reason)
+        return True
+
     async def probe(scope):
         nonlocal identity, identity_epoch
-        client.require(not logs.done(), "ha_log_stream_unavailable")
+        observer_alive()
         current = helper_identity(client)
         if deferred and identity_epoch is not None and identity_epoch != scenario.listener_epoch:
             # A witnessed listener rotation can replace the native process.
@@ -206,7 +244,7 @@ async def guest_run(client, token, config):
     scenario = client.TestB(
         ha, ENTITY, client.PyAVDecoder, probe, timing, emit, deferred=deferred,
         cancel=(lambda: os.path.exists(cancel_path)) if cancel_path else None,
-        observer_alive=lambda: not logs.done(),
+        observer_alive=observer_alive,
     )
     try:
         # Fixed allowance for authentication, readbacks and socket closure.
