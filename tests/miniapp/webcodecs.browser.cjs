@@ -1031,10 +1031,12 @@ async function main() {
 
     // Ordinary close is viewer-only. Only the dedicated Mini App action
     // sends app_exit, and duplicate clicks share one result.
-    assert.equal(await page.evaluate(() => {
+    // The Ring is still active after hiding the viewer. Do not silently
+    // close Telegram or acquire a replacement viewer to end it.
+    assert.equal(await page.evaluate(async () => {
       const card = document.getElementById("card");
-      return card.requestMiniAppExit() === null;
-    }), true);
+      return await card.requestMiniAppExit();
+    }), false);
     assert.equal(await page.evaluate(() => window.__webcodecs.parkCalls.length), 1);
     await page.evaluate(() => document.getElementById("card").shadowRoot
       .querySelector("[data-intercom-camera-toggle]").click());
@@ -1078,6 +1080,11 @@ async function main() {
     await page.waitForFunction(index => window.__webcodecs.sockets[index]?.sent.length === 1, exitSocketIndex);
     const exitResult = await page.evaluate(async index => {
       const card = document.getElementById("card");
+      const viewer = card._intercomViewerElement;
+      const originalEvent = viewer.eventId;
+      viewer.eventId = "different-ring";
+      if (await card.requestMiniAppExit() !== false) throw new Error("stale viewer");
+      viewer.eventId = originalEvent;
       const socket = window.__webcodecs.sockets[index];
       socket.readyState = WebSocket.CLOSED;
       const disconnected = await card.requestMiniAppExit();
@@ -1092,8 +1099,9 @@ async function main() {
     assert.deepEqual(exitResult, {disconnected: false, same: true, released: true, sent: 1});
     console.log("P136_EXPLICIT_EXIT_BROWSER_MOCK=PASS");
 
-    for (const miniApp of [false, true]) {
-      const result = await page.evaluate(async miniApp => {
+    for (const scenario of ["ha", "miniapp", "disconnect"]) {
+      const miniApp = scenario !== "ha";
+      const result = await page.evaluate(async ({miniApp, scenario}) => {
         const viewer = document.createElement("miniapp-webcodecs-viewer");
         viewer.hass = {comelitMiniApp: miniApp,
           callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
@@ -1128,7 +1136,27 @@ async function main() {
           const micAfterBinding = !mic.disabled;
           hangup.click();
           hangup.click();
-          socket.emitText({type: "hangup_result", released: false});
+          if (miniApp) {
+            // Active playback + muted mic at exit (P139M). The server
+            // revokes both on the single app_exit, without a preceding off.
+            viewer._audioListenSocket = socket;
+            viewer._audioListening = true;
+            viewer._micState = "muted";
+            const track = {stopped: false, stop() { this.stopped = true; }};
+            viewer._audioStream = {getTracks: () => [track]};
+            const exit = viewer.requestAppExit();
+            if (exit !== viewer.requestAppExit() || !viewer.hangupPending ||
+                !track.stopped || viewer._audioListenSocket) throw new Error("unsafe exit");
+            if (scenario === "disconnect") {
+              socket.close();
+              socket.emitText({type: "app_exit_result", released: true});
+            } else {
+              socket.emitText({type: "app_exit_result", released: false});
+            }
+            if (await exit || viewer.hangupPending) throw new Error("false confirmation");
+          } else {
+            socket.emitText({type: "hangup_result", released: false});
+          }
           return {
             hiddenBeforeAdmission, answerOffered, answerHidden: answer.hidden,
             micBeforeAnswer, micBeforeBinding, micAfterBinding,
@@ -1139,12 +1167,13 @@ async function main() {
         } finally {
           viewer.remove();
         }
-      }, miniApp);
+      }, {miniApp, scenario});
       assert.deepEqual(result, {
         hiddenBeforeAdmission: true, answerOffered: true, answerHidden: true,
         micBeforeAnswer: true, micBeforeBinding: true, micAfterBinding: true,
-        offered: true, attempted: true,
-        status: "Завершение вызова не подтверждено.", commands: ["webcodecs", "answer", "hangup"],
+        offered: !miniApp, attempted: true,
+        status: miniApp ? "" : "Завершение вызова не подтверждено.",
+        commands: ["webcodecs", "answer", miniApp ? "app_exit" : "hangup"],
       });
     }
 
@@ -1704,11 +1733,14 @@ async function main() {
       icon => getComputedStyle(icon).fill
     ), "rgb(220, 38, 38)");
     await hangup.click();
+    assert.equal(await page.evaluate(() => Boolean(window.__telegramClosed)), false);
     await page.evaluate(index => {
       window.__webcodecs.sockets[index].emitText({type: "app_exit_result", released: false});
     }, hostBase + 2);
     const closeWindow = page.getByRole("button", {name: "Закрыть окно", exact: true});
     await closeWindow.waitFor();
+    assert.equal(await page.evaluate(() => Boolean(window.__telegramClosed)), false);
+    assert.match(await page.locator("#startupStatus").textContent(), /не подтверждено/);
     assert.equal(await closeWindow.locator("svg").count(), 1);
     await closeWindow.click();
     assert.deepEqual(await page.evaluate(index => ({

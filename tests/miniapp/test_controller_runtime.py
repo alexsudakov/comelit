@@ -2268,6 +2268,7 @@ def test_attached_webcodecs_rechecks_call_and_socket_after_registry_wait(monkeyp
 @pytest.mark.parametrize("message,followup,expected,host", [
     ({"type": "app_exit"}, "wait", True, "miniapp"),
     ({"type": "app_exit"}, "duplicate", True, "miniapp"),
+    ({"type": "app_exit"}, "unconfirmed", True, "miniapp"),
     ({"type": "app_exit"}, "cancel_result", True, "miniapp"),
     ({"type": "app_exit"}, "disconnect", False, "miniapp"),
     ({"type": "close"}, "wait", False, "miniapp"),
@@ -2299,7 +2300,7 @@ def test_attached_call_end_requires_exact_explicit_command(
     async def end_call(owner):
         assert owner is runtime.attached_media_owner
         sent.append(owner)
-        return True
+        return followup != "unconfirmed"
 
     runtime.async_exit_attached_call = end_call
 
@@ -2363,6 +2364,8 @@ def test_attached_call_end_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         reason = "intercom_media_ended" if hangup else "client_close"
+        if followup == "unconfirmed":
+            reason = "intercom_media_uncertain"
         assert len(summaries) == 1 and f"reason={reason}" in summaries[0]
     if followup == "activity_timeout":
         summaries = [
@@ -2375,9 +2378,15 @@ def test_attached_call_end_requires_exact_explicit_command(
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
                if r["type"] == result_type]
     assert results == (
-        [{"type": result_type, "released": expected}]
+        [{"type": result_type, "released": expected and followup != "unconfirmed"}]
         if expected or followup == "permission_revoked" else []
     )
+    if expected:
+        action = message["type"]
+        assert caplog.text.count(f"call_exit received={action} attached=True") == 1
+        if followup != "cancel_result":
+            released = followup != "unconfirmed"
+            assert f"call_exit {action} released={released} sent=True" in caplog.text
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
 

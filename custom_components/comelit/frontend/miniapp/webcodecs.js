@@ -241,7 +241,9 @@
       }
       // A current viewer without a working socket cannot confirm an exit.
       if (!socket) return Promise.resolve(false);
-      this.blockPresentation(true);
+      // Send the scoped exit before local audio teardown. The server
+      // revokes audio on app_exit itself. A separate off is not a hangup.
+      this._presentationBlocked = true;
       if (this._timer) {
         clearTimeout(this._timer);
         this._timer = null;
@@ -261,11 +263,13 @@
           finish(false);
         }
       });
+      this._stopAudio("", false);
+      this._clearCanvas();
       return this._appExitPromise;
     }
 
     get hangupPending() {
-      return Boolean(this._running && this._hangupAttempted && !this._hangupSettled);
+      return Boolean(this._running && (this._finishAppExit || (this._hangupAttempted && !this._hangupSettled)));
     }
 
     _requestAnswer() {
@@ -609,8 +613,8 @@
       if (context && context.state !== "closed") context.close().catch(() => {});
     }
 
-    _stopAudio(message = "") {
-      if (this._audioListenSocket || this._audioStream || this._micState === "pending") {
+    _stopAudio(message = "", notify = true) {
+      if (notify && (this._audioListenSocket || this._audioStream || this._micState === "pending")) {
         this._audioCommand("off");
       }
       this._audioListenSocket = null;
@@ -1210,7 +1214,7 @@
         this._micBinding = Number.isInteger(message.binding) ? message.binding : null;
         this._audioTx = this._audioTalk && message.audio_tx === true && this._micBinding !== null;
         if (this._audioAvailable && message.call_phase) this._setCallPhase(message.call_phase);
-        this._hangupAvailable = this._embedded &&
+        this._hangupAvailable = this._embedded && !this._hass?.comelitMiniApp &&
           this._selectedCamera()?.kind === "intercom_entrance" && message.hangup === true;
         this._syncControls();
         if (message.viewer_activity === true) {

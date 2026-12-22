@@ -1491,7 +1491,15 @@ class ComelitCard extends HTMLElement {
     // This is intentionally not called from tab switch, visibility handlers,
     // component disconnect or the ordinary viewer close control.
     if (!this._hass?.comelitMiniApp) return null;
-    return this._intercomViewerElement?.requestAppExit?.() ?? null;
+    const viewer = this._intercomViewerElement;
+    const call = this._callPresentation();
+    // Closing a hidden viewer must never imply that the call ended. Never
+    // use an ordinary preview or another Ring's socket as a fallback.
+    if (call.active || call.mediaAttached || call.state === "error") {
+      if (!call.eventId || call.eventId !== viewer?.eventId) return Promise.resolve(false);
+      return viewer.requestAppExit?.() ?? Promise.resolve(false);
+    }
+    return viewer?.requestAppExit?.() ?? null;
   }
 
   endEntranceViewing(message) {
