@@ -11,7 +11,7 @@ The integration is intended to be installed and updated through HACS as a custom
 Repository: `alexsudakov/comelit`  
 Category: Integration
 
-Release **1.8.1b1** is a HACS prerelease that adds full-duplex preview audio (sound playback and an explicitly enabled microphone) in the Home Assistant Card and Telegram Mini App, an explicit one-shot Hangup for an unanswered attached call, and the red phone-off exit control in the Telegram Mini App. It builds on the persistent Ring/call/media lifecycle released in 1.7.32. See [release notes](docs/releases/1.8.1b1-preview-full-duplex-audio.md). The previous stable release remains **1.7.32** ([release notes](docs/releases/1.7.32-persistent-call-media-lifecycle.md), [physical acceptance on b48](docs/codex-completion/B48_PHYSICAL_ACCEPTANCE.md)).
+Release **1.9.1** adds incoming-call Answer, full-duplex audio with explicit microphone control, and confirmed call completion from the Telegram Mini App. See [release notes](docs/releases/1.9.1.md) for changes and validation limits.
 
 After updating Comelit and restarting Home Assistant, fully reload every open
 Home Assistant dashboard or app view and close and reopen any Telegram Mini App
@@ -20,7 +20,7 @@ until reload. An older Lovelace card can still open Entrance over HLS through
 the public Home Assistant camera stream during that window.
 
 Comelit registers the Lovelace module automatically at
-`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For 1.8.1b1 this is `/api/comelit/frontend/1.8.1b1/comelit-card.js`. Remove any
+`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For 1.9.1 this is `/api/comelit/frontend/1.9.1/comelit-card.js`. Remove any
 manually configured Comelit card resource, including unversioned paths and
 previously versioned URLs, from Lovelace Resources or YAML resources before
 reloading clients.
@@ -76,7 +76,7 @@ Ordinary surveillance viewers remain non-persistent: leaving «Видеонаб�
 
 Door buttons resolve the current Comelit button entities by stable unique id and invoke exactly one Home Assistant `button.press` per explicit user click. The card does not retry automatically and never claims that the physical door/gate opened merely because the service call completed.
 
-Preview audio supports explicit sound playback and an explicitly enabled microphone in the Home Assistant Card and Telegram Mini App. Answer for incoming calls, answered-call audio, and answered-call Hangup (P139D) remain out of scope. An explicit one-shot Hangup is available for an unanswered attached call; ordinary viewer close is not Hangup.
+The shared card supports explicit sound playback and microphone control for preview and answered calls. Incoming calls can be answered explicitly. Home Assistant Card retains its Hangup control; Telegram Mini App uses a single red phone-off control. Ordinary viewer close is not Hangup.
 
 On a new authoritative `ringing` event, the card focuses the «Домофон» tab once and highlights the active panel. If the user then switches to «Видеонаблюдение», the card does not force the tab back on subsequent Home Assistant state updates. This keeps surveillance viewing independent while a call is active.
 
@@ -145,15 +145,17 @@ Current emitted states are intentionally conservative:
 ```text
 idle
 ringing
+answering
+in_call
 ending
 error
 ```
 
-`ending` is published only after the native scoped RELEASE write for an explicit Hangup of an unanswered attached call is flushed; an unconfirmed result produces `error` with `hangup_unconfirmed` rather than synthetic `idle`. Future enum values `answering` and `in_call` remain reserved for later incoming-call work and are not synthesized by the current runtime.
+The backend publishes `answering` and `in_call` from the scoped call lifecycle. Call completion requires confirmed terminal evidence; an uncertain result must not be presented as successful completion.
 
 The sensor stores the active panel and event id as attributes. Incoming attached media is represented independently as `media_attached`; opening or closing video alone does not mean that the call ended.
 
-`ringing -> idle` is driven by backend-observed remote-release evidence. The frontend does not infer call termination from a timer or from the age of the last `comelit_ring` event. The native runtime requests scoped completion at 120 seconds for an unattended call; an active attached viewer or applicable warm lease defers that request. Only matching peer RELEASE or confirmed scoped ACK can establish call terminal. The explicit Mini App «Закрыть» action can request completion only for its current authenticated attached call. Normal viewer close, background, or network loss do not themselves acquire call-ending authority.
+Return to `idle` is driven by backend-confirmed scoped terminal evidence. The frontend does not infer call termination from a timer or from the age of the last `comelit_ring` event. The native runtime requests scoped completion at 120 seconds for an unattended call; an active attached viewer or applicable warm lease defers that request. Only matching peer RELEASE or confirmed scoped ACK can establish call terminal. The explicit Mini App red phone-off action can request completion only for its current authenticated attached call. It closes the app after confirmed completion and warns on an uncertain result without automatic retry. Normal viewer close, background, or network loss do not themselves acquire call-ending authority.
 
 ## Home Assistant Ring -> Telegram automation
 
