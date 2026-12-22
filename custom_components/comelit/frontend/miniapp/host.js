@@ -1924,7 +1924,7 @@
     startupStatus.textContent = "Завершение сеанса…";
     try {
       const result = card?.requestMiniAppExit?.();
-      if (result === null || result === undefined || await result === true) {
+      if (result === null || await result === true) {
         card?.endEntranceViewing?.();
         telegram.close();
         return;
@@ -1936,10 +1936,12 @@
       exitInFlight = false;
     }
     card?.endEntranceViewing?.();
-    startupStatus.textContent = "Завершение домофона не подтверждено. Можно закрыть окно.";
+    startupStatus.textContent = "Завершение вызова не подтверждено. Разговор может продолжаться.";
+    startupStatus.scrollIntoView?.({block: "nearest"});
     if (exitButton) {
       exitButton.setAttribute("aria-label", "Закрыть окно");
       exitButton.title = "Закрыть окно";
+      exitButton.append(" Закрыть окно");
       exitButton.disabled = false;
     }
   }

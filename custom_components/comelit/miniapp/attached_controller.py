@@ -139,9 +139,11 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
             lease.released or owner is None
             or self.attached_webcodecs_owner(event_id, check_sdp=False) is not owner
         ):
+            _LOGGER.info("Comelit call_exit rejected=lease_or_owner")
             return False
         session, runtime, _ = self._miniapp_attached_runtime()
         if session is not lease.session or runtime is None:
+            _LOGGER.info("Comelit call_exit rejected=session_or_runtime")
             return False
         return await runtime.async_exit_attached_call(owner)
 

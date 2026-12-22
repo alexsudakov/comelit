@@ -1084,9 +1084,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             audio_status = "unavailable"
             audio_notify()
 
+        exit_queued = False
+        exit_pending: str | None = None
+
         async def watch_webcodecs_client_close() -> None:
-            nonlocal activity_deadline
-            exit_queued = False
+            nonlocal activity_deadline, exit_queued, exit_pending
             try:
                 async for message in websocket:
                     if server_closing:
@@ -1155,6 +1157,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         if expires_at is not None and action == {"type": "app_exit"}:
                             if not exit_queued:
                                 exit_queued = True
+                                exit_pending = "app_exit"
+                                _LOGGER.info("Comelit call_exit received=app_exit attached=%s", attached_webcodecs)
                                 audio_revoke(detach=True, cause="app_exit")
                                 await queue.put(("app_exit", "app_exit"))
                             # Keep observing disconnect until the queued action
@@ -1171,6 +1175,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         if attached_webcodecs and action == {"type": "hangup"}:
                             if not exit_queued:
                                 exit_queued = True
+                                exit_pending = "hangup"
+                                _LOGGER.info("Comelit call_exit received=hangup attached=%s", attached_webcodecs)
                                 audio_revoke(detach=True, cause="hangup")
                                 await queue.put(("hangup", "hangup"))
                             continue
@@ -1595,6 +1601,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                         break
                                     continue
                                 if kind == "hangup":
+                                    exit_pending = None
                                     confirmed = False
                                     if (
                                         attached_webcodecs and client_current() and lease is not None
@@ -1611,15 +1618,20 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                                 "Comelit explicit hangup unconfirmed type=%s",
                                                 type(exc).__name__,
                                             )
-                                    if not await send_json({
+                                    else:
+                                        _LOGGER.info("Comelit call_exit rejected=client_or_lease")
+                                    delivered = await send_json({
                                         "type": "hangup_result", "released": bool(confirmed),
-                                    }):
+                                    })
+                                    _LOGGER.info("Comelit call_exit hangup released=%s sent=%s", confirmed, delivered)
+                                    if not delivered:
                                         break
                                     if confirmed:
                                         await send_eos("intercom_media_ended")
                                         break
                                     continue
                                 if kind == "app_exit":
+                                    exit_pending = None
                                     confirmed = False
                                     if (
                                         expires_at is not None
@@ -1656,14 +1668,19 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                                 "Comelit explicit app exit unconfirmed type=%s",
                                                 type(exc).__name__,
                                             )
+                                    else:
+                                        _LOGGER.info("Comelit call_exit rejected=client_or_lease")
                                     if confirmed:
                                         app_exit_confirmed = True
                                         reason = "client_close"
-                                    await send_json({
+                                    delivered = await send_json({
                                         "type": "app_exit_result",
                                         "released": bool(confirmed),
                                     })
-                                    await send_eos("client_close")
+                                    _LOGGER.info("Comelit call_exit app_exit released=%s sent=%s", confirmed, delivered)
+                                    await send_eos(
+                                        "client_close" if confirmed else "intercom_media_uncertain"
+                                    )
                                     break
                                 if kind == "client_close":
                                     reason = "client_close"
@@ -1815,6 +1832,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 reason = "cancelled"
             raise
         finally:
+            if exit_pending:
+                _LOGGER.info("Comelit call_exit dropped_before_dispatch=%s", exit_pending)
             audio_revoke(detach=True, cause="viewer_teardown")
             if audio_owner is not None:
                 _LOGGER.info("Comelit audio scope=%s viewer=closed ws_rx_frames=%d ipc_rx_frames=%d",

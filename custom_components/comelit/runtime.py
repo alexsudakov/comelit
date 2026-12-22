@@ -2454,13 +2454,20 @@ class ComelitRingRuntime:
         scopes the operation and owns completion even if this waiter is lost.
         """
         process = owner.process
-        if (
-            owner is not self._attached_owner or owner.finished.is_set()
-            or owner.stopping or not owner.ready or owner.app_exit_requested
-            or getattr(self, "_attached_exit_control_process", None) is not process
-            or not self._preview_control_ready(process)
-            or not (self.call_active or owner.call_phase == "error")
-        ):
+        rejection = None
+        if owner is not self._attached_owner or owner.finished.is_set():
+            rejection = "stale_owner"
+        elif owner.stopping or not owner.ready:
+            rejection = "not_ready"
+        elif owner.app_exit_requested:
+            rejection = "already_requested"
+        elif (getattr(self, "_attached_exit_control_process", None) is not process
+              or not self._preview_control_ready(process)):
+            rejection = "control_unavailable"
+        elif not (self.call_active or owner.call_phase == "error"):
+            rejection = "inactive_call"
+        if rejection:
+            _LOGGER.info("Comelit call_exit rejected=%s", rejection)
             return False
         owner.app_exit_requested = True
         if owner.audio_mic is not None:
@@ -2469,8 +2476,12 @@ class ComelitRingRuntime:
         owner.audio_rx = "unavailable"
         owner.audio_notify()
         if not self._send_media_command(owner, "attached-exit"):
+            _LOGGER.info("Comelit call_exit control_write=failed")
             return False
-        return await self._async_wait_media_terminal(owner, timeout=16.0)
+        _LOGGER.info("Comelit call_exit control_write=queued")
+        released = await self._async_wait_media_terminal(owner, timeout=16.0)
+        _LOGGER.info("Comelit call_exit terminal=%s", "confirmed" if released else "unconfirmed")
+        return released
 
     async def async_stop_attached_media(
         self, timeout: float = 10.0, *, owner: NativeMediaReservation | None = None,
