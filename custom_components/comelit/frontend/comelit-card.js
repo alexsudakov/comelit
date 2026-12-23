@@ -775,9 +775,9 @@ class ComelitCard extends HTMLElement {
 
           @container (min-width: 440px) and (max-width: 709px) {
             [data-tab-panel="intercom"]:not([hidden]) {
-              grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-              grid-template-areas: "status camera" "viewer viewer" "doors doors"
-                "feedback feedback" "runtime runtime";
+              grid-template-columns: minmax(0, 2fr) minmax(0, 2fr) minmax(104px, 1fr);
+              grid-template-areas: "status camera camera" "viewer viewer viewer" "doors doors doors"
+                "feedback feedback runtime";
               gap: 3px 6px;
             }
             .intercom-viewer-block { display: contents; }
@@ -805,6 +805,9 @@ class ComelitCard extends HTMLElement {
               justify-content: center;
             }
             .panel-status { text-align: left; }
+            /* Feedback shares the compact status typography, rather than
+               adding a full body-text block below the call controls. */
+            .action-message { margin-top: 0; font-size: 0.9rem; line-height: 1.25; }
           }
         }
       </style>
@@ -1513,8 +1516,8 @@ class ComelitCard extends HTMLElement {
         kind: "info",
         text:
           panel === "entrance"
-            ? "Команда открытия подъезда отправлена. Физическое открытие не подтверждается интеграцией."
-            : "Команда открытия калитки отправлена. Физическое открытие не подтверждается интеграцией.",
+            ? "Подъезд: отправлено. Физическое открытие не подтверждается интеграцией."
+            : "Калитка: отправлено. Физическое открытие не подтверждается интеграцией.",
       };
     } catch (error) {
       this._doorActionMessage = {

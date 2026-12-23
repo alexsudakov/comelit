@@ -1873,6 +1873,9 @@ async function main() {
         state: "ready", attributes: {preview_transport_ready: true},
       };
       fixture.surveillance_entities = ["camera.parking_6048"];
+      // Independent, available surveillance camera; prior scenarios may
+      // have set the inherited camera unavailable.
+      fixture.states["camera.parking_6048"] = {state: "idle", attributes: {friendly_name: "Parking"}};
       for (const [suffix, uniqueId] of [
         ["entrance", "comelit_main_entrance_open_door"], ["gate", "comelit_main_gate_open_door"],
       ]) {
@@ -1921,11 +1924,14 @@ async function main() {
         throw new Error("Unexpected panel fetch " + url);
       };
       window.WebSocket = class {
+        static CONNECTING = 0;
         static OPEN = 1;
+        static CLOSING = 2;
         static CLOSED = 3;
         constructor() {
           window.__panel.requests.push(["WebSocket", null]);
           window.__panel.sockets.push(this);
+          this.readyState = WebSocket.CONNECTING;
           this.sent = [];
           this.bufferedAmount = 0;
           queueMicrotask(() => {
@@ -1978,6 +1984,9 @@ async function main() {
       ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
     ]);
 
+    // The local Android intent is not available in desktop Chromium.
+    // Restore the test page to the foreground before simulating Android resume.
+    await panelPage.bringToFront();
     await panelPage.evaluate(() => {
       const {fixture, callId} = window.__panel;
       fixture.states[callId] = {state: "ringing",
@@ -2002,6 +2011,15 @@ async function main() {
       ["panel/session", "{}"], ["bootstrap", null],
     ]);
 
+    await panelPage.waitForFunction(() => {
+      const mute = document.getElementById("panelMute");
+      return !document.hidden && !mute.hidden && !mute.disabled &&
+        mute.dataset.event === "ring-after-homehabit";
+    });
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `ringing without viewer ${width}×${height}`, true);
+    }
     await panelMute.click();
     await panelPage.waitForFunction(() => window.__panel.failMute === false
       && !document.getElementById("panelMute").disabled);
@@ -2109,12 +2127,18 @@ async function main() {
       window.__panel.sockets[0].emit({type: "audio", v: 1, call_phase: "error"});
     });
     assert.match(await panelCard.locator("[data-answer-status]").textContent(), /не подтверждён/);
-    await checkLayout(panelPage, "call error 480×432", true);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `call error ${width}×${height}`, true);
+    }
 
     await setPanelCall("idle", {media_attached: false});
     await panelCamera.click();
     await openPanelViewer(1);
-    await checkLayout(panelPage, "preview 480×432", true);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `preview ${width}×${height}`, true);
+    }
     await panelPage.evaluate(async () => {
       window.__panel.fixture.states["camera.comelit_entrance"].state = "unavailable";
       await document.querySelector("#comelitCard")._hass.refreshComelitState();
@@ -2122,12 +2146,19 @@ async function main() {
     assert.equal(await panelCamera.isDisabled(), true);
     assert.match(await panelCamera.textContent(), /Камера недоступна/);
     assert.equal(await panelCard.locator("[data-canvas]").count(), 0);
-    await checkLayout(panelPage, "unavailable media 480×432", true);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `unavailable media ${width}×${height}`, true);
+    }
 
-    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 2);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets.map(s => s.readyState)), [3, 3],
+      "Both previous intercom mock sockets must be closed before surveillance");
     await panelCard.locator('[data-tab="surveillance"]').click();
     await openPanelViewer(2, true);
-    await checkLayout(panelPage, "surveillance 480×432", true);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `surveillance ${width}×${height}`, true);
+    }
     await panelCard.locator('[data-tab="intercom"]').click();
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[2].readyState), 3);
 
