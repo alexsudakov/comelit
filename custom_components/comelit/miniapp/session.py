@@ -18,11 +18,13 @@ class MiniAppSessionError(ValueError):
 class MiniAppSession:
     """In-memory authenticated Mini App session."""
 
-    user_id: int
-    bot_id: int
+    user_id: int | None
+    bot_id: int | None
     issued_at: int
     expires_at: int
     action_nonce: str
+    panel_verifier: str | None = None
+    panel_entrance: tuple[object, str | None] | None = None
 
 
 class MiniAppSessionStore:
@@ -55,6 +57,7 @@ class MiniAppSessionStore:
         for token in expired:
             self._sessions.pop(token, None)
 
+    def _make_room(self) -> None:
         if len(self._sessions) < self._max_sessions:
             return
 
@@ -68,13 +71,15 @@ class MiniAppSessionStore:
 
     def create(
         self,
-        user_id: int,
-        bot_id: int,
+        user_id: int | None,
+        bot_id: int | None,
         *,
         now: int | None = None,
+        panel_verifier: str | None = None,
     ) -> tuple[str, MiniAppSession]:
         current = int(time.time()) if now is None else int(now)
         self._purge(current)
+        self._make_room()
         token = self._new_session_token()
         session = MiniAppSession(
             user_id=user_id,
@@ -82,6 +87,7 @@ class MiniAppSessionStore:
             issued_at=current,
             expires_at=current + self._ttl_seconds,
             action_nonce=self._new_action_nonce(),
+            panel_verifier=panel_verifier,
         )
         self._sessions[token] = session
         return token, session
@@ -95,6 +101,14 @@ class MiniAppSessionStore:
             raise MiniAppSessionError("Mini App session is invalid or expired")
         return session
 
+    def panel_session(self, verifier: str) -> tuple[str, MiniAppSession]:
+        """Coalesce concurrent refreshes for one credential and its nonce."""
+        self._purge(int(time.time()))
+        for token, session in self._sessions.items():
+            if session.panel_verifier == verifier:
+                return token, session
+        return self.create(None, None, panel_verifier=verifier)
+
     def consume_action_nonce(
         self,
         token: str,
@@ -104,7 +118,7 @@ class MiniAppSessionStore:
     ) -> MiniAppSession:
         """Atomically consume a nonce before a one-shot Door operation."""
         session = self.get(token, now=now)
-        if not nonce or not secrets.compare_digest(session.action_nonce, nonce):
+        if not nonce or not nonce.isascii() or not secrets.compare_digest(session.action_nonce, nonce):
             raise MiniAppSessionError("Mini App action nonce is invalid")
         session.action_nonce = self._new_action_nonce()
         return session
@@ -120,6 +134,7 @@ class MiniAppMediaGrant:
     session_token: str
     upstream_base_path: str
     expires_at: int
+    entity_id: str | None = None
 
 
 class MiniAppMediaGrantStore:
@@ -149,6 +164,7 @@ class MiniAppMediaGrantStore:
         expires_at: int,
         *,
         now: int | None = None,
+        entity_id: str | None = None,
     ) -> str:
         current = int(time.time()) if now is None else int(now)
         self._purge(current)
@@ -157,6 +173,7 @@ class MiniAppMediaGrantStore:
             session_token=session_token,
             upstream_base_path=upstream_base_path,
             expires_at=expires_at,
+            entity_id=entity_id,
         )
         return media_id
 

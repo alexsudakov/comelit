@@ -17,6 +17,111 @@ const hostPath = path.resolve(
   "../../custom_components/comelit/frontend/miniapp/host.js",
 );
 
+const panelViewports = [[480, 431], [480, 432], [480, 479], [480, 480]];
+const otherViewports = [[320, 568], [360, 800], [390, 844], [800, 480],
+  [768, 1024], [1024, 768], [1920, 1080]];
+
+async function checkLayout(page, label, fullScreen = false) {
+  const result = await page.evaluate(fullScreen => {
+    window.scrollTo(0, 0);
+    const root = document.documentElement;
+    const shell = document.querySelector(".miniapp-shell") || document.body;
+    const card = document.querySelector("comelit-card");
+    const cardRoot = card.shadowRoot;
+    const viewerRoot = (card._intercomViewerElement || card._viewerElement)?.shadowRoot;
+    const surface = cardRoot.querySelector("ha-card");
+    const surfaceBounds = surface.getBoundingClientRect();
+    const visible = element => element.getClientRects().length > 0;
+    const roots = [shell, cardRoot, viewerRoot].filter(Boolean);
+    const buttons = roots.flatMap(node => [...node.querySelectorAll("button")]).filter(visible);
+    const failures = [];
+    if (!cardRoot.querySelector('[data-tab-panel="intercom"]').hidden) {
+      for (const selector of ["[data-intercom-select]", "[data-door-action]"]) {
+        if (cardRoot.querySelectorAll(selector).length !== 2 ||
+            buttons.filter(button => button.matches(selector)).length !== 2) {
+          failures.push(`Both ${selector} buttons must be visible`);
+        }
+      }
+    }
+    const statuses = [
+      ...cardRoot.querySelectorAll(".call-banner, .panel-status, .runtime-status, " +
+        ".action-message, .intercom-feed.notice"),
+      ...(viewerRoot?.querySelectorAll(".embedded-status, .embedded-status [role='status']") || []),
+      ...shell.querySelectorAll("#panelMuteStatus, #startupStatus"),
+    ].filter(element => visible(element) && element.textContent.trim());
+    const canvas = viewerRoot?.querySelector("canvas");
+    const elements = [...buttons, ...statuses, ...(canvas && visible(canvas) ? [canvas] : [])];
+    const bounds = elements.map(element => {
+      const {x, y, width, height, right, bottom} = element.getBoundingClientRect();
+      const name = element.textContent.trim().replace(/\s+/g, " ") || element.tagName;
+      const {left, right: edge} = element.getRootNode() === document
+        ? {left: 0, right: root.clientWidth} : surfaceBounds;
+      if (x < left - 0.5 || right > edge + 0.5 ||
+          (fullScreen && (y < -0.5 || bottom > root.clientHeight + 0.5))) {
+        failures.push(`${name} clipped at ${x},${y} (${width} × ${height})`);
+      }
+      if (element.scrollWidth > element.clientWidth && element.clientWidth > 0) {
+        failures.push(`${name} has horizontal overflow`);
+      }
+      return {x, y, width, height, right, bottom, name};
+    });
+    buttons.forEach((element, index) => {
+      const {x, y, width, height, name} = bounds[index];
+      if (width < 44 || height < 44) failures.push(`${name} target is ${width} × ${height}`);
+      if (!fullScreen) return;
+      const centerX = x + width / 2;
+      const centerY = y + height / 2;
+      for (const [px, py] of [[x + 2, centerY], [x + width - 2, centerY],
+        [centerX, y + 2], [centerX, y + height - 2], [centerX, centerY]]) {
+        let hit = document.elementFromPoint(px, py);
+        while (hit?.shadowRoot) {
+          const inner = hit.shadowRoot.elementFromPoint(px, py);
+          if (inner === hit) break;
+          hit = inner;
+        }
+        if (!element.contains(hit)) failures.push(`${name} is covered at ${px},${py}`);
+      }
+    });
+    statuses.forEach(element => {
+      const style = getComputedStyle(element);
+      if (parseFloat(style.fontSize) < 13 || style.visibility !== "visible" ||
+          (element.clientHeight > 0 && element.scrollHeight > element.clientHeight)) {
+        failures.push(`Unreadable status ${element.textContent.trim()}`);
+      }
+    });
+    bounds.forEach((a, index) => {
+      for (let other = index + 1; other < bounds.length; other += 1) {
+        const b = bounds[other];
+        if (elements[index].contains(elements[other]) ||
+            elements[other].contains(elements[index])) continue;
+        if (Math.min(a.right, b.right) - Math.max(a.x, b.x) > 0.5 &&
+            Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y) > 0.5) {
+          failures.push(`${a.name} overlaps ${b.name}`);
+        }
+      }
+    });
+    for (const node of new Set([root, document.scrollingElement, shell, surface])) {
+      if (node.scrollWidth > node.clientWidth ||
+          (fullScreen && node.scrollHeight > node.clientHeight)) {
+        failures.push(`${node.tagName} scrolls: ${node.scrollWidth} × ${node.scrollHeight} in ` +
+          `${node.clientWidth} × ${node.clientHeight}`);
+      }
+    }
+    if (canvas && (getComputedStyle(canvas).objectFit !== "contain" ||
+                   canvas.width !== 640 || canvas.height !== 360)) {
+      failures.push("Canvas must contain the full 640 × 360 frame");
+    }
+    return {
+      failures, bounds,
+      viewport: [root.clientWidth, root.clientHeight],
+      scroll: [root.scrollWidth, root.scrollHeight],
+    };
+  }, fullScreen);
+  assert.ok(result.bounds.length > 0, label);
+  assert.deepEqual(result.failures, [], `${label}: ${JSON.stringify(result)}`);
+  console.log(`layout ${label}: ${JSON.stringify(result)}`);
+}
+
 async function main() {
   const browser = await chromium.launch({
     headless: true,
@@ -1386,9 +1491,9 @@ async function main() {
     // Let Chromium render PCM through the real AudioContext and speaker graph.
     await page.evaluate(async () => {
       const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.hass = {comelitMiniApp: true};
       viewer.id = "real-audio-viewer";
       window.__audioViewer = viewer;
-      viewer.hass = {comelitMiniApp: true};
       viewer.embedded = true;
       viewer.cameras = [{entityId: "camera.comelit_entrance",
         name: "Entrance", kind: "intercom_entrance"}];
@@ -1457,10 +1562,10 @@ async function main() {
       viewer.cameras = [{entityId: "camera.comelit_entrance",
         name: "Entrance", kind: "intercom_entrance"}];
       document.body.append(viewer);
-      const oldTelegram = window.Telegram;
       const hidden = Object.getOwnPropertyDescriptor(document, "hidden");
       Object.defineProperty(document, "hidden", {configurable: true, value: false});
-      window.Telegram = {WebApp: {isActive: true}};
+      let hostActive = true;
+      viewer.hass = {comelitMiniApp: true, comelitHostActive: () => hostActive};
       let tick = null;
       let cleared = false;
       const originalInterval = window.setInterval;
@@ -1482,10 +1587,10 @@ async function main() {
         const initial = count();
         tick();
         const renewed = count();
-        window.Telegram.WebApp.isActive = false;
+        hostActive = false;
         tick();
         const inactive = count();
-        window.Telegram.WebApp.isActive = true;
+        hostActive = true;
         Object.defineProperty(document, "hidden", {configurable: true, value: true});
         tick();
         const background = count();
@@ -1508,7 +1613,6 @@ async function main() {
         viewer.remove();
         window.setInterval = originalInterval;
         window.clearInterval = originalClear;
-        window.Telegram = oldTelegram;
         if (hidden) Object.defineProperty(document, "hidden", hidden);
         else delete document.hidden;
       }
@@ -1748,6 +1852,370 @@ async function main() {
       exitCommands: window.__webcodecs.sockets[index].sent
         .filter(raw => JSON.parse(raw).type === "app_exit").length,
     }), hostBase + 2), {closed: true, exitCommands: 1});
+
+    // Fully's same-page Ring branch foregrounds the existing WebView.
+    const panelPage = await browser.newPage({viewport: {width: 480, height: 431}});
+    const panelBody = miniAppMarkup.match(/<body>([\s\S]*?)<\/body>/)[1];
+    await panelPage.setContent(`<!doctype html><html data-host="panel">
+      <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+      <body>${panelBody}</body></html>`);
+    await panelPage.addStyleTag({path: path.join(path.dirname(hostPath), "styles.css")});
+    const panelFixture = await page.locator("#comelitCard").evaluate(card => ({
+      states: card._hass.states, entity_registry: card._entityRegistry,
+    }));
+    await panelPage.evaluate(fixture => {
+      const callId = "sensor.comelit_call_state";
+      fixture.states[callId] = {state: "idle", attributes: {media_attached: false}};
+      const entrance = fixture.states["camera.comelit_entrance"];
+      entrance.attributes.media_phase = "inactive";
+      entrance.attributes.media_active = false;
+      fixture.states["sensor.comelit_listener_status"] = {
+        state: "ready", attributes: {preview_transport_ready: true},
+      };
+      fixture.surveillance_entities = ["camera.parking_6048"];
+      // Independent, available surveillance camera; prior scenarios may
+      // have set the inherited camera unavailable.
+      fixture.states["camera.parking_6048"] = {state: "idle", attributes: {friendly_name: "Parking"}};
+      for (const [suffix, uniqueId] of [
+        ["entrance", "comelit_main_entrance_open_door"], ["gate", "comelit_main_gate_open_door"],
+      ]) {
+        const entityId = "button.fixture_" + suffix;
+        fixture.states[entityId] = {state: "unknown", attributes: {standard_press_allowed: true}};
+        fixture.entity_registry = fixture.entity_registry.filter(entry => entry.unique_id !== uniqueId);
+        fixture.entity_registry.push({entity_id: entityId, platform: "comelit", unique_id: uniqueId});
+      }
+      window.__panel = {
+        requests: [], sockets: [], doorNonces: [], homeIntents: [], fixture, callId,
+        failSession: true, failMute: true,
+      };
+      // Android intents are an out-of-process boundary. Desktop Chromium can
+      // swallow trusted pointer input while an unsupported external protocol
+      // is pending. Assert the exact navigation request without invoking it.
+      window.addEventListener("comelit-panel-home-request", event => {
+        window.__panel.homeIntents.push(event.detail?.url);
+        event.preventDefault();
+      });
+      window.fetch = async (url, options) => {
+        window.__panel.requests.push([url.split("/miniapp/")[1], options?.body ?? null]);
+        const ok = data => ({ok: true, json: async () => data});
+        const forbidden = {ok: false, status: 403, json: async () => ({})};
+        if (url.endsWith("/panel/session")) {
+          if (window.__panel.failSession) {
+            window.__panel.failSession = false;
+            throw new Error("Initial panel session unavailable");
+          }
+          if (JSON.parse(options.body).code === "12345678") {
+            window.__panel.revoked = false;
+            fixture.action_nonce = "repaired-nonce";
+          }
+          if (window.__panel.revoked) return forbidden;
+          return ok({});
+        }
+        if (url.endsWith("/panel/mute")) {
+          if (window.__panel.failMute) {
+            window.__panel.failMute = false;
+            throw new Error("Mute request unavailable");
+          }
+          return ok({accepted: true});
+        }
+        if (url.endsWith("/door/entrance")) {
+          window.__panel.doorNonces.push(options.headers["X-Comelit-Action-Nonce"]);
+          if (window.__panel.delayDoor) await new Promise(resolve => {
+            window.__panel.resolveDoor = resolve;
+          });
+          return ok({action_nonce: "fixture-next-nonce"});
+        }
+        if (url.endsWith("/bootstrap")) return ok(structuredClone(fixture));
+        if (url.endsWith("/state")) {
+          return window.__panel.revoked ? forbidden : ok({states: structuredClone(fixture.states)});
+        }
+        throw new Error("Unexpected panel fetch " + url);
+      };
+      window.WebSocket = class {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        constructor() {
+          window.__panel.requests.push(["WebSocket", null]);
+          window.__panel.sockets.push(this);
+          this.readyState = WebSocket.CONNECTING;
+          this.sent = [];
+          this.bufferedAmount = 0;
+          queueMicrotask(() => {
+            this.readyState = WebSocket.OPEN;
+            this.onopen?.();
+          });
+        }
+        send(data) { this.sent.push(JSON.parse(data)); }
+        close() { this.readyState = WebSocket.CLOSED; }
+        emit(payload) { this.onmessage?.({data: JSON.stringify(payload)}); }
+      };
+      window.AudioContext = class {
+        async resume() { this.state = "running"; }
+        async close() { this.state = "closed"; }
+      };
+      window.VideoDecoder = class {};
+      window.EncodedVideoChunk = class {};
+      Object.defineProperty(navigator, "mediaDevices", {value: {
+        getUserMedia() { window.__panel.requests.push(["getUserMedia", null]); },
+      }});
+    }, {...panelFixture, action_nonce: "fixture-nonce"});
+    await panelPage.addScriptTag({path: viewerPath});
+    await panelPage.addScriptTag({path: cardPath});
+    await panelPage.addScriptTag({path: hostPath});
+    const panelCard = panelPage.locator("#comelitCard");
+    const panelExit = panelPage.locator("#panelExit");
+    const panelMute = panelPage.locator("#panelMute");
+    await panelPage.locator("#fatalError").waitFor();
+    assert.match(await panelPage.locator("#fatalError").textContent(), /Initial panel session unavailable/);
+    await panelPage.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await panelPage.locator("#startupStatus.ready").waitFor({state: "attached"});
+    await panelCard.locator("[data-call-state]").waitFor();
+    assert.match(await panelCard.locator("[data-call-state]").textContent(), /Нет активного вызова/);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `idle ${width}×${height}`, true);
+    }
+    await panelExit.click();
+    await panelPage.evaluate(() => {
+      Object.defineProperty(document, "hidden", {configurable: true, value: true});
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await panelCard.waitFor({state: "detached"});
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.homeIntents), [
+      "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end",
+    ]);
+    assert.match(await panelPage.locator("#startupStatus").textContent(), /HomeHabit/);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint !== "state")), [
+      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
+    ]);
+
+    // The local Android intent is not available in desktop Chromium.
+    // Restore the test page to the foreground before simulating Android resume.
+    await panelPage.bringToFront();
+    await panelPage.evaluate(() => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId] = {state: "ringing",
+        attributes: {event_id: "ring-after-homehabit", panel: "entrance", media_attached: true}};
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+      // Fully can deliver both signals for the same foreground.
+      window.dispatchEvent(new Event("focus"));
+    });
+    await panelMute.waitFor();
+    assert.match(await panelCard.locator("[data-call-state]").textContent(), /Входящий вызов/);
+    assert.equal(await panelCard.locator("[data-intercom-camera-toggle]").count(), 1);
+    assert.equal(await panelCard.locator("[data-door-action]").count(), 2);
+    assert.equal(await panelCard.locator("#intercom-viewer > *").count(), 0);
+    await panelPage.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint !== "state")), [
+      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
+      ["panel/session", "{}"], ["bootstrap", null],
+    ]);
+
+    assert.equal(await panelPage.evaluate(() => window.__panel.homeIntents.length), 1,
+      "foreground and Ring must not issue another HomeHabit intent");
+    await panelPage.waitForFunction(() => {
+      const mute = document.getElementById("panelMute");
+      return !document.hidden && !mute.hidden && !mute.disabled &&
+        mute.dataset.event === "ring-after-homehabit";
+    });
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `ringing without viewer ${width}×${height}`, true);
+    }
+    await panelMute.click();
+    await panelPage.waitForFunction(() => window.__panel.failMute === false
+      && !document.getElementById("panelMute").disabled);
+    assert.match(await panelPage.locator("#panelMuteStatus").textContent(), /не подтверждена/);
+    await panelMute.click();
+    await panelPage.getByRole("button", {name: "Остановка запрошена"}).waitFor();
+    assert.equal(await panelMute.isDisabled(), true);
+    await panelPage.evaluate(() => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId].attributes.event_id = "next-ring";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await panelPage.getByRole("button", {name: "Выключить звонок"}).waitFor();
+    assert.equal(await panelMute.isDisabled(), false);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint !== "state")), [
+      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
+      ["panel/session", "{}"], ["bootstrap", null],
+      ["panel/mute", '{"event_id":"ring-after-homehabit"}'],
+      ["panel/mute", '{"event_id":"ring-after-homehabit"}'],
+    ]);
+
+    const setPanelCall = (state, attributes) => panelPage.evaluate(async ({state, attributes}) => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId] = {state, attributes};
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    }, {state, attributes});
+    const panelCamera = panelCard.locator("[data-intercom-camera-toggle]");
+    const openPanelViewer = async (slot, surveillance = false) => {
+      await panelPage.waitForFunction(slot => window.__panel.sockets[slot]?.sent.length === 1, slot);
+      await panelPage.evaluate(surveillance => {
+        const card = document.querySelector("#comelitCard");
+        const viewer = surveillance ? card._viewerElement : card._intercomViewerElement;
+        const frame = Object.assign(document.createElement("canvas"), {
+          width: 640, height: 360, displayWidth: 640, displayHeight: 360, close() {},
+        });
+        viewer._drawFrame(frame);
+        window.__panel.viewer = viewer;
+      }, surveillance);
+    };
+
+    await panelPage.setViewportSize({width: 480, height: 431});
+    await panelCamera.click();
+    await openPanelViewer(0);
+    await panelPage.evaluate(() => {
+      window.__panel.failMute = true;
+      const socket = window.__panel.sockets[0];
+      socket.emit({type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing"});
+      socket.emit({type: "audio", v: 1, mic: "busy", call_phase: "ringing"});
+    });
+    await panelCard.locator("[data-listen]").click();
+    await panelPage.waitForFunction(() => window.__panel.viewer._audioListenSocket);
+    await panelMute.click();
+    await panelPage.locator("#panelMuteStatus").waitFor();
+    await panelCard.locator('[data-door-action="entrance"]').click();
+    await panelCard.locator("[data-door-action-message]").waitFor();
+    assert.match(await panelCard.locator("[data-door-action-message]").textContent(),
+      /Физическое открытие не подтверждается/);
+    assert.equal(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint === "door/entrance").length), 1);
+    assert.equal(await panelCard.locator("[data-answer]").isVisible(), true);
+    assert.equal(await panelCard.locator("[data-hangup]").isVisible(), true);
+    assert.match(await panelCard.locator("[data-audio-status]").textContent(), /Ожидаем аудио.*Микрофон/);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `ringing, audio and mute failure ${width}×${height}`, true);
+    }
+
+    const attachedCall = {event_id: "next-ring", panel: "entrance", media_attached: true};
+    await setPanelCall("in_call", attachedCall);
+    await panelPage.evaluate(() => {
+      window.__panel.sockets[0].emit({type: "audio", v: 1, tx: true, binding: 4, call_phase: "in_call"});
+      window.__panel.audio = window.__panel.viewer._audioContext;
+    });
+    assert.equal(await panelCard.locator("[data-answer]").isHidden(), true);
+    assert.equal(await panelCard.locator("[data-mic]").isEnabled(), true);
+    for (const [width, height] of [...panelViewports, ...otherViewports]) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `answered ${width}×${height}`, panelViewports.some(
+        ([panelWidth, panelHeight]) => width === panelWidth && height === panelHeight));
+    }
+    await setPanelCall("in_call", attachedCall);
+    assert.equal(await panelPage.evaluate(() => {
+      const {viewer, sockets, audio} = window.__panel;
+      return viewer === document.querySelector("#comelitCard")._intercomViewerElement &&
+        sockets.length === 1 && viewer.liveSocket === sockets[0] &&
+        viewer._audioListening && viewer._audioContext === audio && audio?.state === "running";
+    }), true, "resize and equivalent state refresh preserve video and speaker playback");
+
+    await panelPage.setViewportSize({width: 480, height: 432});
+    await panelPage.evaluate(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    await panelPage.waitForFunction(() => !window.__panel.viewer._presentationBlocked);
+    assert.equal(await panelPage.evaluate(() => {
+      const {viewer, sockets} = window.__panel;
+      return viewer === document.querySelector("#comelitCard")._intercomViewerElement &&
+        sockets.length === 1 && viewer.liveSocket === sockets[0];
+    }), true, "resume revalidates the existing viewing session");
+    await checkLayout(panelPage, "resumed 480×432", true);
+
+    await setPanelCall("error", {...attachedCall, last_error: "answer_unconfirmed"});
+    await panelPage.evaluate(() => {
+      window.__panel.sockets[0].emit({type: "audio", v: 1, call_phase: "error"});
+    });
+    assert.match(await panelCard.locator("[data-answer-status]").textContent(), /не подтверждён/);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `call error ${width}×${height}`, true);
+    }
+
+    await setPanelCall("idle", {media_attached: false});
+    await panelCamera.click();
+    await openPanelViewer(1);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `preview ${width}×${height}`, true);
+    }
+    await panelPage.evaluate(async () => {
+      window.__panel.fixture.states["camera.comelit_entrance"].state = "unavailable";
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    });
+    assert.equal(await panelCamera.isDisabled(), true);
+    assert.match(await panelCamera.textContent(), /Камера недоступна/);
+    assert.equal(await panelCard.locator("[data-canvas]").count(), 0);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `unavailable media ${width}×${height}`, true);
+    }
+
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets.map(s => s.readyState)), [3, 3],
+      "Both previous intercom mock sockets must be closed before surveillance");
+    await panelCard.locator('[data-tab="surveillance"]').click();
+    await openPanelViewer(2, true);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `surveillance ${width}×${height}`, true);
+    }
+    await panelCard.locator('[data-tab="intercom"]').click();
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[2].readyState), 3);
+
+    // A Door response accepted before revocation must not overwrite the next pairing's nonce.
+    const panelDoor = panelCard.locator('[data-door-action="entrance"]');
+    await panelPage.evaluate(() => { window.__panel.delayDoor = true; });
+    await panelDoor.click();
+    await panelPage.waitForFunction(() => window.__panel.resolveDoor);
+    await panelPage.evaluate(async () => {
+      window.__panel.revoked = true;
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    });
+    const pairing = panelPage.locator("#panelPair");
+    await pairing.locator("input").fill("12345678");
+    await pairing.locator("button").click();
+    await panelCard.waitFor();
+    await panelPage.evaluate(() => {
+      window.__panel.delayDoor = false;
+      window.__panel.resolveDoor();
+    });
+    await panelDoor.click();
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.doorNonces),
+      ["fixture-nonce", "fixture-next-nonce", "repaired-nonce"]);
+
+    // Measure the shared HA Card at its real container width on a short, wide viewport.
+    await panelPage.setViewportSize({width: 1024, height: 480});
+    await panelPage.evaluate(() => {
+      const {fixture} = window.__panel;
+      const card = document.createElement("comelit-card");
+      document.body.replaceChildren(card);
+      card.style.width = "320px";
+      card.setConfig({});
+      card.hass = {states: fixture.states, callWS: async message =>
+        message.type === "config/entity_registry/list" ? fixture.entity_registry : []};
+    });
+    await panelPage.locator("comelit-card [data-listener-state]").waitFor();
+    const narrowLayout = await panelPage.locator("comelit-card").evaluate(card => {
+      const root = card.shadowRoot;
+      const banner = root.querySelector(".call-banner").getBoundingClientRect();
+      const camera = root.querySelector(".viewer-toolbar").getBoundingClientRect();
+      return {width: card.getBoundingClientRect().width, stacked: banner.bottom <= camera.top};
+    });
+    assert.deepEqual(narrowLayout, {width: 320, stacked: true});
+    await checkLayout(panelPage, "320px HA Card at 1024×480");
 
     console.log("webcodecs mock canary: PASS");
   } finally {

@@ -307,6 +307,9 @@ session_mod = _load(
     MINIAPP_ROOT / "session.py",
     "custom_components.comelit.miniapp.session",
 )
+# This harness is loaded under several names. Keep panel.py bound to
+# the same MiniAppSessionError class as the session and view fixtures.
+_load(MINIAPP_ROOT / "panel.py", "custom_components.comelit.miniapp.panel")
 controller_mod = _load(
     MINIAPP_ROOT / "controller.py",
     "custom_components.comelit.miniapp.controller",
@@ -3697,7 +3700,7 @@ def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
     assert views_mod.MiniAppMediaView.url in {view.url for view in registered}
 
     index = next(view for view in registered if view.url == views_mod.MiniAppIndexView.url)
-    response = asyncio.run(index.get(None))
+    response = asyncio.run(index.get(types.SimpleNamespace(query={})))
     assert response.content_type == "text/html"
     assert response.headers["Cache-Control"] == "no-store"
     assert "script-src 'self' https://telegram.org" in response.headers[
@@ -3711,6 +3714,15 @@ def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
         f"{frontend_url}/miniapp/webcodecs.js",
         f"{frontend_url}/miniapp/host.js",
     }
+    panel_request = types.SimpleNamespace(query={"host": "panel"})
+    with pytest.raises(views_mod.web.HTTPForbidden):
+        asyncio.run(index.get(panel_request))
+    controller.set_entry(_ConfigEntry(options={"panel_enabled": True}))
+    panel_response = asyncio.run(index.get(panel_request))
+    assert 'data-host="panel"' in panel_response.text
+    assert "telegram.org" not in panel_response.text
+    assert "telegram.org" not in panel_response.headers["Content-Security-Policy"]
+
 
 
 class _FakeRingManager:
@@ -6389,3 +6401,176 @@ def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(mo
 
     for with_preview in (False, True):
         asyncio.run(scenario(with_preview))
+
+
+class _PanelStore:
+    data = None
+
+    async def async_load(self):
+        return self.data
+
+    async def async_save(self, data):
+        await asyncio.sleep(0)
+        self.data = data
+
+
+def test_panel_pairing_expiry_attempts_and_atomic_replay():
+    async def scenario():
+        panel = controller_mod.PanelCredentials()
+        store = _PanelStore()
+        code = panel.issue("entry:0", now=10)
+        with pytest.raises(session_mod.MiniAppSessionError):
+            await panel.pair(store, "entry:0", code, now=310)
+
+        code = panel.issue("entry:0", now=10)
+        for _ in range(5):
+            with pytest.raises(session_mod.MiniAppSessionError):
+                await panel.pair(store, "entry:0", "wrong", now=11)
+        with pytest.raises(session_mod.MiniAppSessionError):
+            await panel.pair(store, "entry:0", code, now=11)
+
+        code = panel.issue("entry:0", now=10)
+        results = await asyncio.gather(
+            panel.pair(store, "entry:0", code, now=11),
+            panel.pair(store, "entry:0", code, now=11),
+            return_exceptions=True,
+        )
+        credential, rejection = results
+        assert isinstance(rejection, session_mod.MiniAppSessionError)
+        assert set(store.data) == {"verifier"}
+        assert credential not in repr(store.data)
+        assert code not in repr(store.data)
+
+    asyncio.run(scenario())
+
+
+def test_panel_session_refresh_restart_and_revoke(monkeypatch):
+    cookies = {}
+
+    def capture_cookie(response, name, value, **options):
+        assert options["httponly"] and options["secure"] and options["samesite"] == "Strict"
+        cookies[name] = value
+
+    monkeypatch.setattr(_FakeResponse, "set_cookie", capture_cookie)
+
+    async def scenario():
+        controller, hass = _controller()
+        entry = _ConfigEntry(options={"panel_enabled": True})
+        controller.set_entry(entry)
+        store = _PanelStore()
+        controller._panel_store = store
+
+        async def post(controller, data, *, origin=None, marker=True):
+            request = _FakeRequest(data, token=cookies.get(views_mod.COOKIE_NAME, ""),
+                                   marker=marker)
+            if views_mod.PANEL_COOKIE in cookies:
+                request.cookies[views_mod.PANEL_COOKIE] = cookies[views_mod.PANEL_COOKIE]
+            if origin:
+                request.scheme, request.host = "https", "ha.example.invalid"
+                request.headers["Origin"] = origin
+            return await views_mod.MiniAppPanelSessionView(controller).post(request)
+
+        code = controller.panel.issue(controller.panel_scope)
+        with pytest.raises(views_mod.web.HTTPForbidden):
+            await post(controller, {"code": code}, origin="https://other.invalid")
+        with pytest.raises(views_mod.web.HTTPForbidden):
+            await post(controller, {"code": code}, marker=False)
+        response = await post(controller, {"code": code})
+        assert response.status == 200 and not controller.settings.configured
+        assert cookies[views_mod.PANEL_COOKIE] not in response.text
+
+        token = cookies[views_mod.COOKIE_NAME]
+        session = controller.sessions.get(token)
+        assert session.user_id is None and session.bot_id is None
+        nonce = session.action_nonce
+        grant = controller.media_grants.create(token, "/api/hls/example/", session.expires_at)
+        accepted = asyncio.Event()
+        finish = asyncio.Event()
+        presses = []
+
+        async def press(door):
+            presses.append(door)
+            accepted.set()
+            await finish.wait()
+
+        monkeypatch.setattr(controller, "async_press_door", press)
+        door = views_mod.MiniAppDoorView(controller)
+        request = _FakeRequest({}, token=token)
+        request.headers[views_mod.ACTION_NONCE_HEADER] = nonce
+        pending = asyncio.create_task(door.post(request, "entrance"))
+        try:
+            await asyncio.wait_for(accepted.wait(), 2)
+            assert (await post(controller, {})).status == 200
+            assert cookies[views_mod.COOKIE_NAME] == token
+            assert (await door.post(request, "entrance")).status == 409
+        finally:
+            finish.set()
+            response = await pending
+        assert presses == ["entrance"]
+        assert response.data["action_nonce"] == session.action_nonce != nonce
+        assert controller.media_grants.get(grant, token).expires_at == session.expires_at
+
+        restarted = controller_mod.ComelitMiniAppController(hass, controller.frontend_dir)
+        restarted.set_entry(entry)
+        restarted._panel_store = store
+        assert (await post(restarted, {})).status == 200
+        assert cookies[views_mod.COOKIE_NAME] != token
+        with pytest.raises(session_mod.MiniAppSessionError):
+            restarted.sessions.get(token)
+
+        entry.options = {"panel_enabled": False, "panel_generation": 1}
+        with pytest.raises(views_mod.web.HTTPForbidden):
+            await post(restarted, {})
+        entry.options = {"panel_enabled": True, "panel_generation": 1}
+        assert (await post(restarted, {})).status == 403
+        with pytest.raises(views_mod.web.HTTPForbidden):
+            await views_mod.MiniAppStateView(restarted).get(
+                _FakeRequest({}, token=cookies[views_mod.COOKIE_NAME])
+            )
+
+    asyncio.run(scenario())
+
+
+def test_panel_viewer_revocation_cancels_only_its_request():
+    async def scenario():
+        controller, _ = _controller()
+        entry = _ConfigEntry(options={
+            "panel_enabled": True, "miniapp_enabled": True,
+            "miniapp_bot_id": "12345678", "miniapp_allowed_user_ids": "424242",
+        })
+        controller.set_entry(entry)
+        store = _PanelStore()
+        scope = controller.panel_scope
+        credential = await controller.panel.pair(store, scope, controller.panel.issue(scope))
+        verifier = await controller.panel.authenticate(store, scope, credential)
+        panel_token, _ = controller.sessions.panel_session(verifier)
+        telegram_token, _ = controller.sessions.create(424242, 12345678)
+        closed = []
+
+        class View(views_mod._MiniAppView):
+            @views_mod._while_panel_authorized
+            async def get(self, request):
+                try:
+                    await asyncio.Future()
+                finally:
+                    closed.append(request.cookies[views_mod.COOKIE_NAME])
+
+        class Request(dict, _FakeRequest):
+            def __init__(self, token):
+                _FakeRequest.__init__(self, {}, token=token)
+
+        view = View(controller)
+        panel_task = asyncio.create_task(view.get(Request(panel_token)))
+        telegram_task = asyncio.create_task(view.get(Request(telegram_token)))
+        await asyncio.sleep(0)
+        entry.options = {**entry.options, "panel_generation": 1}
+        try:
+            with pytest.raises(views_mod.web.HTTPForbidden):
+                await asyncio.wait_for(panel_task, 3)
+            assert closed == [panel_token]
+            assert not telegram_task.done()
+        finally:
+            telegram_task.cancel()
+            await asyncio.gather(telegram_task, return_exceptions=True)
+
+    asyncio.run(scenario())

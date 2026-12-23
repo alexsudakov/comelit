@@ -23,6 +23,8 @@ CONF_OAUTH_REFRESH_TOKEN = "oauth_refresh_token"
 CONF_OAUTH_EXPIRES_AT = "oauth_expires_at"
 CONF_OAUTH_SCOPE = "oauth_scope"
 
+CONF_PANEL_ENABLED = "panel_enabled"
+CONF_PANEL_GENERATION = "panel_generation"
 CONF_MINIAPP_ENABLED = "miniapp_enabled"
 CONF_MINIAPP_BOT_ID = "miniapp_bot_id"
 CONF_MINIAPP_ALLOWED_USER_IDS = "miniapp_allowed_user_ids"

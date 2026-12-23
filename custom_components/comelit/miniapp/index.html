@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-host="__COMELIT_HOST__">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -9,7 +9,7 @@
     <meta name="color-scheme" content="light dark" />
     <title>Comelit</title>
     <link rel="stylesheet" href="__COMELIT_FRONTEND_URL__/miniapp/styles.css" />
-    <script src="https://telegram.org/js/telegram-web-app.js?63"></script>
+    __COMELIT_TELEGRAM_SDK__
     <script
       type="module"
       src="__COMELIT_FRONTEND_URL__/comelit-card.js"
@@ -37,6 +37,16 @@
           <path fill="currentColor" d="M12 9c-1.6 0-3.15.25-4.6.72v3.1a1 1 0 0 1-.55.89l-2.85 1.4a1 1 0 0 1-1.12-.18L.65 12.7a1 1 0 0 1 0-1.4 16.4 16.4 0 0 1 22.7 0 1 1 0 0 1 0 1.4l-2.23 2.23a1 1 0 0 1-1.12.18l-2.85-1.4a1 1 0 0 1-.55-.89v-3.1A15 15 0 0 0 12 9z"/>
         </svg>
       </button>
+      <div class="panel-actions">
+        <span id="panelMuteStatus" role="status"></span>
+        <button id="panelMute" type="button" hidden>Выключить звонок</button>
+        <button id="panelExit" type="button" hidden>В HomeHabit</button>
+      </div>
+      <form id="panelPair" hidden>
+        <label>Код сопряжения <input name="code" inputmode="numeric" autocomplete="off"
+               maxlength="8" pattern="[0-9]{8}" required /></label>
+        <button type="submit">Подключить панель</button>
+      </form>
       <section id="fatalError" class="fatal-error" hidden></section>
     </main>
   </body>
