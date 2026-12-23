@@ -1,0 +1,97 @@
+name: Comelit project VERIFY image diagnostic (not qualification)
+on:
+  push:
+    branches:
+      - 'dot/comelit-verify-image-diag-20261223'
+permissions:
+  contents: read
+jobs:
+  image-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ce4d8cd3f77da2e6075e2ce591328efc32444d34
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm recipe candidate
+        run: |
+          test "$(git rev-parse HEAD)" = 'ce4d8cd3f77da2e6075e2ce591328efc32444d34'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'eb56fc98698ad0ce969af2368016aedbd37f81f8'
+          git rev-parse HEAD 'HEAD^{tree}'
+      - name: Build a diagnostic standard base from current Hermes recipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_dir="$(mktemp -d)"
+          cat > "$base_dir/Dockerfile" <<'DOCKERFILE'
+          FROM nikolaik/python-nodejs:python3.12-nodejs22@sha256:f83f50e93ae66276a3ac912b7402f7121ad7fd4d0e1e049c06c58011f590677c
+          RUN apt-get update && apt-get install -y --no-install-recommends iproute2 \
+              && rm -rf /var/lib/apt/lists/*
+          COPY requirements.txt requirements.txt
+          RUN pip install -r requirements.txt
+          DOCKERFILE
+          printf 'pytest==9.1.1\ncryptography==50.0.2\n' > "$base_dir/requirements.txt"
+          docker build --pull=false --tag comelit-verify-standard-diag:local "$base_dir"
+          echo 'STANDARD_BASE_DIAGNOSTIC_ONLY=true'
+      - name: Build project recipe exactly
+        run: |
+          docker build --pull=false --tag comelit-verify-probe:local \
+            --build-arg VERIFY_BASE_IMAGE=comelit-verify-standard-diag:local \
+            --file .dev/verify-image/Dockerfile .
+          docker image inspect --format 'IMAGE_ID={{.Id}} REPO_DIGESTS={{json .RepoDigests}} VOLUMES={{json .Config.Volumes}}' comelit-verify-probe:local
+          volumes="$(docker image inspect --format '{{json .Config.Volumes}}' comelit-verify-probe:local)"
+          test "$volumes" = null || test "$volumes" = '{}'
+      - name: Run existing project checks in isolated project image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=comelit-verify-probe:local
+          candidate=ce4d8cd3f77da2e6075e2ce591328efc32444d34
+          negative=9e5e1a0217cb1925039b2392ca3d4d1c62ddc353
+          git fetch origin refs/heads/bot/t_5716b260
+          test "$(git rev-parse FETCH_HEAD)" = "$negative"
+          root="$(mktemp -d)"
+          run_check() {
+            local sha="$1" command="$2" dir rc
+            dir="$(mktemp -d "$root/check.XXXXXX")"
+            git clone -q --no-hardlinks --no-checkout "$GITHUB_WORKSPACE" "$dir"
+            git -C "$dir" fetch -q "$GITHUB_WORKSPACE" "$sha"
+            git -C "$dir" checkout -q --detach "$sha"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+            echo "CHECK_SHA=$sha CHECK_COMMAND=$command"
+            docker run --rm --pull never --network none --cap-drop ALL \
+              --security-opt no-new-privileges --security-opt apparmor=unconfined \
+              --pids-limit 512 --cpus 1.0 --memory 5g --shm-size 1g \
+              --user "$(id -u):$(id -g)" --read-only \
+              --tmpfs /tmp:rw,nosuid,nodev,exec,size=1g \
+              -e HOME=/tmp/home -e XDG_CONFIG_HOME=/tmp/home/xdg \
+              -e GIT_CONFIG_NOSYSTEM=1 -e GIT_CONFIG_SYSTEM=/dev/null \
+              -e GIT_CONFIG_GLOBAL=/dev/null -e GIT_ATTR_NOSYSTEM=1 \
+              -e GIT_NO_REPLACE_OBJECTS=1 -e GIT_TERMINAL_PROMPT=0 \
+              -e GIT_OPTIONAL_LOCKS=0 -e PYTHONDONTWRITEBYTECODE=1 \
+              --entrypoint '' --no-healthcheck \
+              --mount "type=bind,src=$dir,dst=/workspace" -w /workspace \
+              "$image" /bin/sh -eu -c "$command"
+          }
+          run_check "$candidate" 'node --test tests/miniapp/browser-runner.test.cjs'
+          run_check "$candidate" 'node tests/miniapp/run-browser-tests.cjs'
+          echo POSITIVE_BROWSER_PASS
+          run_check "$candidate" 'if PLAYWRIGHT_BROWSERS_PATH=/nonexistent/comelit-browser-test node tests/miniapp/run-browser-tests.cjs; then exit 1; else test "$?" -eq 2; fi'
+          echo MISSING_BROWSER_FAIL_CLOSED_PASS
+          run_check "$candidate" 'printf "\n" >> package-lock.json; if node tests/miniapp/run-browser-tests.cjs; then exit 1; else test "$?" -eq 2; fi'
+          echo STALE_LOCK_FAIL_CLOSED_PASS
+          run_check "$candidate" 'python3.12 -m pytest -q tests/miniapp/test_architecture.py'
+          run_check "$candidate" 'python3.12 -m compileall -q custom_components/comelit/miniapp tests/miniapp'
+          run_check "$candidate" 'node --check custom_components/comelit/frontend/miniapp/host.js && node --check custom_components/comelit/frontend/miniapp/webcodecs.js && node --check custom_components/comelit/frontend/miniapp/vendor/hls.min.js && node --check custom_components/comelit/frontend/comelit-card.js'
+          echo EXISTING_TOOLS_PASS
+          set +e
+          run_check "$negative" 'node tests/miniapp/webcodecs.browser.cjs' > "$root/negative.log" 2>&1
+          negative_rc=$?
+          set -e
+          tail -n 40 "$root/negative.log"
+          echo FROZEN_427_EXIT="$negative_rc"
+          test "$negative_rc" -ne 0
+          grep -E 'Timeout 30000ms exceeded|TimeoutError' "$root/negative.log"
+          echo FROZEN_427_REGRESSION_DETECTED
