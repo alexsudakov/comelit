@@ -1955,7 +1955,16 @@ async function main() {
     }, {...panelFixture, action_nonce: "fixture-nonce"});
     await panelPage.addScriptTag({path: viewerPath});
     await panelPage.addScriptTag({path: cardPath});
-    await panelPage.addScriptTag({path: hostPath});
+    if (process.env.PANEL_INTENT_MOCK === "1") {
+      const hostSource = readFileSync(hostPath, "utf8");
+      const launch = "location.href = \"intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end\";";
+      assert.equal(hostSource.split(launch).length, 2, "one actual Android intent navigation");
+      await panelPage.evaluate(() => { window.__interceptedIntents = []; });
+      await panelPage.addScriptTag({content: hostSource.replace(launch,
+        'window.__interceptedIntents.push("intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end");')});
+    } else {
+      await panelPage.addScriptTag({path: hostPath});
+    }
     const panelCard = panelPage.locator("#comelitCard");
     const panelExit = panelPage.locator("#panelExit");
     const panelMute = panelPage.locator("#panelMute");
@@ -2012,6 +2021,12 @@ async function main() {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await panelCard.waitFor({state: "detached"});
+    if (process.env.PANEL_INTENT_MOCK === "1") {
+      assert.deepEqual(await panelPage.evaluate(() => window.__interceptedIntents), [
+        "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end",
+      ]);
+      console.log("ANDROID_INTENT_CALL_INTERCEPTED_ONCE");
+    }
     assert.match(await panelPage.locator("#startupStatus").textContent(), /HomeHabit/);
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
       ([endpoint]) => endpoint !== "state")), [

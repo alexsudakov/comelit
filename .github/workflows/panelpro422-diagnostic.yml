@@ -19,19 +19,17 @@ jobs:
           npx playwright install --with-deps chromium
           node -e 'console.log("PLAYWRIGHT", require("playwright/package.json").version); console.log("BROWSER", require("playwright").chromium.executablePath());'
           "$(node -e 'process.stdout.write(require("playwright").chromium.executablePath())')" --version
-      - name: Reproduce exact frozen candidate and collect diagnostics
+      - name: Compare external Android navigation versus mock boundary
         shell: bash
         run: |
           set +e
-          echo BASELINE_CONTENT_SHA
-          sha256sum tests/miniapp/webcodecs.browser.cjs
-          node tests/miniapp/webcodecs.browser.cjs
-          baseline=$?
-          echo BASELINE_EXIT=$baseline
-          node tests/miniapp/panelpro422-mute-diagnostic.cjs
-          instrumented=$?
-          echo INSTRUMENTED_EXIT=$instrumented
-          node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          PANEL_INTENT_MOCK=0 node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          native=$?
+          echo NATIVE_INTENT_EXIT=$native
+          PANEL_INTENT_MOCK=1 node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          mock=$?
+          echo MOCK_INTENT_EXIT=$mock
+          PANEL_INTENT_MOCK=1 node tests/miniapp/panelpro422-mute-diagnostic.cjs
           repeat=$?
-          echo REPEAT_EXIT=$repeat
-          if (( baseline != 0 || instrumented != 0 || repeat != 0 )); then exit 1; fi
+          echo MOCK_REPEAT_EXIT=$repeat
+          if (( mock != 0 || repeat != 0 )); then exit 1; fi
