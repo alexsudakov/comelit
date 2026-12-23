@@ -1,8 +1,8 @@
 # Comelit #422 — PanelPRO и адаптивный Mini App
 
-**Техническое задание · 23.12.2026 · редакция 1.1**
+**Техническое задание · 23.12.2026 · редакция 1.2**
 
-Статус: концептуальный план для последующей реализации; feasibility частично подтверждена, автоматическое открытие из HA остаётся HOLD. Документ не является разрешением на запуск CHANGE, merge, установку или физические испытания.
+Статус: концептуальный план для последующей реализации; базовая feasibility достаточна для начала repository-only разработки по отдельному разрешению; production HA→PanelPRO и deep sleep/reboot не квалифицированы. Документ не является разрешением на запуск CHANGE, merge, установку или физические испытания.
 
 ## 1. Цель и конечный результат
 
@@ -66,7 +66,7 @@ HomeHabit → Fully Kiosk → общий Mini App → существующий H
 
 HA остаётся владельцем call state. Использовать `comelit_ring` и актуальный `sensor.comelit_call_state`, а не независимый детектор вызова. Существующий Ring → HomeAI → Telegram не изменять. Автоматизация HA через штатный механизм Fully Kiosk пробуждает экран, уведомляет и открывает Mini App один раз на подтверждённый Ring. Дедупликация уведомления по backend identity/event_id не превращает event_id в native call ID. Не запускать устаревший вызов после reconnect/restart; проверять актуальность состояния перед запуском. Не вводить новый сервис или постоянный polling daemon.
 
-Автоматический запуск не означает Answer, открытие камеры, включение микрофона или Door/Gate. Пользователь явно инициирует эти действия. После подтверждённого завершения соответствующего вызова или явного выхода вернуть HomeHabit штатным способом; не закрывать интерфейс нового вызова из-за запоздалого события старого. При неопределённом Hangup показать предупреждение, не повторять команду; локальный выход не является доказательством remote release. Ручной просмотр в idle не должен автоматически завершаться из-за отсутствия вызова. Предпочтительна штатная интеграция Fully Kiosk в HA; локальный REST только из HA при необходимости. Независимый ограниченный рингтон не зависит от загрузки Mini App; остановка по подтверждённому Answer любого клиента, terminal/expiry или явному mute без Hangup. Не возобновлять звук завершённого вызова и не перезагружать активный viewer при повторном Ring. Обеспечить локальный выход в HomeHabit без сети. LAN foreground/return и звук подтверждены, wake из sleep и HA-вызовы остаются HOLD; см. раздел 12.
+Автоматический запуск не означает Answer, открытие камеры, включение микрофона или Door/Gate. Пользователь явно инициирует эти действия. После подтверждённого завершения соответствующего вызова или явного выхода вернуть HomeHabit штатным способом; не закрывать интерфейс нового вызова из-за запоздалого события старого. При неопределённом Hangup показать предупреждение, не повторять команду; локальный выход не является доказательством remote release. Ручной просмотр в idle не должен автоматически завершаться из-за отсутствия вызова. Решение владельца 23.12: Fully Kiosk установлен только на PanelPRO; отдельную интеграцию Fully Kiosk Browser в HA не устанавливать. HA управляет панелью локальным REST через существующий rest_command либо узкий allowlisted серверный механизм. Секреты только на HA, ACL только для HA; не отдавать frontend, не публиковать в интернет. Независимый ограниченный рингтон не зависит от загрузки Mini App; остановка по подтверждённому Answer любого клиента, terminal/expiry или явному mute без Hangup. Не возобновлять звук завершённого вызова и не перезагружать активный viewer при повторном Ring. Обеспечить локальный выход в HomeHabit без сети. LAN foreground/return, звук и отсутствие permission modal подтверждены; обычный sleep→REST wake, уникальный URL и локальный выход подтверждены по ссылочному отчёту, указанному в разделе 13. HA→REST, token path, deep sleep/reboot и Launcher widget остаются на production квалификацию.
 
 ## 7. Media и физические действия: неизменяемые инварианты
 
@@ -78,11 +78,11 @@ HA остаётся владельцем call state. Использовать `c
 
 ## 8. Feasibility и открытые вопросы
 
-Результаты проверки от 23.12.2026 приведены в разделе 12. Подтверждены viewport, synthetic hardware H.264, динамик, захват микрофона, fullscreen, HTTPS/basic WSS, ADB wake/launch/return, LAN REST foreground/return и независимый рингтон. Не повторять доказанное без причины. HOLD: LAN wake из фактического sleep, отсутствие permission modal, открытие отличного от Start URL адреса, вызовы из HA, deep sleep/reboot. Реальный Comelit stream/duplex, pairing/refresh/revoke и media handoff — последующая приёмка. Не вводить Android bridge или новый транспорт спекулятивно.
+Результаты проверки от 23.12.2026 приведены в разделе 12. Подтверждены viewport, synthetic hardware H.264, динамик, захват микрофона, fullscreen, HTTPS/basic WSS, ADB wake/launch/return, LAN REST foreground/return и независимый рингтон. Не повторять доказанное без причины. Дополнение (раздел 13): permission modal закрыт для Fully 62; обычный sleep→REST wake, уникальный URL и локальный выход отмечены PASS со ссылкой на отдельный отчёт, первичный отчёт здесь не приложен. Остались HA→REST, API token path, deep sleep/reboot и ручной Launcher widget. Реальный Comelit stream/duplex, pairing/refresh/revoke и media handoff — последующая приёмка. Не вводить Android bridge или новый транспорт спекулятивно.
 
 ## 9. Реализация и квалификация
 
-Логические workstreams: feasibility/readback; pairing/session lifecycle; host adapter; адаптивная общая карточка; HA automation и конфигурация Fully Kiosk; тесты и документация. Это не обязательная последовательность ролей и не отдельные Developer-карточки. После закрытия существенных feasibility-вопросов — одна outcome-oriented CHANGE в Comelit Native Auto; Hermes выбирает маршрут, роли и Developer mode. Разрешить исследование и исправления связанных lifecycle/race/error paths в рамках цели. Не диктовать алгоритм или перечень редактируемых файлов.
+Логические workstreams: feasibility/readback; pairing/session lifecycle; host adapter; адаптивная общая карточка; HA automation и конфигурация Fully Kiosk; тесты и документация. Это не обязательная последовательность ролей и не отдельные Developer-карточки. Базовая feasibility достаточна для начала repository-only реализации; остаточные production проверки не блокируют офлайн разработку, но блокируют итоговую физическую приёмку. По отдельному разрешению — одна outcome-oriented CHANGE в Comelit Native Auto; Hermes выбирает маршрут, роли и Developer mode. Разрешить исследование и исправления связанных lifecycle/race/error paths в рамках цели. Не диктовать алгоритм или перечень редактируемых файлов.
 
 Расширить существующие тесты без дублирования/ослабления: pairing expiry/replay/attempt limits, revoke/restart/refresh, cross-origin и неверная identity, allowlist, nonce/replay, concurrent refresh/action, active WSS/grants, reload/unload, stale state, competing viewers, cleanup/cancellation, Ring dedup и resize без media reopen. Проверить матрицу viewport и Telegram/HA Card regression. Synthetic PASS не является физическим доказательством.
 
@@ -100,7 +100,7 @@ HA остаётся владельцем call state. Использовать `c
 
 ## 12. Evidence: результаты проверки PanelPRO (23.12.2026)
 
-Дата: 23.12.2026. Статус: feasibility частично подтверждена; управляющий путь Fully Kiosk из LAN и независимый рингтон подтверждены, остались sleep/permission UX и HA integration. Не является разрешением на CHANGE, merge, deploy или физические операции.
+Дата: 23.12.2026. Исторический отчёт первого этапа; актуальный статус и решения владельца в разделе 13. Статус на момент теста: feasibility частично подтверждена; управляющий путь Fully Kiosk из LAN и независимый рингтон подтверждены, остались sleep/permission UX и HA integration. Не является разрешением на CHANGE, merge, deploy или физические операции.
 
 ### 12.1. Подтверждённая конфигурация
 - PanelPRO: Android 8.1.0, px30_evb, arm64, WebView 107.0.5304.105. Физический экран 480×480, density 160 dpi.
@@ -133,9 +133,9 @@ HA остаётся владельцем call state. Использовать `c
 
 Установленный Fully при возврате на передний план показывал диалог дополнительных разрешений Remote Administration; требовал, в частности, device administrator, prevent device from sleep, overlay, usage data, modify system settings и install APK. Такие права нельзя выдавать пакетом без обоснования. Диалог отменён; это отдельный acceptance blocker для автоматического UX без ручных действий. Исследовать минимально необходимую конфигурацию, включая возможность не показывать диалог после осознанного отказа от ненужных прав. Не делать Fully device owner или Kiosk lock. После теста мастер Remote Administration и Local Network выключены, порт 2323 недоступен, HomeHabit foreground. В настройках остались неактивные случайный тестовый пароль и IP allowlist; при production setup заменить пароль/credential и ограничить HA.
 
-**Рекомендация**: штатная интеграция [Fully Kiosk Browser](https://www.home-assistant.io/integrations/fully_kiosk/) в HA; использовать screen switch, `fully_kiosk.start_application`, `fully_kiosk.load_url` и поддерживаемый механизм звука. Поддержку каждого действия проверять на установленной HA и Fully. При необходимости локальный [REST API Fully (PLUS)](https://www.fully-kiosk.com/docs/en/api/rest) только из HA; секреты не отдавать frontend, интерфейс не публиковать в интернет. IP панели закрепить, ACL ограничить HA. PLUS необходим для Remote Admin и mic; лицензия пока не приобретена, работает пробный режим с водяным знаком.
+**Историческая рекомендация (отменена владельцем, не реализовывать)**: штатная интеграция [Fully Kiosk Browser](https://www.home-assistant.io/integrations/fully_kiosk/) в HA; использовать screen switch, `fully_kiosk.start_application`, `fully_kiosk.load_url` и поддерживаемый механизм звука. Поддержку каждого действия проверять на установленной HA и Fully. При необходимости локальный [REST API Fully (PLUS)](https://www.fully-kiosk.com/docs/en/api/rest) только из HA; секреты не отдавать frontend, интерфейс не публиковать в интернет. IP панели закрепить, ACL ограничить HA. PLUS необходим для Remote Admin и mic; лицензия пока не приобретена, работает пробный режим с водяным знаком.
 
-**Остаточные preflight/OPS:** синтетический sleep OFF → screenOn с фактическим readback; foreground/loadURL уникальной диагностической страницы, без permission modal; повтор после reboot и длительного сна; ручной запуск из HomeHabit; проверить вызовы непосредственно из HA. Если штатный путь неприменим, это блокер для автоматического открытия; согласовать альтернативу отдельно, не вводить ADB-демон или Android bridge заранее.
+**Остаточные preflight/OPS на момент первого теста (актуализация в разделе 13):** синтетический sleep OFF → screenOn с фактическим readback; foreground/loadURL уникальной диагностической страницы, без permission modal; повтор после reboot и длительного сна; ручной запуск из HomeHabit; проверить вызовы непосредственно из HA. Если штатный путь неприменим, это блокер для автоматического открытия; согласовать альтернативу отдельно, не вводить ADB-демон или Android bridge заранее.
 
 ### 12.4. Дополнение к lifecycle и критериям
 - Ring: HA authoritative call state и comelit_ring; один запуск и ограниченный звук на действительный event_id. Перепроверять актуальность до запуска. Не создавать физический звонок тестовым событием.
@@ -148,5 +148,49 @@ HA остаётся владельцем call state. Использовать `c
 ### 12.5. Gate для перехода к разработке
 PASS: viewport измерен, тестовый аппаратный H.264, выход звука и захват микрофона подтверждены, HTTPS и базовый WSS доступны, ручное пробуждение/запуск/возврат через ADB подтверждены.
 PASS дополнительно: REST из LAN, переключение HomeHabit ↔ Fully, независимый слышимый рингтон.
-HOLD: пробуждение из фактического sleep именно по LAN, отсутствие диалогов дополнительных разрешений, отдельное открытие URL и запуск через HA; deep sleep/reboot не квалифицированы.
+Исторический HOLD (актуализация в разделе 13): пробуждение из фактического sleep именно по LAN, отсутствие диалогов дополнительных разрешений, отдельное открытие URL и запуск через HA; deep sleep/reboot не квалифицированы.
 DEFER TO IMPLEMENTATION/OPS: новая pairing/session cookie после рестарта (функция ещё не создана), реальный Comelit поток и duplex, handoff между клиентами, physical Door/Gate, фактическое взаимодействие с HA service automation, физический звонок. Не требовать повторения уже пройденных synthetic тестов без причины. Не закрывать #422 по этому supplement.
+
+## 13. Evidence: устранение permission modal и решение владельца (23.12.2026)
+
+Дата: 23.12.2026. Дополнение к [ТЗ](https://github.com/alexsudakov/comelit/blob/main/docs/panelpro-422.md) и отчёту дополнительной квалификации PanelPRO. Только evidence; не разрешение на CHANGE, merge, deploy или физические операции.
+
+### 13.1. Решение
+В Fully Kiosk Browser 62 появилась штатная настройка **Settings → Other Settings → Denied Permissions** (источник: [история версий Fully](https://www.fully-kiosk.com/docs/en/features/version-history), пункт Set Permissions to Deny). В опубликованном APK v62 подтверждён параметр `deniedPermissions`, описание: выбор разрешений, которые приложение не должно запрашивать повторно.
+
+На реальном PanelPRO сохранены запреты:
+- Device Administrator, Device Administrator (2);
+- Camera Access, Coarse Location Access, Fine Location Access, Phone State Access;
+- Display Over Other Apps, Modify System Settings, Usage Data Access, Change Do Not Disturb Mode, Install Apps from APK Files;
+- Prevent Device from Sleep, Access Notifications, Manage Phone Calls, Disable Permission Auto-Revoke.
+
+Микрофон (Microphone Access), штатные Read/Write Device Storage не запрещены: они уже использовались в предыдущих тестах. Не включать Get All Runtime Permissions. Не использовать device owner, kiosk lockdown, широкое JS Interface или автоматическое получение root. Настройка Denied Permissions сохранена на устройстве. После завершения настройки потребовался единоразовый **перезапуск процесса Fully**: до перезапуска при включённых переключателях мастер/LAN не слушался порт; после force-stop/start штатный REST заработал. Это не перезагрузка Android или HA.
+
+### 13.2. Проверки и результаты
+Временный Remote Admin снова настроен с случайным тестовым паролем и IP-фильтром только для ноутбука, без Fully Cloud, без HA config changes и без физического вызова.
+
+| Сценарий | Результат |
+|---|---|
+| Сохранение Denied Permissions | PASS: при повторном открытии настройки Device Administrator/2, Camera, Coarse Location отмечены, Microphone и Read/Write Storage не отмечены |
+| Выход из Remote Administration Settings | Permission modal отсутствует; REST до перезапуска не доступен |
+| Перезапуск только процесса Fully | PASS: permission modal отсутствует; после запуска TCP 2323 слушается; authenticated getDeviceInfo HTTP 200 |
+| Первый LAN toForeground из HomeHabit | PASS: HTTP 200/status OK, FullyActivity foreground, permission modal отсутствует |
+| Возврат HomeHabit | PASS: HTTP 200/status OK, HomeHabit foreground |
+| Второй LAN toForeground из HomeHabit | PASS: HTTP 200/status OK, permission modal отсутствует |
+| Минимальные права (readback package manager) | RECORD_AUDIO granted=true; из ранее проблемных CAMERA, COARSE/FINE LOCATION, READ_PHONE_STATE ни одно не granted |
+| Завершение теста | PASS: temporary password очищен, мастер Remote Admin OFF, Local Network OFF, TCP 2323 недоступен, HomeHabit foreground, временный XML и копия APK удалены |
+
+**Итог:** прежний blocker unattended foreground (permission modal) закрыт для проверенного сценария на установленной версии Fully 62. Настройка сохраняется, процесс перезапущен, два последовательных сетевых запуска прошли без ручной отмены окна. Не считать этим доказанными полноценный reboot Android, глубокий/длительный сон, физический Ring, Comelit pairing/stream/duplex. Обычный sleep → REST wake, уникальный URL и локальный выход ранее подтверждены в отдельном отчёте; повторно с данным deny-list длительный сон не тестировался.
+
+### 13.3. Уточнения для редакции ТЗ
+- Решение владельца от 23.12: отдельная интеграция Fully Kiosk Browser в HA **не нужна и не должна устанавливаться**. Fully установлен только на PanelPRO. HA управляет устройством через локальный REST существующим `rest_command` или узким allowlisted серверным механизмом. Секреты остаются на HA, не в браузере или Git; API token версии 62 и вызов непосредственно из HA квалифицировать при production настройке. 
+- Разделы 6/8/12: закрыть HOLD обычного sleep→wake, загрузки уникального URL и permission modal. Оставить deep sleep/reboot, HA→PanelPRO REST, token path, ручной Launcher widget и production pairing/stream/duplex на последующую квалификацию.
+- Для production после включения Remote Admin, фиксации ACL только для HA и настройки Denied Permissions обязательно перезапустить Fully и проверить фактическую доступность REST, отсутствие модального окна и runtime grants. Не покупать PLUS, не устанавливать компоненты HA и не оставлять Remote Admin доступным до согласованного production этапа.
+- Если в будущем при длительном sleep понадобится исключение из Android battery optimization, разрешать только отдельно обоснованное конкретное право (Prevent Device from Sleep), не весь пакет. Остальные ненужные разрешения оставить запрещёнными.
+
+### 13.4. Актуальный план реализации
+
+1. Repository-only CHANGE после отдельного разрешения: pairing/session/revoke, общий host adapter, адаптивная карточка, Ring lifecycle и HA REST automation с узким набором действий; без установки Fully Kiosk integration в HA.
+2. Offline qualification: существующие тесты, официальный VERIFY и независимый Critic на одном frozen candidate; публикация по effective policy и отдельному разрешению.
+3. Отдельный production OPS: ACL только HA, секреты на HA, Denied Permissions, перезапуск процесса Fully, REST readback и token path, Launcher widget, deep sleep/reboot. PLUS не покупать без разрешения. Проверить минимальные runtime grants.
+4. Физическая приёмка: pairing, реальный Ring, видео/duplex, terminal/return, конкуренция клиентов и регрессии; Door/Gate только отдельно разрешённо. Остаточные production вопросы не считать PASS до проверки. Issue закрывать только после приёмки.
