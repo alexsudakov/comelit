@@ -1,0 +1,2260 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { chromium } = require("playwright");
+
+const cardPath = path.resolve(
+  __dirname,
+  "../../custom_components/comelit/frontend/comelit-card.js",
+);
+const viewerPath = path.resolve(
+  __dirname,
+  "../../custom_components/comelit/frontend/miniapp/webcodecs.js",
+);
+
+const hostPath = path.resolve(
+  __dirname,
+  "../../custom_components/comelit/frontend/miniapp/host.js",
+);
+
+const panelViewports = [[480, 431], [480, 432], [480, 479], [480, 480]];
+const otherViewports = [[320, 568], [360, 800], [390, 844], [800, 480],
+  [768, 1024], [1024, 768], [1920, 1080]];
+
+async function checkLayout(page, label, fullScreen = false) {
+  const result = await page.evaluate(fullScreen => {
+    window.scrollTo(0, 0);
+    const root = document.documentElement;
+    const shell = document.querySelector(".miniapp-shell") || document.body;
+    const card = document.querySelector("comelit-card");
+    const cardRoot = card.shadowRoot;
+    const viewerRoot = (card._intercomViewerElement || card._viewerElement)?.shadowRoot;
+    const surface = cardRoot.querySelector("ha-card");
+    const surfaceBounds = surface.getBoundingClientRect();
+    const visible = element => element.getClientRects().length > 0;
+    const roots = [shell, cardRoot, viewerRoot].filter(Boolean);
+    const buttons = roots.flatMap(node => [...node.querySelectorAll("button")]).filter(visible);
+    const failures = [];
+    if (!cardRoot.querySelector('[data-tab-panel="intercom"]').hidden) {
+      for (const selector of ["[data-intercom-select]", "[data-door-action]"]) {
+        if (cardRoot.querySelectorAll(selector).length !== 2 ||
+            buttons.filter(button => button.matches(selector)).length !== 2) {
+          failures.push(`Both ${selector} buttons must be visible`);
+        }
+      }
+    }
+    const statuses = [
+      ...cardRoot.querySelectorAll(".call-banner, .panel-status, .runtime-status, " +
+        ".action-message, .intercom-feed.notice"),
+      ...(viewerRoot?.querySelectorAll(".embedded-status, .embedded-status [role='status']") || []),
+      ...shell.querySelectorAll("#panelMuteStatus, #startupStatus"),
+    ].filter(element => visible(element) && element.textContent.trim());
+    const canvas = viewerRoot?.querySelector("canvas");
+    const elements = [...buttons, ...statuses, ...(canvas && visible(canvas) ? [canvas] : [])];
+    const bounds = elements.map(element => {
+      const {x, y, width, height, right, bottom} = element.getBoundingClientRect();
+      const name = element.textContent.trim().replace(/\s+/g, " ") || element.tagName;
+      const {left, right: edge} = element.getRootNode() === document
+        ? {left: 0, right: root.clientWidth} : surfaceBounds;
+      if (x < left - 0.5 || right > edge + 0.5 ||
+          (fullScreen && (y < -0.5 || bottom > root.clientHeight + 0.5))) {
+        failures.push(`${name} clipped at ${x},${y} (${width} × ${height})`);
+      }
+      if (element.scrollWidth > element.clientWidth && element.clientWidth > 0) {
+        failures.push(`${name} has horizontal overflow`);
+      }
+      return {x, y, width, height, right, bottom, name};
+    });
+    buttons.forEach((element, index) => {
+      const {x, y, width, height, name} = bounds[index];
+      if (width < 44 || height < 44) failures.push(`${name} target is ${width} × ${height}`);
+      if (!fullScreen) return;
+      const centerX = x + width / 2;
+      const centerY = y + height / 2;
+      for (const [px, py] of [[x + 2, centerY], [x + width - 2, centerY],
+        [centerX, y + 2], [centerX, y + height - 2], [centerX, centerY]]) {
+        let hit = document.elementFromPoint(px, py);
+        while (hit?.shadowRoot) {
+          const inner = hit.shadowRoot.elementFromPoint(px, py);
+          if (inner === hit) break;
+          hit = inner;
+        }
+        if (!element.contains(hit)) failures.push(`${name} is covered at ${px},${py}`);
+      }
+    });
+    statuses.forEach(element => {
+      const style = getComputedStyle(element);
+      if (parseFloat(style.fontSize) < 13 || style.visibility !== "visible" ||
+          (element.clientHeight > 0 && element.scrollHeight > element.clientHeight)) {
+        failures.push(`Unreadable status ${element.textContent.trim()}`);
+      }
+    });
+    bounds.forEach((a, index) => {
+      for (let other = index + 1; other < bounds.length; other += 1) {
+        const b = bounds[other];
+        if (elements[index].contains(elements[other]) ||
+            elements[other].contains(elements[index])) continue;
+        if (Math.min(a.right, b.right) - Math.max(a.x, b.x) > 0.5 &&
+            Math.min(a.bottom, b.bottom) - Math.max(a.y, b.y) > 0.5) {
+          failures.push(`${a.name} overlaps ${b.name}`);
+        }
+      }
+    });
+    for (const node of new Set([root, document.scrollingElement, shell, surface])) {
+      if (node.scrollWidth > node.clientWidth ||
+          (fullScreen && node.scrollHeight > node.clientHeight)) {
+        failures.push(`${node.tagName} scrolls: ${node.scrollWidth} × ${node.scrollHeight} in ` +
+          `${node.clientWidth} × ${node.clientHeight}`);
+      }
+    }
+    if (canvas && (getComputedStyle(canvas).objectFit !== "contain" ||
+                   canvas.width !== 640 || canvas.height !== 360)) {
+      failures.push("Canvas must contain the full 640 × 360 frame");
+    }
+    return {
+      failures, bounds,
+      viewport: [root.clientWidth, root.clientHeight],
+      scroll: [root.scrollWidth, root.scrollHeight],
+    };
+  }, fullScreen);
+  assert.ok(result.bounds.length > 0, label);
+  assert.deepEqual(result.failures, [], `${label}: ${JSON.stringify(result)}`);
+  console.log(`layout ${label}: ${JSON.stringify(result)}`);
+}
+
+async function main() {
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: chromium.executablePath(),
+    args: ["--disable-crash-reporter"],
+  });
+  const logs = [];
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 780 } });
+    page.on("console", (message) => {
+      if (message.type() === "log") {
+        logs.push(message.text());
+      }
+    });
+    await page.setContent("<comelit-card id=\"card\"></comelit-card>");
+    await page.evaluate(() => {
+      window.__webcodecs = {
+        sockets: [],
+        chunks: [],
+        supportChecks: [],
+        drawCount: 0,
+        closedFrames: 0,
+        parkCalls: [],
+        unexpectedRequests: [],
+        unexpectedPlayers: [],
+      };
+
+      window.fetch = async (url, options = {}) => {
+        const [endpoint, query] = url.split("?");
+        if (endpoint === "/api/comelit/miniapp/entrance/park") {
+          window.__webcodecs.parkCalls.push({
+            url,
+            method: options.method,
+            marker: options.headers?.["X-Comelit-MiniApp-Request"],
+          });
+          if (query) {
+            await new Promise(resolve => { window.__webcodecs.resolvePark = resolve; });
+          }
+          return { ok: true, status: 200, json: async () => ({parked: true, timeout_seconds: 60}) };
+        }
+        window.__webcodecs.unexpectedRequests.push(String(url));
+        throw new Error("unexpected fetch: " + url);
+      };
+
+      for (const name of ["MediaSource", "RTCPeerConnection", "Hls"]) {
+        window[name] = class {
+          constructor() {
+            window.__webcodecs.unexpectedPlayers.push(name);
+            throw new Error("unexpected player");
+          }
+        };
+      }
+      CanvasRenderingContext2D.prototype.drawImage = function () {
+        window.__webcodecs.drawCount += 1;
+      };
+
+      window.VideoDecoder = class {
+        static async isConfigSupported(config) {
+          window.__webcodecs.supportChecks.push(config);
+          return { supported: true, config };
+        }
+        constructor(init) {
+          this.init = init;
+          this.decodeQueueSize = 0;
+          this.state = "unconfigured";
+        }
+        configure(config) {
+          this.config = config;
+          this.state = "configured";
+        }
+        decode(chunk) {
+          window.__webcodecs.chunks.push({
+            type: chunk.type,
+            timestamp: chunk.timestamp,
+            byteLength: chunk.data.byteLength,
+          });
+          this.decodeQueueSize += 1;
+          setTimeout(() => {
+            this.decodeQueueSize -= 1;
+            this.init.output({
+              codedWidth: 640,
+              codedHeight: 258,
+              visibleRect: { width: 640, height: 258 },
+              displayWidth: 640,
+              displayHeight: 360,
+              close() {
+                window.__webcodecs.closedFrames += 1;
+              },
+            });
+          }, 0);
+        }
+        async flush() {}
+        close() {
+          this.state = "closed";
+        }
+      };
+
+      window.EncodedVideoChunk = class {
+        constructor(init) {
+          this.type = init.type;
+          this.timestamp = init.timestamp;
+          this.data = init.data;
+        }
+      };
+
+      window.WebSocket = class {
+        static OPEN = 1;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        constructor(url) {
+          this.url = url;
+          this.readyState = 0;
+          this.sent = [];
+          window.__webcodecs.sockets.push(this);
+          setTimeout(() => {
+            this.readyState = WebSocket.OPEN;
+            this.onopen?.();
+          }, 0);
+        }
+        send(data) {
+          this.sent.push(data);
+        }
+        close() {
+          this.readyState = WebSocket.CLOSED;
+          this.onclose?.();
+        }
+        emitText(payload) {
+          this.onmessage?.({ data: JSON.stringify(payload) });
+        }
+        emitBinary(buffer) {
+          this.onmessage?.({ data: buffer });
+        }
+      };
+
+      window.__frame = () => {
+        const payload = new Uint8Array([0, 0, 0, 1, 0x65, 0x88]);
+        const buffer = new ArrayBuffer(36 + payload.length);
+        const view = new DataView(buffer);
+        view.setUint8(0, 2);
+        view.setUint8(1, 1 | 4);
+        view.setUint16(2, 0, false);
+        view.setUint32(4, 1, false);
+        view.setUint32(8, 0, false);
+        view.setUint32(12, 33333, false);
+        view.setUint32(16, 0, false);
+        view.setUint32(20, 0, false);
+        view.setUint32(24, 0, false);
+        view.setUint32(28, 0, false);
+        view.setUint32(32, payload.length, false);
+        new Uint8Array(buffer, 36).set(payload);
+        return buffer;
+      };
+    });
+    await page.addScriptTag({ path: viewerPath });
+    await page.addScriptTag({ path: cardPath });
+
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.setConfig({
+        default_tab: "intercom",
+        webcodecs: { enabled: true },
+        surveillance: { include: ["camera.parking_6048", "camera.dvor_1"] },
+      });
+      card.hass = {
+        comelitMiniApp: true,
+        states: {
+          "camera.parking_6048": {
+            state: "idle",
+            attributes: { friendly_name: "Паркинг 6048" },
+          },
+          "camera.dvor_1": {
+            state: "idle",
+            attributes: { friendly_name: "Двор" },
+          },
+          "sensor.comelit_call_state": {
+            state: "idle",
+            attributes: {media_attached: false},
+          },
+          "sensor.comelit_listener_status": {
+            state: "ready",
+            attributes: {preview_transport_ready: true},
+          },
+          "camera.comelit_entrance": {
+            state: "idle",
+            // The integration publishes the media-manager state on every write;
+            // the card's reopen gate is fail-closed, so an idle channel must be
+            // explicit here.
+            attributes: {
+              friendly_name: "Comelit — Камера подъезда",
+              media_active: false,
+              media_phase: "inactive",
+            },
+          },
+        },
+        callWS: async (message) => {
+          if (message?.type === "config/entity_registry/list") {
+            return [
+              {
+                entity_id: "sensor.comelit_listener_status",
+                platform: "comelit",
+                unique_id: "comelit_listener_status",
+                labels: [],
+              },
+              {
+                entity_id: "sensor.comelit_call_state",
+                platform: "comelit",
+                unique_id: "comelit_call_state",
+                labels: [],
+              },
+              {
+                entity_id: "camera.comelit_entrance",
+                platform: "comelit",
+                unique_id: "comelit_entrance_camera",
+                labels: [],
+                name: null,
+                original_name: "Comelit — Камера подъезда",
+              },
+            ];
+          }
+          return [];
+        },
+        callService: async () => {},
+      };
+    });
+
+    await page.waitForFunction(() => document.getElementById("card")._registryLoaded === true);
+    const tabCount = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      return card.shadowRoot.querySelectorAll("[data-tab]").length;
+    });
+    assert.equal(tabCount, 3);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), 0);
+
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector('[data-tab="webcodecs"]').click();
+    });
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), 0);
+    const entranceOption = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const viewer = card.shadowRoot.querySelector("miniapp-webcodecs-viewer");
+      return [...viewer.shadowRoot.querySelectorAll("[data-camera] option")]
+        .some((option) => option.value === "camera.comelit_entrance");
+    });
+    assert.equal(entranceOption, false);
+
+    const refreshRegression = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const viewer = card.shadowRoot.querySelector("miniapp-webcodecs-viewer");
+      const root = viewer.shadowRoot;
+      const select = root.querySelector("[data-camera]");
+      const result = root.querySelector("[data-result]");
+      const canvas = root.querySelector("[data-canvas]");
+      window.__webcodecs.uiCanvas = canvas;
+      window.__webcodecs.uiResult = result;
+      select.value = "camera.dvor_1";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      result.textContent = Array.from({ length: 80 }, (_, index) => `line-${index}`).join("\n");
+      result.scrollTop = 120;
+      const beforeScroll = result.scrollTop;
+      const baseHass = card._hass;
+      for (let index = 0; index < 10; index += 1) {
+        card.hass = {
+          ...baseHass,
+          states: { ...baseHass.states },
+        };
+      }
+      const sameSelect = root.querySelector("[data-camera]") === select;
+      const sameResult = root.querySelector("[data-result]") === result;
+      const sameCanvas = root.querySelector("[data-canvas]") === canvas;
+      const selected = root.querySelector("[data-camera]").value;
+      const afterScroll = root.querySelector("[data-result]").scrollTop;
+      select.value = "camera.parking_6048";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      return { sameSelect, sameResult, sameCanvas, selected, beforeScroll, afterScroll };
+    });
+    assert.equal(refreshRegression.sameSelect, true);
+    assert.equal(refreshRegression.sameResult, true);
+    assert.equal(refreshRegression.sameCanvas, true);
+    assert.equal(refreshRegression.selected, "camera.dvor_1");
+    assert.equal(refreshRegression.afterScroll, refreshRegression.beforeScroll);
+
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector("miniapp-webcodecs-viewer")
+        .shadowRoot.querySelector("[data-start]").click();
+    });
+    await page.waitForFunction(() => window.__webcodecs.sockets.length === 1);
+    await page.waitForFunction(() => window.__webcodecs.sockets[0].sent.length === 1);
+    const sent = await page.evaluate(() => window.__webcodecs.sockets[0].sent[0]);
+    assert.equal(sent, JSON.stringify({ type: "webcodecs", value: "h264" }));
+
+    await page.evaluate(() => {
+      const socket = window.__webcodecs.sockets[0];
+      socket.emitText({ type: "source_open", server_elapsed_ms: 120 });
+      socket.emitText({ type: "source_packet", server_elapsed_ms: 145 });
+      socket.emitText({
+        type: "hello",
+        protocol: 2,
+        entity_id: "camera.parking_6048",
+        codec: "avc1.640029",
+        max_unit_bytes: 1048576,
+        session_max_seconds: 120,
+        zero_transcode: true,
+        source_kind: "ordinary_rtsp",
+        comelit_entrance_open: false,
+        comelit_media_started: false,
+      });
+      socket.emitBinary(window.__frame());
+    });
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 1);
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector("miniapp-webcodecs-viewer")
+        .shadowRoot.querySelector("[data-stop]").click();
+    });
+    await page.waitForFunction(() => window.__webcodecs.closedFrames === 1);
+    await page.waitForFunction(() => {
+      const card = document.getElementById("card");
+      return card.shadowRoot.querySelector("miniapp-webcodecs-viewer")
+        .shadowRoot.querySelector("[data-result]").textContent.includes("RESULT=PASS");
+    });
+
+    const postRunRefresh = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const root = card.shadowRoot.querySelector("miniapp-webcodecs-viewer").shadowRoot;
+      const result = root.querySelector("[data-result]");
+      result.scrollTop = 60;
+      const beforeScroll = result.scrollTop;
+      const baseHass = card._hass;
+      for (let index = 0; index < 10; index += 1) {
+        card.hass = {
+          ...baseHass,
+          states: { ...baseHass.states },
+        };
+      }
+      return {
+        sameCanvas: root.querySelector("[data-canvas]") === window.__webcodecs.uiCanvas,
+        sameResult: root.querySelector("[data-result]") === window.__webcodecs.uiResult,
+        beforeScroll,
+        afterScroll: root.querySelector("[data-result]").scrollTop,
+      };
+    });
+    assert.equal(postRunRefresh.sameCanvas, true);
+    assert.equal(postRunRefresh.sameResult, true);
+    assert.equal(postRunRefresh.afterScroll, postRunRefresh.beforeScroll);
+
+    const state = await page.evaluate(() => ({
+      supportChecks: window.__webcodecs.supportChecks,
+      chunks: window.__webcodecs.chunks,
+      drawCount: window.__webcodecs.drawCount,
+      result: document.getElementById("card").shadowRoot
+        .querySelector("miniapp-webcodecs-viewer").shadowRoot
+        .querySelector("[data-result]").textContent,
+    }));
+    assert.deepEqual(state.supportChecks[0], {
+      codec: "avc1.640029",
+      optimizeForLatency: true,
+    });
+    assert.deepEqual(state.chunks[0], {
+      type: "key",
+      timestamp: 33333,
+      byteLength: 6,
+    });
+    assert.equal(state.drawCount, 1);
+    for (const key of [
+      "=== COMELIT MINIAPP WEBCODECS LIVE CANARY ===",
+      "RESULT=PASS",
+      "FUNCTIONAL_PASS=true",
+      "TRANSPORT_BACKLOG_OBSERVED=unknown",
+      "ENTITY_ID=camera.parking_6048",
+      "ZERO_TRANSCODE=true",
+      "SOURCE_KIND=ordinary_rtsp",
+      "SOURCE_OPEN_MS=",
+      "FIRST_SOURCE_PACKET_MS=",
+      "SOURCE_STARTUP_MS=",
+      "SOURCE_PACKET_TO_BINARY_MS=",
+      "BINARY_TO_DECODE_MS=",
+      "SOURCE_PTS_DRIFT_MS=",
+      "SERVER_QUEUE_DRIFT_MS=",
+      "TRANSPORT_DRIFT_MS=",
+      "DECODE_P50_MS=",
+      "FIRST_DECODED_FRAME_MS=",
+      "RECEIVE_TO_DRAW_P50_MS=",
+      "COMELIT_MEDIA_STARTED=false",
+      "DOOR_ACTIONS=0",
+      "GATE_ACTIONS=0",
+    ]) {
+      assert.ok(state.result.includes(key), key + "\n" + state.result);
+    }
+    assert.ok(logs.includes(state.result));
+
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.setConfig({
+        default_tab: "intercom",
+        surveillance: { include: ["camera.parking_6048"] },
+      });
+    });
+    const defaultTabs = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      return {
+        tabs: [...card.shadowRoot.querySelectorAll("[data-tab]")]
+          .map((button) => button.textContent.trim()),
+        hasPanel: Boolean(card.shadowRoot.querySelector("miniapp-webcodecs-viewer")),
+      };
+    });
+    assert.deepEqual(defaultTabs, {
+      tabs: ["Домофон", "Видеонаблюдение"],
+      hasPanel: false,
+    });
+
+    // Entrance is available from the standard tab independently of diagnostics
+    // and the legacy intercom_primary configuration key.
+    await page.evaluate(() => {
+      window.__webcodecs.legacyMounts = 0;
+      window.loadCardHelpers = async () => ({
+        createCardElement: async (config) => {
+          window.__webcodecs.legacyMounts += 1;
+          const node = document.createElement("div");
+          node.dataset.legacyViewer = config.entity;
+          return node;
+        },
+      });
+
+      const card = document.getElementById("card");
+      card.setConfig({
+        default_tab: "intercom",
+        webcodecs: {
+          enabled: false,
+          intercom_primary: false,
+          surveillance_primary: true,
+        },
+        surveillance: { include: ["camera.parking_6048", "camera.dvor_1"] },
+      });
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+    });
+
+    await page.waitForFunction(() => window.__webcodecs.sockets.length === 2);
+    await page.waitForFunction(() => window.__webcodecs.sockets[1].sent.length === 1);
+    const productionSurface = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const viewer = card.shadowRoot.querySelector("#intercom-viewer miniapp-webcodecs-viewer");
+      return {
+        tabs: [...card.shadowRoot.querySelectorAll("[data-tab]")]
+          .map((button) => button.textContent.trim()),
+        embedded: Boolean(viewer),
+        hasStart: Boolean(viewer?.shadowRoot.querySelector("[data-start]")),
+        hasResult: Boolean(viewer?.shadowRoot.querySelector("[data-result]")),
+      };
+    });
+    assert.deepEqual(productionSurface, {
+      tabs: ["Домофон", "Видеонаблюдение"],
+      embedded: true,
+      hasStart: false,
+      hasResult: false,
+    });
+
+    await page.evaluate(() => {
+      const socket = window.__webcodecs.sockets[1];
+      socket.emitText({ type: "intercom_media_ready", server_elapsed_ms: 3900 });
+      socket.emitText({ type: "source_open", server_elapsed_ms: 3950 });
+      socket.emitText({ type: "source_packet", server_elapsed_ms: 3970 });
+      socket.emitText({
+        type: "hello",
+        protocol: 2,
+        entity_id: "camera.comelit_entrance",
+        codec: "avc1.42C01E",
+        max_unit_bytes: 1048576,
+        session_max_seconds: 600,
+        zero_transcode: true,
+        source_kind: "comelit_entrance_rtp",
+        comelit_entrance_open: true,
+        comelit_media_started: true,
+      });
+      socket.emitBinary(window.__frame());
+    });
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 2);
+
+    const preservedViewer = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const before = card.shadowRoot.querySelector(
+        "#intercom-viewer miniapp-webcodecs-viewer",
+      );
+      window.__webcodecs.productionViewer = before;
+      card._render();
+      const after = card.shadowRoot.querySelector(
+        "#intercom-viewer miniapp-webcodecs-viewer",
+      );
+      return {
+        sameNode: before === after,
+        connected: Boolean(after?.isConnected),
+        sockets: window.__webcodecs.sockets.length,
+      };
+    });
+    assert.deepEqual(preservedViewer, {
+      sameNode: true,
+      connected: true,
+      sockets: 2,
+    });
+
+    await page.evaluate(() => {
+      window.__webcodecs.sockets[1].emitText({
+        type: "error",
+        code: "source_open_failed",
+      });
+    });
+    await page.waitForFunction(() => !document.getElementById("card")._intercomViewerOpen);
+    assert.deepEqual(await page.evaluate(() => ({
+      mounts: window.__webcodecs.legacyMounts,
+      closed: window.__webcodecs.sockets[1].readyState === WebSocket.CLOSED,
+    })), {mounts: 0, closed: true});
+
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.hass = {...card._hass, states: {...card._hass.states,
+        "sensor.comelit_call_state": {
+          state: "ringing",
+          attributes: {panel: "entrance", event_id: "attached-browser-test", media_attached: true},
+        },
+      }};
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+    });
+    await page.waitForFunction(() => window.__webcodecs.sockets.length === 3);
+    await page.waitForFunction(() => window.__webcodecs.sockets[2].sent.length === 1);
+    await page.evaluate(() => {
+      const socket = window.__webcodecs.sockets[2];
+      socket.emitText({ type: "intercom_media_ready", server_elapsed_ms: 100 });
+      socket.emitText({ type: "source_open", server_elapsed_ms: 130 });
+      socket.emitText({ type: "source_packet", server_elapsed_ms: 150 });
+      socket.emitText({
+        type: "hello",
+        protocol: 2,
+        entity_id: "camera.comelit_entrance",
+        codec: "avc1.42C01E",
+        max_unit_bytes: 1048576,
+        session_max_seconds: 600,
+        zero_transcode: true,
+        source_kind: "comelit_attached_miniapp_rtp",
+        comelit_entrance_open: true,
+        comelit_media_started: true,
+        attached_webcodecs: true,
+      });
+      socket.emitBinary(window.__frame());
+    });
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 3);
+    await page.evaluate(() => {
+      window.__webcodecs.sockets[2].emitText({
+        type: "error",
+        code: "attached_webcodecs_transport_closed",
+      });
+    });
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    const attachedCloseTerminal = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const socket = window.__webcodecs.sockets[2];
+      return {
+        mounts: window.__webcodecs.legacyMounts,
+        closed: socket.readyState === WebSocket.CLOSED,
+        eventId: JSON.parse(socket.sent[0]).event_id,
+        viewerConnected: Boolean(card._intercomViewerElement?.isConnected),
+      };
+    });
+    assert.deepEqual(attachedCloseTerminal, {
+      mounts: 0, closed: true, eventId: "attached-browser-test", viewerConnected: false,
+    });
+
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      window.__webcodecs.savedVideoDecoder = window.VideoDecoder;
+      delete window.VideoDecoder;
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+    });
+    await page.waitForFunction(() => !document.getElementById("card")._intercomViewerOpen);
+    assert.deepEqual(await page.evaluate(() => ({
+      sockets: window.__webcodecs.sockets.length,
+      legacy: window.__webcodecs.legacyMounts,
+      requests: window.__webcodecs.unexpectedRequests,
+      players: window.__webcodecs.unexpectedPlayers,
+    })), {sockets: 3, legacy: 0, requests: [], players: []});
+
+    // An ordinary preview can park during explicit tab navigation.
+    await page.evaluate(() => {
+      window.VideoDecoder = window.__webcodecs.savedVideoDecoder;
+      const card = document.getElementById("card");
+      card.hass = {...card._hass, states: {...card._hass.states,
+        "sensor.comelit_call_state": {state: "idle", attributes: {media_attached: false}},
+      }};
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+    });
+    await page.waitForFunction(() => window.__webcodecs.sockets.length === 4);
+    await page.waitForFunction(() => window.__webcodecs.sockets[3].sent.length === 1);
+    await page.evaluate(() => {
+      const socket = window.__webcodecs.sockets[3];
+      socket.emitText({ type: "intercom_media_ready", server_elapsed_ms: 180 });
+      socket.emitText({ type: "source_open", server_elapsed_ms: 200 });
+      socket.emitText({ type: "source_packet", server_elapsed_ms: 220 });
+      socket.emitText({
+        type: "hello",
+        protocol: 2,
+        entity_id: "camera.comelit_entrance",
+        codec: "avc1.42C01E",
+        max_unit_bytes: 1048576,
+        session_max_seconds: 600,
+        zero_transcode: true,
+        source_kind: "comelit_entrance_rtp",
+        comelit_entrance_open: true,
+        comelit_media_started: true,
+      });
+      socket.emitBinary(window.__frame());
+    });
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 4);
+
+    // Production ordinary surveillance path: the normal two-tab surface uses
+    // the already live-validated WebCodecs transport first. Terminal failures
+    // fall back to the existing picture-entity MSE -> WebRTC -> HLS chain.
+    const surveillanceSocketBase = await page.evaluate(() => {
+      window.__webcodecs.legacyMounts = 0;
+      window.__webcodecs.surveillanceSocketBase =
+        window.__webcodecs.sockets.length;
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
+      return window.__webcodecs.surveillanceSocketBase;
+    });
+    assert.equal(surveillanceSocketBase, 4);
+    await page.waitForFunction(() => window.__webcodecs.parkCalls.length === 1);
+    await page.waitForFunction(
+      (index) => window.__webcodecs.sockets[index].readyState === WebSocket.CLOSED,
+      3,
+    );
+    assert.deepEqual(
+      await page.evaluate(() => window.__webcodecs.parkCalls[0]),
+      {
+        url: "/api/comelit/miniapp/entrance/park",
+        method: "POST",
+        marker: "1",
+      },
+    );
+
+    const surveillanceMount = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const viewer = card.shadowRoot.querySelector(
+        "#viewer miniapp-webcodecs-viewer",
+      );
+      return {
+        primary: card._webcodecsSurveillancePrimary(),
+        selected: card._selectedCamera,
+        viewer: Boolean(viewer),
+        connected: Boolean(viewer?.isConnected),
+        embedded: viewer?._embedded === true,
+        autoStart: viewer?._autoStart === true,
+        autoStartConsumed: viewer?._autoStartConsumed === true,
+      };
+    });
+    assert.deepEqual(surveillanceMount, {
+      primary: true,
+      selected: "camera.dvor_1",
+      viewer: true,
+      connected: true,
+      embedded: true,
+      autoStart: true,
+      autoStartConsumed: true,
+    });
+    await page.waitForFunction(
+      (base) => window.__webcodecs.sockets.length > base,
+      surveillanceSocketBase,
+    );
+    const surveillanceSocketUrls = await page.evaluate(
+      (base) => window.__webcodecs.sockets.slice(base).map((socket) => socket.url),
+      surveillanceSocketBase,
+    );
+    assert.equal(
+      surveillanceSocketUrls.length,
+      1,
+      "ordinary surveillance must create exactly one WebCodecs socket: " +
+        JSON.stringify(surveillanceSocketUrls),
+    );
+    await page.waitForFunction(
+      (index) => window.__webcodecs.sockets[index].sent.length === 1,
+      surveillanceSocketBase,
+    );
+    const surveillanceSurface = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const viewer = card.shadowRoot.querySelector("#viewer miniapp-webcodecs-viewer");
+      return {
+        tabs: [...card.shadowRoot.querySelectorAll("[data-tab]")]
+          .map((button) => button.textContent.trim()),
+        selected: card._selectedCamera,
+        embedded: Boolean(viewer),
+        hasStart: Boolean(viewer?.shadowRoot.querySelector("[data-start]")),
+        hasResult: Boolean(viewer?.shadowRoot.querySelector("[data-result]")),
+      };
+    });
+    assert.deepEqual(surveillanceSurface, {
+      tabs: ["Домофон", "Видеонаблюдение"],
+      selected: "camera.dvor_1",
+      embedded: true,
+      hasStart: false,
+      hasResult: false,
+    });
+
+    await page.evaluate((index) => {
+      const socket = window.__webcodecs.sockets[index];
+      socket.emitText({ type: "source_open", server_elapsed_ms: 4700 });
+      socket.emitText({ type: "source_packet", server_elapsed_ms: 4720 });
+      socket.emitText({
+        type: "hello",
+        protocol: 2,
+        entity_id: "camera.dvor_1",
+        codec: "avc1.42C02A",
+        max_unit_bytes: 1048576,
+        session_max_seconds: 600,
+        zero_transcode: true,
+        source_kind: "ordinary_rtsp",
+        comelit_entrance_open: false,
+        comelit_media_started: false,
+      });
+      socket.emitBinary(window.__frame());
+    }, surveillanceSocketBase);
+    await page.waitForFunction(() => window.__webcodecs.drawCount === 5);
+    assert.equal(
+      await page.evaluate(() => window.__webcodecs.legacyMounts),
+      0,
+      "successful ordinary WebCodecs playback must not mount legacy",
+    );
+
+    const preservedSurveillanceViewer = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const before = card.shadowRoot.querySelector(
+        "#viewer miniapp-webcodecs-viewer",
+      );
+      card._render();
+      const after = card.shadowRoot.querySelector(
+        "#viewer miniapp-webcodecs-viewer",
+      );
+      return {
+        sameNode: before === after,
+        connected: Boolean(after?.isConnected),
+        sockets: window.__webcodecs.sockets.length,
+      };
+    });
+    assert.deepEqual(preservedSurveillanceViewer, {
+      sameNode: true,
+      connected: true,
+      sockets: surveillanceSocketBase + 1,
+    });
+
+    await page.evaluate((index) => {
+      window.__webcodecs.sockets[index].emitText({
+        type: "error",
+        code: "source_open_failed",
+      });
+    }, surveillanceSocketBase);
+    await page.waitForFunction(() => window.__webcodecs.legacyMounts === 1);
+    const surveillanceFallback = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      return card.shadowRoot.querySelector("#viewer [data-legacy-viewer]")
+        ?.dataset.legacyViewer;
+    });
+    assert.equal(surveillanceFallback, "camera.dvor_1");
+
+    // Re-entering Surveillance is an explicit user navigation and retries the
+    // primary transport once. Ordinary duration_limit then falls back, while
+    // Entrance keeps its no-auto-restart ceiling semantics.
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector('[data-tab="intercom"]').click();
+      card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
+    });
+    await page.waitForFunction(
+      (base) => window.__webcodecs.sockets.length > base + 1,
+      surveillanceSocketBase,
+    );
+    assert.equal(
+      await page.evaluate(() => window.__webcodecs.sockets.length),
+      surveillanceSocketBase + 2,
+    );
+    await page.evaluate((index) => {
+      window.__webcodecs.sockets[index].emitText({
+        type: "eos",
+        reason: "duration_limit",
+      });
+    }, surveillanceSocketBase + 1);
+    await page.waitForFunction(() => window.__webcodecs.legacyMounts === 2);
+
+    // Ordinary WebCodecs capability absence is terminal for the primary path
+    // and must fall back without constructing a WSS session.
+    const socketsBeforeUnsupported = await page.evaluate(
+      () => window.__webcodecs.sockets.length,
+    );
+    await page.evaluate(() => {
+      window.__webcodecs.savedVideoDecoder = window.VideoDecoder;
+      delete window.VideoDecoder;
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector('[data-tab="intercom"]').click();
+      card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
+    });
+    await page.waitForFunction(() => window.__webcodecs.legacyMounts === 3);
+    assert.equal(
+      await page.evaluate(() => window.__webcodecs.sockets.length),
+      socketsBeforeUnsupported,
+      "unsupported WebCodecs must fall back before opening WSS",
+    );
+    assert.equal(
+      await page.evaluate(() => {
+        const card = document.getElementById("card");
+        return card.shadowRoot.querySelector("#viewer [data-legacy-viewer]")
+          ?.dataset.legacyViewer;
+      }),
+      "camera.dvor_1",
+    );
+
+    // Start a fresh primary viewer, switch cameras, then inject a late event
+    // from the disconnected old socket. Generation guards must ignore it.
+    await page.evaluate(() => {
+      window.VideoDecoder = window.__webcodecs.savedVideoDecoder;
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector('[data-tab="intercom"]').click();
+      card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
+    });
+    await page.waitForFunction(
+      (base) => window.__webcodecs.sockets.length === base + 1,
+      socketsBeforeUnsupported,
+    );
+    const staleDvorSocketIndex = socketsBeforeUnsupported;
+    await page.waitForFunction(
+      (index) => window.__webcodecs.sockets[index].sent.length === 1,
+      staleDvorSocketIndex,
+    );
+
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector(
+        '[data-camera="camera.parking_6048"]',
+      ).click();
+    });
+    await page.waitForFunction(
+      (base) => window.__webcodecs.sockets.length === base + 2,
+      socketsBeforeUnsupported,
+    );
+    const parkingSocketIndex = socketsBeforeUnsupported + 1;
+    const switchedState = await page.evaluate((oldIndex) => {
+      const card = document.getElementById("card");
+      return {
+        selected: card._selectedCamera,
+        oldSocketClosed:
+          window.__webcodecs.sockets[oldIndex].readyState === WebSocket.CLOSED,
+        webcodecsMounted: Boolean(
+          card.shadowRoot.querySelector("#viewer miniapp-webcodecs-viewer"),
+        ),
+      };
+    }, staleDvorSocketIndex);
+    assert.deepEqual(switchedState, {
+      selected: "camera.parking_6048",
+      oldSocketClosed: true,
+      webcodecsMounted: true,
+    });
+
+    await page.evaluate((oldIndex) => {
+      window.__webcodecs.sockets[oldIndex].emitText({
+        type: "error",
+        code: "source_open_failed",
+      });
+    }, staleDvorSocketIndex);
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    assert.equal(
+      await page.evaluate(() => window.__webcodecs.legacyMounts),
+      3,
+      "stale callback after camera switch must not start legacy fallback",
+    );
+
+    // Leaving Surveillance disconnects the active ordinary viewer. A late
+    // callback from that closed socket must likewise be ignored.
+    await page.evaluate(() => {
+      document.getElementById("card").shadowRoot
+        .querySelector('[data-tab="intercom"]').click();
+    });
+    assert.equal(
+      await page.evaluate((index) =>
+        window.__webcodecs.sockets[index].readyState === WebSocket.CLOSED
+      , parkingSocketIndex),
+      true,
+      "leaving Surveillance must close the active WebCodecs socket",
+    );
+    await page.evaluate((index) => {
+      window.__webcodecs.sockets[index].emitText({
+        type: "error",
+        code: "source_open_failed",
+      });
+    }, parkingSocketIndex);
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    assert.deepEqual(
+      await page.evaluate(() => {
+        const card = document.getElementById("card");
+        return {
+          legacyMounts: window.__webcodecs.legacyMounts,
+          viewerReleased: card._viewerElement === undefined,
+        };
+      }),
+      {
+        legacyMounts: 3,
+        viewerReleased: true,
+      },
+    );
+
+    // An ordinary camera that is already unavailable must retain the legacy
+    // picture-entity behavior so a later HA state recovery can be reflected
+    // without requiring the user to switch cameras or reopen the card.
+    const socketsBeforeUnavailable = await page.evaluate(
+      () => window.__webcodecs.sockets.length,
+    );
+    await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const baseHass = card._hass;
+      card.hass = {
+        ...baseHass,
+        states: {
+          ...baseHass.states,
+          "camera.parking_6048": {
+            ...baseHass.states["camera.parking_6048"],
+            state: "unavailable",
+          },
+        },
+      };
+      card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
+    });
+    await page.waitForFunction(() => window.__webcodecs.legacyMounts === 4);
+    assert.equal(
+      await page.evaluate(() => window.__webcodecs.sockets.length),
+      socketsBeforeUnavailable,
+      "unavailable ordinary camera must not open WebCodecs WSS",
+    );
+    assert.equal(
+      await page.evaluate(() => {
+        const card = document.getElementById("card");
+        return card.shadowRoot.querySelector("#viewer [data-legacy-viewer]")
+          ?.dataset.legacyViewer;
+      }),
+      "camera.parking_6048",
+    );
+
+
+    // P136: a real shared-card state update closes the old viewer on a new
+    // Ring, never mounts a fallback automatically, and permits exactly one
+    // explicit attached join. Repeated state updates preserve that viewer.
+    const beforeRing = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.setConfig({
+        default_tab: "intercom",
+        webcodecs: {intercom_primary: true, surveillance_primary: true},
+        surveillance: {include: ["camera.parking_6048", "camera.dvor_1"]},
+      });
+      const base = window.__webcodecs.sockets.length;
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+      return base;
+    });
+    await page.waitForFunction(base => window.__webcodecs.sockets.length === base + 1, beforeRing);
+    await page.waitForFunction(base => window.__webcodecs.sockets[base].sent.length === 1, beforeRing);
+    const handoff = await page.evaluate(base => {
+      const card = document.getElementById("card");
+      const oldViewer = card._intercomViewerElement;
+      const legacy = window.__webcodecs.legacyMounts;
+      const update = (attached) => {
+        card.hass = {...card._hass, states: {...card._hass.states,
+          "sensor.comelit_call_state": {
+            state: "ringing", attributes: {
+              panel: "entrance", event_id: "p136-synthetic-ring",
+              media_attached: attached,
+            },
+          },
+        }};
+      };
+      update(false);
+      const waiting = card.shadowRoot.querySelector("[data-intercom-camera-toggle]").disabled;
+      // Simulate a delayed event from the already-disconnected old viewer.
+      oldViewer.dispatchEvent(new CustomEvent("comelit-webcodecs-terminal", {
+        detail: {reason: "source_open_failed"},
+      }));
+      update(true);
+      const button = card.shadowRoot.querySelector("[data-intercom-camera-toggle]");
+      const result = {
+        waiting,
+        open: card._intercomViewerOpen,
+        oldClosed: window.__webcodecs.sockets[base].readyState === WebSocket.CLOSED,
+        buttonEnabled: !button.disabled,
+        buttonText: button.textContent.trim(),
+        sockets: window.__webcodecs.sockets.length,
+        legacyUnchanged: window.__webcodecs.legacyMounts === legacy,
+      };
+      button.click();
+      window.__p136RepeatState = () => update(true);
+      return result;
+    }, beforeRing);
+    assert.deepEqual(handoff, {
+      waiting: true, open: false, oldClosed: true, buttonEnabled: true,
+      buttonText: "Показать камеру", sockets: beforeRing + 1, legacyUnchanged: true,
+    });
+    await page.waitForFunction(base => window.__webcodecs.sockets.length === base + 2, beforeRing);
+    await page.waitForFunction(base => window.__webcodecs.sockets[base + 1].sent.length === 1, beforeRing);
+    assert.equal(await page.evaluate(() => {
+      const card = document.getElementById("card");
+      const viewer = card._intercomViewerElement;
+      window.__p136RepeatState();
+      return card._intercomViewerOpen && viewer === card._intercomViewerElement && viewer.isConnected;
+    }), true);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), beforeRing + 2);
+    await page.evaluate(() => {
+      document.getElementById("card").shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+    });
+    await page.waitForFunction(base => window.__webcodecs.sockets[base + 1].readyState === WebSocket.CLOSED, beforeRing);
+    console.log("P136_RING_EXPLICIT_REOPEN_BROWSER=PASS");
+
+    // Ordinary close is viewer-only. Only the dedicated Mini App action
+    // sends app_exit, and duplicate clicks share one result.
+    // The Ring is still active after hiding the viewer. Do not silently
+    // close Telegram or acquire a replacement viewer to end it.
+    assert.equal(await page.evaluate(async () => {
+      const card = document.getElementById("card");
+      return await card.requestMiniAppExit();
+    }), false);
+    assert.equal(await page.evaluate(() => window.__webcodecs.parkCalls.length), 1);
+    await page.evaluate(() => document.getElementById("card").shadowRoot
+      .querySelector("[data-intercom-camera-toggle]").click());
+    await page.waitForFunction(base => window.__webcodecs.sockets.length === base + 3, beforeRing);
+    await page.waitForFunction(base => window.__webcodecs.sockets[base + 2].sent.length === 1, beforeRing);
+    const pendingPark = await page.evaluate(index => {
+      const card = document.getElementById("card");
+      const viewer = card._intercomViewerElement;
+      const socket = window.__webcodecs.sockets[index];
+      card.shadowRoot.querySelector('[data-tab="surveillance"]').click();
+      window.__p136RepeatState();
+      card._render();
+      return {
+        activeTab: card._activeTab,
+        blocked: viewer._presentationBlocked,
+        connected: viewer.isConnected && viewer.liveSocket === socket,
+        commands: socket.sent.map(raw => JSON.parse(raw).type),
+        request: window.__webcodecs.parkCalls[1],
+      };
+    }, beforeRing + 2);
+    assert.deepEqual(pendingPark, {
+      activeTab: "surveillance",
+      blocked: true,
+      connected: true,
+      commands: ["webcodecs"],
+      request: {
+        url: "/api/comelit/miniapp/entrance/park?event_id=p136-synthetic-ring",
+        method: "POST",
+        marker: "1",
+      },
+    });
+    await page.evaluate(() => window.__webcodecs.resolvePark());
+    await page.waitForFunction(index => window.__webcodecs.sockets[index].readyState === WebSocket.CLOSED, beforeRing + 2);
+    const exitSocketIndex = await page.evaluate(() => {
+      const card = document.getElementById("card");
+      card.shadowRoot.querySelector('[data-tab="intercom"]').click();
+      const index = window.__webcodecs.sockets.length;
+      card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
+      return index;
+    });
+    await page.waitForFunction(index => window.__webcodecs.sockets[index]?.sent.length === 1, exitSocketIndex);
+    const exitResult = await page.evaluate(async index => {
+      const card = document.getElementById("card");
+      const viewer = card._intercomViewerElement;
+      const originalEvent = viewer.eventId;
+      viewer.eventId = "different-ring";
+      if (await card.requestMiniAppExit() !== false) throw new Error("stale viewer");
+      viewer.eventId = originalEvent;
+      const socket = window.__webcodecs.sockets[index];
+      socket.readyState = WebSocket.CLOSED;
+      const disconnected = await card.requestMiniAppExit();
+      socket.readyState = WebSocket.OPEN;
+      const first = card.requestMiniAppExit();
+      const second = card.requestMiniAppExit();
+      const same = first === second;
+      socket.emitText({type: "app_exit_result", released: true});
+      return {disconnected, same, released: await first,
+        sent: socket.sent.filter(raw => JSON.parse(raw).type === "app_exit").length};
+    }, exitSocketIndex);
+    assert.deepEqual(exitResult, {disconnected: false, same: true, released: true, sent: 1});
+    console.log("P136_EXPLICIT_EXIT_BROWSER_MOCK=PASS");
+
+    for (const scenario of ["ha", "miniapp", "disconnect"]) {
+      const miniApp = scenario !== "ha";
+      const result = await page.evaluate(async ({miniApp, scenario}) => {
+        const viewer = document.createElement("miniapp-webcodecs-viewer");
+        viewer.hass = {comelitMiniApp: miniApp,
+          callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
+        viewer.embedded = true;
+        viewer.eventId = "synthetic-ring";
+        viewer.cameras = [{entityId: "camera.comelit_entrance",
+          name: "Entrance", kind: "intercom_entrance"}];
+        document.body.append(viewer);
+        try {
+          await viewer._start();
+          const socket = viewer._socket;
+          await new Promise(resolve => setTimeout(resolve, 20));
+          const answer = viewer.shadowRoot.querySelector("[data-answer]");
+          const hangup = viewer.shadowRoot.querySelector("[data-hangup]");
+          const mic = viewer.shadowRoot.querySelector("[data-mic]");
+          const hiddenBeforeAdmission = answer.hidden && hangup.hidden;
+          socket.emitText({
+            type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing",
+          });
+          const answerOffered = !answer.hidden;
+          const micBeforeAnswer = mic.disabled;
+          viewer.blockPresentation(true);
+          answer.click();
+          hangup.click();
+          viewer.blockPresentation(false);
+          answer.click();
+          answer.click();
+          socket.emitText({type: "answer_result", accepted: true});
+          socket.emitText({type: "audio", v: 1, tx: false, call_phase: "answering"});
+          const micBeforeBinding = mic.disabled;
+          socket.emitText({type: "audio", v: 1, tx: true, binding: 4, call_phase: "in_call"});
+          const micAfterBinding = !mic.disabled;
+          hangup.click();
+          hangup.click();
+          if (miniApp) {
+            // Active playback + muted mic at exit (P139M). The server
+            // revokes both on the single app_exit, without a preceding off.
+            viewer._audioListenSocket = socket;
+            viewer._audioListening = true;
+            viewer._micState = "muted";
+            const track = {stopped: false, stop() { this.stopped = true; }};
+            viewer._audioStream = {getTracks: () => [track]};
+            const exit = viewer.requestAppExit();
+            if (exit !== viewer.requestAppExit() || !viewer.hangupPending ||
+                !track.stopped || viewer._audioListenSocket) throw new Error("unsafe exit");
+            if (scenario === "disconnect") {
+              socket.close();
+              socket.emitText({type: "app_exit_result", released: true});
+            } else {
+              socket.emitText({type: "app_exit_result", released: false});
+            }
+            if (await exit || viewer.hangupPending) throw new Error("false confirmation");
+          } else {
+            socket.emitText({type: "hangup_result", released: false});
+          }
+          return {
+            hiddenBeforeAdmission, answerOffered, answerHidden: answer.hidden,
+            micBeforeAnswer, micBeforeBinding, micAfterBinding,
+            offered: !hangup.hidden, attempted: hangup.disabled,
+            status: viewer.shadowRoot.querySelector("[data-hangup-status]").textContent,
+            commands: socket.sent.map(raw => JSON.parse(raw).type),
+          };
+        } finally {
+          viewer.remove();
+        }
+      }, {miniApp, scenario});
+      assert.deepEqual(result, {
+        hiddenBeforeAdmission: true, answerOffered: true, answerHidden: true,
+        micBeforeAnswer: true, micBeforeBinding: true, micAfterBinding: true,
+        offered: !miniApp, attempted: true,
+        status: miniApp ? "" : "Завершение вызова не подтверждено.",
+        commands: ["webcodecs", "answer", miniApp ? "app_exit" : "hangup"],
+      });
+    }
+
+    for (const [miniApp, sampleRate] of [
+      [false, 44100], [false, 48000], [true, 44100], [true, 48000],
+    ]) {
+      const callbackCount = 40;
+      const localClose = sampleRate === 48000;
+      const logStart = logs.length;
+      const result = await page.evaluate(async ({miniApp, sampleRate, callbackCount, localClose}) => {
+        const viewer = document.createElement("miniapp-webcodecs-viewer");
+        viewer.hass = {comelitMiniApp: miniApp,
+          callWS: async ({path}) => ({path: path + "?authSig=fixture"})};
+        viewer.embedded = true;
+        viewer.cameras = [{entityId: "camera.comelit_entrance",
+          name: "Entrance", kind: "intercom_entrance"}];
+
+        const originalContext = window.AudioContext;
+        const mediaDescriptor = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+        const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, "hidden");
+        let track;
+        let requests = 0, played = 0, echoCancellation;
+        const node = () => ({connect() {}, disconnect() {}});
+        window.AudioContext = class {
+          state = "suspended";
+          sampleRate = sampleRate;
+          currentTime = 0;
+          async resume() { this.state = "running"; }
+          async close() { this.state = "closed"; }
+          createMediaStreamSource() { return node(); }
+          createScriptProcessor() { return node(); }
+          createBuffer(channels, size, rate) {
+            return {duration: size / rate, getChannelData: () => new Float32Array(size)};
+          }
+          createBufferSource() {
+            return {...node(), start() {
+              played += 1;
+              queueMicrotask(() => this.onended?.());
+            }, stop() {}};
+          }
+        };
+        const devices = {async getUserMedia(options) {
+          echoCancellation = options.audio.echoCancellation;
+          if (++requests === 1) throw new DOMException("Permission denied", "NotAllowedError");
+          const current = new EventTarget();
+          Object.assign(current, {readyState: "live", enabled: true, stopped: false,
+            stop() { this.stopped = true; }});
+          track = current;
+          return {getTracks: () => [current], getAudioTracks: () => [current]};
+        }};
+        const setDevices = value => Object.defineProperty(navigator, "mediaDevices",
+          {configurable: true, value});
+        setDevices(devices);
+
+        document.body.append(viewer);
+        try {
+          await viewer._start();
+          const socket = viewer.liveSocket || viewer._socket;
+          await new Promise(resolve => setTimeout(resolve, 20));
+          socket.emitText({type: "intercom_media_ready", audio: 1, talk: true,
+            audio_tx: true, binding: 4, audio_scope: "p1"});
+          const packet = new Uint8Array(321);
+          packet[0] = 0xa1;
+          socket.emitBinary(packet.buffer);
+          const initiallySilent = played === 0 && requests === 0;
+          const listen = viewer.shadowRoot.querySelector("[data-listen]");
+          listen.click();
+          await Promise.resolve();
+          const listenRequest = socket.sent.some(item =>
+            typeof item === "string" && JSON.parse(item).action === "listen");
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "off"});
+          socket.emitBinary(packet.buffer);
+          await viewer._toggleMic();
+          const denied = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
+          setDevices(undefined);
+          await viewer._toggleMic();
+          const missing = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
+          setDevices(devices);
+          await viewer._toggleMic();
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "ready"});
+          const process = viewer._micProcessor.onaudioprocess;
+          const commandsBeforeMute = socket.sent.length;
+          listen.click();
+          socket.emitBinary(packet.buffer);
+          const speakerOff = listen.textContent === "Включить звук" &&
+            played === 1 && viewer._stats.audioPlaybackCompleted === 1 &&
+            !track.stopped && track.enabled &&
+            JSON.parse(socket.sent.at(-1)).action === "unlisten";
+          listen.click();
+          await Promise.resolve();
+          socket.emitBinary(packet.buffer);
+          await Promise.resolve();
+          const speakerOn = listen.textContent === "Выключить звук" &&
+            played === 2 && viewer._stats.audioPlaybackCompleted === 2 &&
+            socket.sent.length === commandsBeforeMute + 2 &&
+            JSON.parse(socket.sent.at(-1)).action === "listen" &&
+            viewer.liveSocket === socket && viewer._micProcessor.onaudioprocess === process;
+          viewer._audioContext.createBuffer = () => { throw new Error("playback fixture"); };
+          socket.emitBinary(packet.buffer);
+          const playbackError = listen.textContent === "Включить звук" &&
+            viewer.shadowRoot.querySelector("[data-audio-status]").textContent
+              .includes("Ошибка воспроизведения звука.") &&
+            !track.stopped && viewer.liveSocket === socket &&
+            socket.sent.length === commandsBeforeMute + 3 &&
+            JSON.parse(socket.sent.at(-1)).action === "unlisten";
+          const event = {playbackTime: 0, inputBuffer: {
+            getChannelData: () => new Float32Array(512).fill(0.1),
+          }};
+          const frames = () => socket.sent.filter(item => item instanceof Uint8Array).length;
+          const frameCallbacks = [];
+          for (let block = 1; block <= callbackCount; block++) {
+            const playbackTime = block * 512 / sampleRate;
+            viewer._audioContext.currentTime = playbackTime;
+            const previous = frames();
+            process({...event, playbackTime});
+            for (let frame = previous; frame < frames(); frame++) frameCallbacks.push(block);
+          }
+          const beforeMute = frames();
+          const scopedAudioCounters = viewer._stats.audioScope === "p1" &&
+            viewer._stats.audioWsRxFrames > viewer._stats.audioPlaybackCompleted &&
+            viewer._stats.audioMicWsFrames === beforeMute;
+          event.playbackTime = viewer._audioContext.currentTime;
+          await viewer._toggleMic();
+          process(event);
+          process(event);
+          const muted = !track.enabled && frames() === beforeMute;
+          await viewer._toggleMic();
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "ready"});
+          track.dispatchEvent(new Event("ended"));
+          process(event);
+          process(event);
+          const permissionRevoked = track.stopped && !viewer._audioStream &&
+            frames() === beforeMute && socket.sent.some(item =>
+              typeof item === "string" && JSON.parse(item).action === "release");
+          await viewer._toggleMic();
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "ready"});
+          const afterPermission = viewer._micProcessor.onaudioprocess;
+          Object.defineProperty(document, "hidden", {configurable: true, value: true});
+          document.dispatchEvent(new Event("visibilitychange"));
+          afterPermission(event);
+          afterPermission(event);
+          socket.emitBinary(packet.buffer);
+          Object.defineProperty(document, "hidden", {configurable: true, value: false});
+          document.dispatchEvent(new Event("visibilitychange"));
+          const videoOpen = viewer.liveSocket === socket;
+          const noAutoResume = requests === 3 && !viewer._audioStream;
+          let resolvePermission;
+          setDevices({getUserMedia: () => new Promise(resolve => { resolvePermission = resolve; })});
+          const pendingMic = viewer._toggleMic();
+          const rawBeforeRebind = socket.sent.length;
+          socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 6, mic: "off"});
+          const staleTrack = {stopped: false, stop() { this.stopped = true; }};
+          resolvePermission({getTracks: () => [staleTrack]});
+          await pendingMic;
+          const noStaleClaim = staleTrack.stopped && !viewer._audioStream &&
+            socket.sent.length === rawBeforeRebind;
+          const lateMessage = socket.onmessage;
+          if (localClose) {
+            if (miniApp) {
+              const exit = viewer.requestAppExit();
+              socket.emitText({type: "app_exit_result", released: true});
+              if (!await exit) throw new Error("Expected a confirmed Mini App exit");
+            }
+            // The card removes the element and then calls close().
+            viewer.remove();
+            viewer.close();
+          } else {
+            socket.close();
+          }
+          lateMessage({data: packet.buffer});
+          return {initiallySilent, listenRequest, speakerOff, speakerOn, playbackError, scopedAudioCounters,
+            frameCallbacks, beforeMute, played, muted, denied, missing,
+            echoCancellation, permissionRevoked, noAutoResume, noStaleClaim, stopped: track.stopped,
+            afterHide: frames(), videoOpen, socketClosed: socket.readyState === WebSocket.CLOSED};
+        } finally {
+          viewer.remove();
+          window.AudioContext = originalContext;
+          if (mediaDescriptor) Object.defineProperty(navigator, "mediaDevices", mediaDescriptor);
+          else delete navigator.mediaDevices;
+          if (hiddenDescriptor) Object.defineProperty(document, "hidden", hiddenDescriptor);
+          else delete document.hidden;
+        }
+      }, {miniApp, sampleRate, callbackCount, localClose});
+      const samplesPerFrame = sampleRate / 50;
+      const expectedFrames = Math.floor(callbackCount * 512 / samplesPerFrame);
+      const expectedCallbacks = Array.from({length: expectedFrames},
+        (_, index) => Math.ceil((index + 1) * samplesPerFrame / 512));
+      assert(expectedCallbacks.some((block, index) => block - expectedCallbacks[index - 1] === 1));
+      assert.deepEqual(result, {
+        initiallySilent: true, listenRequest: true, speakerOff: true, speakerOn: true,
+        playbackError: true, scopedAudioCounters: true,
+        frameCallbacks: expectedCallbacks, beforeMute: expectedFrames, played: 2, muted: true,
+        denied: "Звук включён · Микрофон недоступен.", echoCancellation: true,
+        missing: "Звук включён · Микрофон недоступен.", permissionRevoked: true,
+        noAutoResume: true, noStaleClaim: true,
+        stopped: true, afterHide: expectedFrames, videoOpen: true, socketClosed: true,
+      });
+      if (localClose) {
+        assert.deepEqual(logs.slice(logStart).filter(line => line.includes("P139_AUDIO_SCOPE=")), [
+          [
+            "P139_AUDIO_SCOPE=p1",
+            "P139_AUDIO_BROWSER_RX_FRAMES=6",
+            "P139_AUDIO_PLAYBACK_COMPLETED_FRAMES=2",
+            `P139_AUDIO_MIC_WS_FRAMES=${expectedFrames}`,
+          ].join("\n"),
+        ]);
+      }
+    }
+
+    // Let Chromium render PCM through the real AudioContext and speaker graph.
+    await page.evaluate(async () => {
+      const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.hass = {comelitMiniApp: true};
+      viewer.id = "real-audio-viewer";
+      window.__audioViewer = viewer;
+      viewer.embedded = true;
+      viewer.cameras = [{entityId: "camera.comelit_entrance",
+        name: "Entrance", kind: "intercom_entrance"}];
+      document.body.append(viewer);
+      await viewer._start();
+      const socket = viewer._socket;
+      await new Promise(resolve => setTimeout(resolve, 20));
+      socket.emitText({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true, binding: 4});
+    });
+    const speaker = page.locator("#real-audio-viewer [data-listen]");
+    await speaker.click();
+    await page.waitForFunction(() => window.__audioViewer._audioListenSocket);
+    const playback = await page.evaluate(() => {
+      const viewer = window.__audioViewer;
+      const socket = viewer.liveSocket;
+      socket.emitText({type: "audio", v: 1, rx: "ready", tx: true, binding: 4, mic: "off"});
+      const waiting = viewer.shadowRoot.querySelector("[data-audio-status]").textContent;
+      const packet = new ArrayBuffer(321);
+      const pcm = new DataView(packet);
+      pcm.setUint8(0, 0xa1);
+      for (let i = 0; i < 160; i++) pcm.setInt16(1 + i * 2, 8192, true);
+      window.__audioPacket = packet;
+      socket.emitBinary(packet);
+      const [source] = viewer._audioSources;
+      return {waiting, samples: source?.buffer.getChannelData(0)[0],
+        realSource: source instanceof AudioBufferSourceNode};
+    });
+    assert.deepEqual(playback, {waiting: "Ожидаем аудио…", samples: 0.25, realSource: true});
+    await page.waitForFunction(() =>
+      window.__audioViewer.shadowRoot.querySelector("[data-audio-status]").textContent ===
+        "Звук включён"
+    );
+    const interruptedPlayback = await page.evaluate(async () => {
+      const viewer = window.__audioViewer;
+      const socket = viewer.liveSocket;
+      const listen = viewer.shadowRoot.querySelector("[data-listen]");
+      socket.emitBinary(window.__audioPacket);
+      const queued = viewer._audioSources.size;
+      listen.click();
+      socket.emitBinary(window.__audioPacket);
+      const cleared = viewer._audioSources.size === 0;
+      listen.click();
+      viewer.blockPresentation(true);
+      await Promise.resolve();
+      viewer.blockPresentation(false);
+      const result = {
+        queued, cleared, socketOpen: viewer.liveSocket === socket,
+        reset: listen.textContent === "Включить звук",
+        commands: socket.sent.map(item => JSON.parse(item).action).filter(Boolean),
+      };
+      viewer.remove();
+      delete window.__audioViewer;
+      delete window.__audioPacket;
+      return result;
+    });
+    assert.deepEqual(interruptedPlayback, {
+      queued: 1, cleared: true, socketOpen: true, reset: true, commands: ["listen", "unlisten"],
+    });
+
+    // Activity is sent only on the negotiated current Mini App Entrance
+    // socket, and never while hidden, blocked, or Telegram-deactivated.
+    const activityResult = await page.evaluate(async () => {
+      const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.hass = {comelitMiniApp: true};
+      viewer.embedded = true;
+      viewer.cameras = [{entityId: "camera.comelit_entrance",
+        name: "Entrance", kind: "intercom_entrance"}];
+      document.body.append(viewer);
+      const hidden = Object.getOwnPropertyDescriptor(document, "hidden");
+      Object.defineProperty(document, "hidden", {configurable: true, value: false});
+      let hostActive = true;
+      viewer.hass = {comelitMiniApp: true, comelitHostActive: () => hostActive};
+      let tick = null;
+      let cleared = false;
+      const originalInterval = window.setInterval;
+      const originalClear = window.clearInterval;
+      window.setInterval = (callback, delay) => {
+        if (delay === 10000) { tick = callback; return 987654; }
+        return originalInterval(callback, delay);
+      };
+      window.clearInterval = (id) => {
+        if (id === 987654) cleared = true;
+        else originalClear(id);
+      };
+      try {
+        await viewer._start();
+        const socket = viewer._socket;
+        await new Promise(resolve => setTimeout(resolve, 20));
+        socket.emitText({type: "intercom_media_ready", viewer_activity: true});
+        const count = () => socket.sent.filter(raw => JSON.parse(raw).type === "viewer_active").length;
+        const initial = count();
+        tick();
+        const renewed = count();
+        hostActive = false;
+        tick();
+        const inactive = count();
+        hostActive = true;
+        Object.defineProperty(document, "hidden", {configurable: true, value: true});
+        tick();
+        const background = count();
+        Object.defineProperty(document, "hidden", {configurable: true, value: false});
+        viewer.blockPresentation(true);
+        tick();
+        const blocked = count();
+        viewer.blockPresentation(false);
+        const resumed = count();
+        socket.bufferedAmount = 1;
+        tick();
+        const backpressure = count();
+        socket.bufferedAmount = 0;
+        viewer.close();
+        tick();
+        return {initial, renewed, inactive, background, blocked, resumed,
+          backpressure, afterClose: count(), cleared,
+          exit: socket.sent.filter(raw => JSON.parse(raw).type === "app_exit").length};
+      } finally {
+        viewer.remove();
+        window.setInterval = originalInterval;
+        window.clearInterval = originalClear;
+        if (hidden) Object.defineProperty(document, "hidden", hidden);
+        else delete document.hidden;
+      }
+    });
+    assert.deepEqual(activityResult, {initial: 1, renewed: 2, inactive: 2,
+      background: 2, blocked: 2, resumed: 3, backpressure: 3, afterClose: 3,
+      cleared: true, exit: 0});
+    console.log("P136_VIEWER_ACTIVITY_BROWSER=PASS");
+
+    // Actual Mini App host plus shared card. Control when state requests
+    // finish, including an older successful poll resolving after foreground.
+    const miniAppMarkup = readFileSync(path.resolve(
+      __dirname, "../../custom_components/comelit/miniapp/index.html",
+    ), "utf8");
+    const exitMarkup = miniAppMarkup.match(/<button id="exitMiniApp"[^]*?<\/button>/)[0];
+    const hostBase = await page.evaluate(exitMarkup => {
+      const fixture = document.getElementById("card");
+      const states = {...fixture._hass.states, "sensor.comelit_call_state": {
+        state: "idle", attributes: {media_attached: false},
+      }};
+      const registry = fixture._entityRegistry;
+      fixture.remove();
+      document.body.insertAdjacentHTML("beforeend", `
+        <div id="startupStatus"></div><div id="fatalError"></div>
+        ${exitMarkup}<comelit-card id="comelitCard"></comelit-card>
+      `);
+      const responses = [];
+      const events = {};
+      const originalInterval = window.setInterval;
+      window.setInterval = (callback, delay) => {
+        if (delay === 2000) {
+          window.__previewStatePoll = callback;
+          return 0;
+        }
+        return originalInterval(callback, delay);
+      };
+      const telegramListeners = {};
+      window.Telegram = {WebApp: {
+        initData: "browser-fixture", ready() {}, expand() {},
+        close() { window.__telegramClosed = true; },
+        isActive: true,
+        onEvent(name, callback) {
+          (telegramListeners[name] = telegramListeners[name] || []).push(callback);
+          events[name] = (...args) => {
+            for (const listener of [...(telegramListeners[name] || [])]) listener(...args);
+          };
+        },
+        offEvent(name, callback) {
+          telegramListeners[name] = (telegramListeners[name] || []).filter(
+            listener => listener !== callback);
+        },
+      }};
+      const ok = data => ({ok: true, json: async () => data});
+      window.fetch = async (url, options) => {
+        if (url.endsWith("/session")) return ok({});
+        if (url.endsWith("/bootstrap")) return ok({
+          states, entity_registry: registry, surveillance_entities: [],
+        });
+        if (url.endsWith("/state")) return new Promise((resolve, reject) => {
+          responses.push(resolve);
+          const signal = options?.signal;
+          signal?.addEventListener("abort", () => reject(signal.reason), {once: true});
+        });
+        throw new Error("Unexpected fetch " + url);
+      };
+      window.__previewState = {
+        responses, events,
+        resolve(index, state, active = false) {
+          const entrance = states["camera.comelit_entrance"];
+          responses[index](ok({states: {
+            ...states,
+            "sensor.comelit_listener_status": {
+              state, attributes: {preview_transport_ready: state === "ready"},
+            },
+            "camera.comelit_entrance": {...entrance, attributes: {
+              ...entrance.attributes,
+              media_phase: active ? "active" : "inactive", media_active: active,
+            }},
+          }}));
+        },
+      };
+      return window.__webcodecs.sockets.length;
+    }, exitMarkup);
+    await page.addScriptTag({path: hostPath});
+    const toggle = page.locator("#comelitCard").locator("[data-intercom-camera-toggle]");
+    await toggle.waitFor();
+    await page.waitForFunction(() => window.__previewStatePoll &&
+      document.querySelector("#comelitCard").shadowRoot.querySelector("[data-intercom-camera-toggle]")?.disabled === false);
+    await page.evaluate(() => {
+      window.__previewStatePoll(); // Older poll sees READY.
+      window.Telegram.WebApp.isActive = false;
+      window.__previewState.events.deactivated();
+      window.Telegram.WebApp.isActive = true;
+      window.__previewState.events.activated();
+      window.__previewState.resolve(1, "starting");
+    });
+    await page.waitForFunction(() => document.querySelector("#comelitCard")._hass.states[
+      "sensor.comelit_listener_status"].state === "starting");
+    await page.evaluate(() => window.__previewState.resolve(0, "ready"));
+    assert.equal(await toggle.isDisabled(), true);
+    for (const [index, state] of [[2, "reconnecting"], [3, "error"], [4, "unknown"], [5, "ready"]]) {
+      await page.evaluate(([i, value]) => {
+        window.__previewStatePoll();
+        window.__previewState.resolve(i, value);
+      }, [index, state]);
+      await page.waitForFunction(value => document.querySelector("#comelitCard")._hass.states[
+        "sensor.comelit_listener_status"].state === value, state);
+      assert.equal(await toggle.isDisabled(), state !== "ready");
+      assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase);
+    }
+
+    await toggle.click();
+    await page.evaluate(() => window.__previewState.resolve(6, "starting"));
+    await page.waitForFunction(() => document.querySelector("#comelitCard")._hass.states[
+      "sensor.comelit_listener_status"].state === "starting");
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase);
+    await page.evaluate(() => {
+      window.__previewStatePoll();
+      window.__previewState.resolve(7, "ready");
+    });
+    await toggle.click();
+    await page.evaluate(() => window.__previewState.resolve(8, "ready"));
+    await page.waitForFunction(index => window.__webcodecs.sockets[index]?.sent.length === 1, hostBase);
+    await page.evaluate(index => window.__webcodecs.sockets[index].emitText({
+      type: "error", code: "intercom_transport_not_ready",
+    }), hostBase);
+    await page.evaluate(() => window.__previewState.resolve(9, "reconnecting"));
+    assert.equal(await toggle.isDisabled(), true);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 1);
+    await page.evaluate(() => {
+      window.__previewStatePoll();
+      window.__previewState.resolve(10, "ready");
+    });
+    await toggle.click();
+    await page.evaluate(() => window.__previewState.resolve(11, "ready"));
+    await page.waitForFunction(index => window.__webcodecs.sockets[index + 1]?.sent.length === 1, hostBase);
+    const liveResume = await page.evaluate(async index => {
+      const card = document.querySelector("#comelitCard");
+      const viewer = card._intercomViewerElement;
+      const socket = window.__webcodecs.sockets[index + 1];
+      socket.emitText({type: "intercom_media_ready", viewer_activity: true});
+      window.Telegram.WebApp.isActive = false;
+      window.__previewState.events.deactivated();
+      const blocked = viewer._presentationBlocked;
+      window.Telegram.WebApp.isActive = true;
+      const resumed = card._resumeEntrance();
+      window.__previewState.resolve(12, "ready", true);
+      await resumed;
+      return blocked && !viewer._presentationBlocked && viewer.liveSocket === socket;
+    }, hostBase);
+    assert.equal(liveResume, true);
+    const retiredResume = await page.evaluate(async () => {
+      const card = document.querySelector("#comelitCard");
+      const socket = card._intercomViewerElement.liveSocket;
+      window.__previewState.events.deactivated();
+      const resumed = card._resumeEntrance();
+      window.__previewState.resolve(13, "ready"); // Native owner is already gone.
+      await resumed;
+      return !card._intercomViewerOpen && socket.readyState === WebSocket.CLOSED;
+    });
+    assert.equal(retiredResume, true);
+    assert.equal(await toggle.isDisabled(), false);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 2);
+
+    // Let both foreground and click reads stall until the host deadline.
+    // A later poll can restore READY, without opening a socket on its own.
+    for (const foreground of [true, false]) {
+      const requestIndex = await page.evaluate(foreground => {
+        const fixture = window.__previewState;
+        const originalTimeout = window.setTimeout;
+        fixture.expireRead = null;
+        window.setTimeout = (callback, delay, ...args) => {
+          if (delay === 8000) {
+            fixture.expireRead = callback;
+            window.setTimeout = originalTimeout;
+          }
+          return originalTimeout(callback, delay, ...args);
+        };
+        if (foreground) {
+          fixture.events.deactivated();
+          fixture.events.activated();
+          return fixture.responses.length - 1;
+        }
+        return fixture.responses.length;
+      }, foreground);
+      if (!foreground) await toggle.click();
+      assert.equal(await toggle.isDisabled(), true);
+      await page.evaluate(index => {
+        const fixture = window.__previewState;
+        window.__previewStatePoll();
+        if (fixture.responses.length !== index + 1) throw new Error("Overlapping state poll");
+        fixture.expireRead();
+      }, requestIndex);
+      await page.waitForFunction(() => {
+        const card = document.querySelector("#comelitCard");
+        return !card._hass.comelitStateFresh && !card._entranceResuming && !card._entranceChecking;
+      });
+      assert.equal(await toggle.isDisabled(), true);
+      await page.evaluate(index => {
+        window.__previewStatePoll();
+        window.__previewState.resolve(index + 1, "ready");
+      }, requestIndex);
+      await page.waitForFunction(() => document.querySelector("#comelitCard")._hass.comelitStateFresh);
+      assert.equal(await toggle.isDisabled(), false);
+      assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 2);
+    }
+    await toggle.click();
+    await page.evaluate(() => {
+      const fixture = window.__previewState;
+      fixture.resolve(fixture.responses.length - 1, "ready");
+    });
+    await page.waitForFunction(index => window.__webcodecs.sockets[index]?.sent.length === 1,
+      hostBase + 2);
+    assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 3);
+    console.log("P136_PREVIEW_READINESS_BROWSER=PASS");
+
+    await page.addStyleTag({path: path.join(path.dirname(hostPath), "styles.css")});
+    const hangup = page.getByRole("button", {name: "Положить трубку", exact: true});
+    assert.equal(await hangup.getAttribute("title"), "Положить трубку");
+    assert.equal(await hangup.locator("svg[aria-hidden=true]").count(), 1);
+    assert.equal(await hangup.locator("path").evaluate(
+      icon => getComputedStyle(icon).fill
+    ), "rgb(220, 38, 38)");
+    await hangup.click();
+    assert.equal(await page.evaluate(() => Boolean(window.__telegramClosed)), false);
+    await page.evaluate(index => {
+      window.__webcodecs.sockets[index].emitText({type: "app_exit_result", released: false});
+    }, hostBase + 2);
+    const closeWindow = page.getByRole("button", {name: "Закрыть окно", exact: true});
+    await closeWindow.waitFor();
+    assert.equal(await page.evaluate(() => Boolean(window.__telegramClosed)), false);
+    assert.match(await page.locator("#startupStatus").textContent(), /не подтверждено/);
+    assert.equal(await closeWindow.locator("svg").count(), 1);
+    await closeWindow.click();
+    assert.deepEqual(await page.evaluate(index => ({
+      closed: window.__telegramClosed,
+      exitCommands: window.__webcodecs.sockets[index].sent
+        .filter(raw => JSON.parse(raw).type === "app_exit").length,
+    }), hostBase + 2), {closed: true, exitCommands: 1});
+
+    // Fully's same-page Ring branch foregrounds the existing WebView.
+    const panelPage = await browser.newPage({viewport: {width: 480, height: 431}});
+    const panelBody = miniAppMarkup.match(/<body>([\s\S]*?)<\/body>/)[1];
+    await panelPage.setContent(`<!doctype html><html data-host="panel">
+      <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+      <body>${panelBody}</body></html>`);
+    await panelPage.addStyleTag({path: path.join(path.dirname(hostPath), "styles.css")});
+    const panelFixture = await page.locator("#comelitCard").evaluate(card => ({
+      states: card._hass.states, entity_registry: card._entityRegistry,
+    }));
+    await panelPage.evaluate(fixture => {
+      const callId = "sensor.comelit_call_state";
+      fixture.states[callId] = {state: "idle", attributes: {media_attached: false}};
+      const entrance = fixture.states["camera.comelit_entrance"];
+      entrance.attributes.media_phase = "inactive";
+      entrance.attributes.media_active = false;
+      fixture.states["sensor.comelit_listener_status"] = {
+        state: "ready", attributes: {preview_transport_ready: true},
+      };
+      fixture.surveillance_entities = ["camera.parking_6048"];
+      // Independent, available surveillance camera; prior scenarios may
+      // have set the inherited camera unavailable.
+      fixture.states["camera.parking_6048"] = {state: "idle", attributes: {friendly_name: "Parking"}};
+      for (const [suffix, uniqueId] of [
+        ["entrance", "comelit_main_entrance_open_door"], ["gate", "comelit_main_gate_open_door"],
+      ]) {
+        const entityId = "button.fixture_" + suffix;
+        fixture.states[entityId] = {state: "unknown", attributes: {standard_press_allowed: true}};
+        fixture.entity_registry = fixture.entity_registry.filter(entry => entry.unique_id !== uniqueId);
+        fixture.entity_registry.push({entity_id: entityId, platform: "comelit", unique_id: uniqueId});
+      }
+      window.__panel = {
+        requests: [], sockets: [], doorNonces: [], fixture, callId, failSession: true, failMute: true,
+      };
+      window.fetch = async (url, options) => {
+        window.__panel.requests.push([url.split("/miniapp/")[1], options?.body ?? null]);
+        const ok = data => ({ok: true, json: async () => data});
+        const forbidden = {ok: false, status: 403, json: async () => ({})};
+        if (url.endsWith("/panel/session")) {
+          if (window.__panel.failSession) {
+            window.__panel.failSession = false;
+            throw new Error("Initial panel session unavailable");
+          }
+          if (JSON.parse(options.body).code === "12345678") {
+            window.__panel.revoked = false;
+            fixture.action_nonce = "repaired-nonce";
+          }
+          if (window.__panel.revoked) return forbidden;
+          return ok({});
+        }
+        if (url.endsWith("/panel/mute")) {
+          if (window.__panel.failMute) {
+            window.__panel.failMute = false;
+            throw new Error("Mute request unavailable");
+          }
+          return ok({accepted: true});
+        }
+        if (url.endsWith("/door/entrance")) {
+          window.__panel.doorNonces.push(options.headers["X-Comelit-Action-Nonce"]);
+          if (window.__panel.delayDoor) await new Promise(resolve => {
+            window.__panel.resolveDoor = resolve;
+          });
+          return ok({action_nonce: "fixture-next-nonce"});
+        }
+        if (url.endsWith("/bootstrap")) return ok(structuredClone(fixture));
+        if (url.endsWith("/state")) {
+          return window.__panel.revoked ? forbidden : ok({states: structuredClone(fixture.states)});
+        }
+        throw new Error("Unexpected panel fetch " + url);
+      };
+      window.WebSocket = class {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        constructor() {
+          window.__panel.requests.push(["WebSocket", null]);
+          window.__panel.sockets.push(this);
+          this.readyState = WebSocket.CONNECTING;
+          this.sent = [];
+          this.bufferedAmount = 0;
+          queueMicrotask(() => {
+            this.readyState = WebSocket.OPEN;
+            this.onopen?.();
+          });
+        }
+        send(data) { this.sent.push(JSON.parse(data)); }
+        close() { this.readyState = WebSocket.CLOSED; }
+        emit(payload) { this.onmessage?.({data: JSON.stringify(payload)}); }
+      };
+      window.AudioContext = class {
+        async resume() { this.state = "running"; }
+        async close() { this.state = "closed"; }
+      };
+      window.VideoDecoder = class {};
+      window.EncodedVideoChunk = class {};
+      Object.defineProperty(navigator, "mediaDevices", {value: {
+        getUserMedia() { window.__panel.requests.push(["getUserMedia", null]); },
+      }});
+    }, {...panelFixture, action_nonce: "fixture-nonce"});
+    await panelPage.addScriptTag({path: viewerPath});
+    await panelPage.addScriptTag({path: cardPath});
+    await panelPage.addScriptTag({path: hostPath});
+    const panelCard = panelPage.locator("#comelitCard");
+    const panelExit = panelPage.locator("#panelExit");
+    const panelMute = panelPage.locator("#panelMute");
+    panelPage.on("pageerror", error => console.error("PANEL-PAGEERROR", error.message));
+    await panelPage.evaluate(() => {
+      const button = document.getElementById("panelMute");
+      const status = document.getElementById("panelMuteStatus");
+      const traces = [];
+      window.__muteTrace = traces;
+      window.__muteSnapshot = (kind, e) => {
+        const box = button.getBoundingClientRect();
+        const target = e?.target;
+        traces.push({kind, t:performance.now(), hidden:document.hidden,
+          visibility:document.visibilityState, focused:document.hasFocus(),
+          target:target?.id || target?.tagName || null,
+          detail:e?.detail, trusted:e?.isTrusted, x:e?.clientX, y:e?.clientY,
+          disabled:button.disabled, muteHidden:button.hidden, label:button.textContent,
+          status:status.textContent, event:button.dataset.event,
+          rect:[box.x,box.y,box.width,box.height],
+          active:document.activeElement?.id,
+          failMute:window.__panel.failMute,
+          requests:window.__panel.requests.filter(([url]) => url !== "state").slice(-8)});
+        if (traces.length > 200) traces.shift();
+      };
+      for (const name of ["pointerdown","pointerup","mousedown","mouseup","click","dblclick"]) {
+        document.addEventListener(name, e => window.__muteSnapshot(name,e), true);
+      }
+      for (const name of ["focus","blur","pageshow","pagehide"]) {
+        window.addEventListener(name,e=>window.__muteSnapshot(name,e),true);
+      }
+      document.addEventListener("visibilitychange",e=>window.__muteSnapshot(e.type,e),true);
+      const observer = new MutationObserver(()=>window.__muteSnapshot("mute-dom-change"));
+      observer.observe(button,{subtree:true,attributes:true,childList:true,characterData:true});
+      observer.observe(status,{subtree:true,attributes:true,childList:true,characterData:true});
+    });
+    const printMuteTrace = async label => console.log("MUTE_TRACE", label,
+      JSON.stringify(await panelPage.evaluate(() => window.__muteTrace)));
+    await panelPage.locator("#fatalError").waitFor();
+    assert.match(await panelPage.locator("#fatalError").textContent(), /Initial panel session unavailable/);
+    await panelPage.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await panelPage.locator("#startupStatus.ready").waitFor({state: "attached"});
+    await panelCard.locator("[data-call-state]").waitFor();
+    assert.match(await panelCard.locator("[data-call-state]").textContent(), /Нет активного вызова/);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `idle ${width}×${height}`, true);
+    }
+    await panelExit.evaluate(button => {
+      button.click();
+      Object.defineProperty(document, "hidden", {configurable: true, value: true});
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await panelCard.waitFor({state: "detached"});
+    assert.match(await panelPage.locator("#startupStatus").textContent(), /HomeHabit/);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint !== "state")), [
+      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
+    ]);
+
+    // The local Android intent is not available in desktop Chromium.
+    // Restore the test page to the foreground before simulating Android resume.
+    await panelPage.bringToFront();
+    await panelPage.evaluate(() => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId] = {state: "ringing",
+        attributes: {event_id: "ring-after-homehabit", panel: "entrance", media_attached: true}};
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+      // Fully can deliver both signals for the same foreground.
+      window.dispatchEvent(new Event("focus"));
+    });
+    await panelMute.waitFor();
+    assert.match(await panelCard.locator("[data-call-state]").textContent(), /Входящий вызов/);
+    assert.equal(await panelCard.locator("[data-intercom-camera-toggle]").count(), 1);
+    assert.equal(await panelCard.locator("[data-door-action]").count(), 2);
+    assert.equal(await panelCard.locator("#intercom-viewer > *").count(), 0);
+    await panelPage.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint !== "state")), [
+      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
+      ["panel/session", "{}"], ["bootstrap", null],
+    ]);
+
+    await panelPage.waitForFunction(() => {
+      const mute = document.getElementById("panelMute");
+      return !document.hidden && !mute.hidden && !mute.disabled &&
+        mute.dataset.event === "ring-after-homehabit";
+    });
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `ringing without viewer ${width}×${height}`, true);
+    }
+    try {
+      await panelPage.evaluate(()=>window.__muteSnapshot("before-first-click"));
+      await panelMute.click();
+      await panelPage.waitForFunction(() => window.__panel.failMute === false
+        && !document.getElementById("panelMute").disabled);
+      assert.match(await panelPage.locator("#panelMuteStatus").textContent(), /не подтверждена/);
+      await panelPage.evaluate(()=>window.__muteSnapshot("before-second-click"));
+      await panelMute.click();
+      await panelPage.evaluate(()=>window.__muteSnapshot("after-second-click"));
+      await panelPage.getByRole("button", {name: "Остановка запрошена"}).waitFor();
+      assert.equal(await panelMute.isDisabled(), true);
+    } catch (error) {
+      await panelPage.evaluate(()=>window.__muteSnapshot("failure"));
+      await printMuteTrace("FAIL");
+      throw error;
+    }
+    await printMuteTrace("PASS");
+    await panelPage.evaluate(() => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId].attributes.event_id = "next-ring";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await panelPage.getByRole("button", {name: "Выключить звонок"}).waitFor();
+    assert.equal(await panelMute.isDisabled(), false);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint !== "state")), [
+      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
+      ["panel/session", "{}"], ["bootstrap", null],
+      ["panel/mute", '{"event_id":"ring-after-homehabit"}'],
+      ["panel/mute", '{"event_id":"ring-after-homehabit"}'],
+    ]);
+
+    const setPanelCall = (state, attributes) => panelPage.evaluate(async ({state, attributes}) => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId] = {state, attributes};
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    }, {state, attributes});
+    const panelCamera = panelCard.locator("[data-intercom-camera-toggle]");
+    const openPanelViewer = async (slot, surveillance = false) => {
+      await panelPage.waitForFunction(slot => window.__panel.sockets[slot]?.sent.length === 1, slot);
+      await panelPage.evaluate(surveillance => {
+        const card = document.querySelector("#comelitCard");
+        const viewer = surveillance ? card._viewerElement : card._intercomViewerElement;
+        const frame = Object.assign(document.createElement("canvas"), {
+          width: 640, height: 360, displayWidth: 640, displayHeight: 360, close() {},
+        });
+        viewer._drawFrame(frame);
+        window.__panel.viewer = viewer;
+      }, surveillance);
+    };
+
+    await panelPage.setViewportSize({width: 480, height: 431});
+    await panelCamera.click();
+    await openPanelViewer(0);
+    await panelPage.evaluate(() => {
+      window.__panel.failMute = true;
+      const socket = window.__panel.sockets[0];
+      socket.emit({type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing"});
+      socket.emit({type: "audio", v: 1, mic: "busy", call_phase: "ringing"});
+    });
+    await panelCard.locator("[data-listen]").click();
+    await panelPage.waitForFunction(() => window.__panel.viewer._audioListenSocket);
+    await panelMute.click();
+    await panelPage.locator("#panelMuteStatus").waitFor();
+    await panelCard.locator('[data-door-action="entrance"]').click();
+    await panelCard.locator("[data-door-action-message]").waitFor();
+    assert.match(await panelCard.locator("[data-door-action-message]").textContent(),
+      /Физическое открытие не подтверждается/);
+    assert.equal(await panelPage.evaluate(() => window.__panel.requests.filter(
+      ([endpoint]) => endpoint === "door/entrance").length), 1);
+    assert.equal(await panelCard.locator("[data-answer]").isVisible(), true);
+    assert.equal(await panelCard.locator("[data-hangup]").isVisible(), true);
+    assert.match(await panelCard.locator("[data-audio-status]").textContent(), /Ожидаем аудио.*Микрофон/);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `ringing, audio and mute failure ${width}×${height}`, true);
+    }
+
+    const attachedCall = {event_id: "next-ring", panel: "entrance", media_attached: true};
+    await setPanelCall("in_call", attachedCall);
+    await panelPage.evaluate(() => {
+      window.__panel.sockets[0].emit({type: "audio", v: 1, tx: true, binding: 4, call_phase: "in_call"});
+      window.__panel.audio = window.__panel.viewer._audioContext;
+    });
+    assert.equal(await panelCard.locator("[data-answer]").isHidden(), true);
+    assert.equal(await panelCard.locator("[data-mic]").isEnabled(), true);
+    for (const [width, height] of [...panelViewports, ...otherViewports]) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `answered ${width}×${height}`, panelViewports.some(
+        ([panelWidth, panelHeight]) => width === panelWidth && height === panelHeight));
+    }
+    await setPanelCall("in_call", attachedCall);
+    assert.equal(await panelPage.evaluate(() => {
+      const {viewer, sockets, audio} = window.__panel;
+      return viewer === document.querySelector("#comelitCard")._intercomViewerElement &&
+        sockets.length === 1 && viewer.liveSocket === sockets[0] &&
+        viewer._audioListening && viewer._audioContext === audio && audio?.state === "running";
+    }), true, "resize and equivalent state refresh preserve video and speaker playback");
+
+    await panelPage.setViewportSize({width: 480, height: 432});
+    await panelPage.evaluate(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    await panelPage.waitForFunction(() => !window.__panel.viewer._presentationBlocked);
+    assert.equal(await panelPage.evaluate(() => {
+      const {viewer, sockets} = window.__panel;
+      return viewer === document.querySelector("#comelitCard")._intercomViewerElement &&
+        sockets.length === 1 && viewer.liveSocket === sockets[0];
+    }), true, "resume revalidates the existing viewing session");
+    await checkLayout(panelPage, "resumed 480×432", true);
+
+    await setPanelCall("error", {...attachedCall, last_error: "answer_unconfirmed"});
+    await panelPage.evaluate(() => {
+      window.__panel.sockets[0].emit({type: "audio", v: 1, call_phase: "error"});
+    });
+    assert.match(await panelCard.locator("[data-answer-status]").textContent(), /не подтверждён/);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `call error ${width}×${height}`, true);
+    }
+
+    await setPanelCall("idle", {media_attached: false});
+    await panelCamera.click();
+    await openPanelViewer(1);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `preview ${width}×${height}`, true);
+    }
+    await panelPage.evaluate(async () => {
+      window.__panel.fixture.states["camera.comelit_entrance"].state = "unavailable";
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    });
+    assert.equal(await panelCamera.isDisabled(), true);
+    assert.match(await panelCamera.textContent(), /Камера недоступна/);
+    assert.equal(await panelCard.locator("[data-canvas]").count(), 0);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `unavailable media ${width}×${height}`, true);
+    }
+
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets.map(s => s.readyState)), [3, 3],
+      "Both previous intercom mock sockets must be closed before surveillance");
+    await panelCard.locator('[data-tab="surveillance"]').click();
+    await openPanelViewer(2, true);
+    for (const [width, height] of panelViewports) {
+      await panelPage.setViewportSize({width, height});
+      await checkLayout(panelPage, `surveillance ${width}×${height}`, true);
+    }
+    await panelCard.locator('[data-tab="intercom"]').click();
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[2].readyState), 3);
+
+    // A Door response accepted before revocation must not overwrite the next pairing's nonce.
+    const panelDoor = panelCard.locator('[data-door-action="entrance"]');
+    await panelPage.evaluate(() => { window.__panel.delayDoor = true; });
+    await panelDoor.click();
+    await panelPage.waitForFunction(() => window.__panel.resolveDoor);
+    await panelPage.evaluate(async () => {
+      window.__panel.revoked = true;
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    });
+    const pairing = panelPage.locator("#panelPair");
+    await pairing.locator("input").fill("12345678");
+    await pairing.locator("button").click();
+    await panelCard.waitFor();
+    await panelPage.evaluate(() => {
+      window.__panel.delayDoor = false;
+      window.__panel.resolveDoor();
+    });
+    await panelDoor.click();
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.doorNonces),
+      ["fixture-nonce", "fixture-next-nonce", "repaired-nonce"]);
+
+    // Measure the shared HA Card at its real container width on a short, wide viewport.
+    await panelPage.setViewportSize({width: 1024, height: 480});
+    await panelPage.evaluate(() => {
+      const {fixture} = window.__panel;
+      const card = document.createElement("comelit-card");
+      document.body.replaceChildren(card);
+      card.style.width = "320px";
+      card.setConfig({});
+      card.hass = {states: fixture.states, callWS: async message =>
+        message.type === "config/entity_registry/list" ? fixture.entity_registry : []};
+    });
+    await panelPage.locator("comelit-card [data-listener-state]").waitFor();
+    const narrowLayout = await panelPage.locator("comelit-card").evaluate(card => {
+      const root = card.shadowRoot;
+      const banner = root.querySelector(".call-banner").getBoundingClientRect();
+      const camera = root.querySelector(".viewer-toolbar").getBoundingClientRect();
+      return {width: card.getBoundingClientRect().width, stacked: banner.bottom <= camera.top};
+    });
+    assert.deepEqual(narrowLayout, {width: 320, stacked: true});
+    await checkLayout(panelPage, "320px HA Card at 1024×480");
+
+    console.log("webcodecs mock canary: PASS");
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

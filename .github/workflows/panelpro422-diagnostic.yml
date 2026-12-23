@@ -1,0 +1,37 @@
+name: PanelPRO temporary Chromium diagnosis (not qualification)
+on:
+  push:
+    branches:
+      - 'dot/panelpro422-diag-20261223'
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install same browser as miniapp CI
+        run: |
+          npm install --no-save playwright@1.62.1
+          npx playwright install --with-deps chromium
+          node -e 'console.log("PLAYWRIGHT", require("playwright/package.json").version); console.log("BROWSER", require("playwright").chromium.executablePath());'
+          "$(node -e 'process.stdout.write(require("playwright").chromium.executablePath())')" --version
+      - name: Reproduce exact frozen candidate and collect diagnostics
+        shell: bash
+        run: |
+          set +e
+          echo BASELINE_CONTENT_SHA
+          sha256sum tests/miniapp/webcodecs.browser.cjs
+          node tests/miniapp/webcodecs.browser.cjs
+          baseline=$?
+          echo BASELINE_EXIT=$baseline
+          node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          instrumented=$?
+          echo INSTRUMENTED_EXIT=$instrumented
+          node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          repeat=$?
+          echo REPEAT_EXIT=$repeat
+          if (( baseline != 0 || instrumented != 0 || repeat != 0 )); then exit 1; fi
