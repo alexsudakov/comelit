@@ -79,3 +79,30 @@ ha-card {
 .miniapp-exit:disabled {
   opacity: 0.5;
 }
+
+.panel-actions {
+  display: flex;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.panel-actions button,
+#panelPair button,
+.miniapp-exit {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+#panelPair input { min-height: 44px; }
+
+@media (max-height: 540px) {
+  .miniapp-shell {
+    padding: max(2px, env(safe-area-inset-top)) 4px
+      max(2px, env(safe-area-inset-bottom));
+  }
+  .miniapp-exit { margin-top: 2px; }
+}
+
+@media (min-width: 1000px) {
+  .miniapp-shell { width: min(100%, 1120px); }
+}

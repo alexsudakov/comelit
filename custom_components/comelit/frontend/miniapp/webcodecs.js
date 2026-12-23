@@ -182,7 +182,6 @@
     connectedCallback() {
       document.addEventListener("visibilitychange", this._audioVisibility);
       window.addEventListener("pagehide", this._audioPageHide);
-      window.Telegram?.WebApp?.onEvent?.("deactivated", this._audioPageHide);
       if (!this._rendered) {
         this._render();
       }
@@ -192,7 +191,6 @@
     disconnectedCallback() {
       document.removeEventListener("visibilitychange", this._audioVisibility);
       window.removeEventListener("pagehide", this._audioPageHide);
-      window.Telegram?.WebApp?.offEvent?.("deactivated", this._audioPageHide);
       this._stop("disconnect", false);
     }
 
@@ -313,7 +311,7 @@
       if (!socket || socket !== this._socket || !this._running || !this.isConnected ||
           socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0 ||
           this._presentationBlocked || this._appExitPromise ||
-          document.hidden || window.Telegram?.WebApp?.isActive === false) {
+          document.hidden || this._hass?.comelitHostActive?.() === false) {
         return;
       }
       try {
@@ -350,7 +348,7 @@
     _audioCurrent(socket) {
       return Boolean(socket && socket === this.liveSocket && this._running &&
         this.isConnected && !this._presentationBlocked && !this._hangupAttempted && !document.hidden &&
-        window.Telegram?.WebApp?.isActive !== false);
+        this._hass?.comelitHostActive?.() !== false);
     }
 
     _audioCommand(action, socket = this.liveSocket) {
@@ -826,38 +824,57 @@
             * { box-sizing: border-box; }
             .embedded-shell {
               display: grid;
-              gap: 8px;
+              gap: 4px;
               width: 100%;
               min-width: 0;
             }
             canvas {
               display: block;
               width: 100%;
-              height: auto;
-              min-height: 220px;
+              height: clamp(72px, calc(48vh - 122px), 440px);
+              object-fit: contain;
               background: #000;
               border-radius: 10px;
+            }
+            @media (max-height: 540px) {
+              canvas { height: clamp(72px, 18vh, 92px); }
+              .embedded-actions button { flex: 1 1 0; overflow-wrap: anywhere; }
             }
             .embedded-status {
               min-height: 20px;
               color: var(--secondary-text-color, #4b5563);
               font-size: 0.9rem;
             }
+            .embedded-actions {
+              display: flex;
+              flex-wrap: wrap;
+              gap: 4px;
+            }
+            .embedded-actions button {
+              min-width: 44px;
+              min-height: 44px;
+              font: inherit;
+            }
+            [data-audio-controls]:not([hidden]) { display: contents; }
+            .embedded-actions [role="status"]:not(:empty) { flex: 1 0 100%; order: 1; }
+            .embedded-actions [role="status"]:empty { display: none; }
           </style>
           <div class="embedded-shell">
             <canvas data-canvas width="1280" height="720"></canvas>
             <div class="embedded-status">
               Статус: <b data-status>${this._running ? "подключение" : "ожидание"}</b>
             </div>
-            <div data-audio-controls hidden>
-              <button type="button" data-listen aria-pressed="false">Включить звук</button>
-              <button type="button" data-mic>Включить микрофон</button>
-              <span role="status" data-audio-status></span>
+            <div class="embedded-actions">
+              <div data-audio-controls hidden>
+                <button type="button" data-listen aria-pressed="false">Включить звук</button>
+                <button type="button" data-mic>Включить микрофон</button>
+                <span role="status" data-audio-status></span>
+              </div>
+              <button type="button" data-answer hidden>Ответить</button>
+              <span data-answer-status role="status" hidden></span>
+              <button type="button" data-hangup hidden>Завершить вызов</button>
+              <span data-hangup-status role="status" hidden></span>
             </div>
-            <button type="button" data-answer hidden>Ответить</button>
-            <span data-answer-status role="status" hidden></span>
-            <button type="button" data-hangup hidden>Завершить вызов</button>
-            <span data-hangup-status role="status" hidden></span>
           </div>
         `;
         this.shadowRoot.querySelector("[data-listen]").addEventListener(
@@ -1214,7 +1231,8 @@
         this._micBinding = Number.isInteger(message.binding) ? message.binding : null;
         this._audioTx = this._audioTalk && message.audio_tx === true && this._micBinding !== null;
         if (this._audioAvailable && message.call_phase) this._setCallPhase(message.call_phase);
-        this._hangupAvailable = this._embedded && !this._hass?.comelitMiniApp &&
+        this._hangupAvailable = this._embedded &&
+          (!this._hass?.comelitMiniApp || this._hass.comelitPanel) &&
           this._selectedCamera()?.kind === "intercom_entrance" && message.hangup === true;
         this._syncControls();
         if (message.viewer_activity === true) {

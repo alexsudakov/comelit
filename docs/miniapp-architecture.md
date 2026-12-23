@@ -795,3 +795,14 @@ log stream exposed by the SSH gateway by filtering for:
 COMELIT_MINIAPP_DIAG
 COMELIT_MINIAPP_DIAG_SUMMARY
 ```
+
+## 14. PanelPRO wall-panel host
+
+Telegram и PanelPRO используют общий HTML, host.js, Comelit Card и media endpoints. Adapter отвечает за authenticate, refresh, visibility/resume и close. Параметр `host=panel` выбирает оболочку без Telegram SDK. Права выдаются по cookie с отдельной device identity. HA Card сохраняет собственную аутентификацию HA.
+
+- `POST /api/comelit/miniapp/panel/session` принимает одноразовый код в JSON или обновляет рабочую сессию по HttpOnly credential. Сохранённый verifier привязан к поколению настроек HA.
+- `POST /api/comelit/miniapp/panel/mute` принимает event_id текущего Ring и публикует только `comelit_panel_mute`. Он не меняет HA call state.
+- Общие endpoint проверяют тип и текущие права сессии, сохраняют allowlist и серверное разрешение источников. Marker, origin/fetch metadata, Strict cookies и Door nonce ограничивают запросы из браузера. HA WebCodecs маршрут сохраняет проверку signed URL и разрешений пользователя.
+- Компоновку меняют CSS размеры контейнера и viewport. Смена компоновки не монтирует viewer заново. Ring автоматизации остаются в HA, а возврат и рингтон используют Fully Kiosk.
+
+Сопряжение, перечень production-проверок и пример HA REST описаны в [настройке PanelPRO](panelpro-setup.md).

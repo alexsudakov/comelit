@@ -484,6 +484,7 @@ class ComelitCard extends HTMLElement {
         :host {
           display: block;
           --comelit-gap: 12px;
+          container-type: inline-size;
         }
 
         ha-card {
@@ -587,6 +588,7 @@ class ComelitCard extends HTMLElement {
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
           gap: var(--comelit-gap);
+          grid-area: doors;
         }
 
         .intercom-panel {
@@ -607,6 +609,7 @@ class ComelitCard extends HTMLElement {
         }
 
         .call-banner {
+          grid-area: status;
           display: flex;
           justify-content: space-between;
           gap: 12px;
@@ -687,6 +690,7 @@ class ComelitCard extends HTMLElement {
         }
 
         .intercom-viewer-block {
+          grid-area: viewer;
           margin-top: 12px;
         }
 
@@ -707,6 +711,7 @@ class ComelitCard extends HTMLElement {
         }
 
         .action-message {
+          grid-area: feedback;
           margin-top: 12px;
           padding: 12px;
           border-radius: 10px;
@@ -719,6 +724,7 @@ class ComelitCard extends HTMLElement {
         }
 
         .runtime-status {
+          grid-area: runtime;
           margin-top: 12px;
         }
 
@@ -731,6 +737,38 @@ class ComelitCard extends HTMLElement {
           margin-top: 6px;
           color: var(--secondary-text-color);
           font-size: 0.9rem;
+        }
+        .tab, .panel-select, .door-action, .secondary-action {
+          min-height: 44px;
+          min-width: 44px;
+        }
+
+        [data-tab-panel="intercom"]:not([hidden]) {
+          display: grid;
+          grid-template-areas: "status" "viewer" "doors" "feedback" "runtime";
+          min-width: 0;
+        }
+
+        @container (min-width: 710px) {
+          [data-tab-panel="intercom"]:not([hidden]) {
+            grid-template-columns: minmax(0, 3fr) minmax(220px, 2fr);
+            grid-template-areas: "status status" "viewer doors" "feedback feedback" "runtime runtime";
+            column-gap: 12px;
+            align-items: start;
+          }
+        }
+
+        @media (max-height: 540px) {
+          .tabs, .content { padding: 3px; }
+          .call-banner { margin: 0 0 3px; padding: 3px 6px; gap: 4px; }
+          .intercom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+          .intercom-panel { padding: 3px; }
+          .door-action { margin-top: 0; padding: 3px; }
+          .panel-select { gap: 4px; }
+          .intercom-viewer-block, .runtime-status { margin-top: 0; }
+          .viewer-toolbar { gap: 4px; margin-bottom: 3px; }
+          #intercom-viewer { min-height: 0; }
+          .action-message { margin-top: 3px; padding: 3px 6px; }
         }
       </style>
 
@@ -1276,7 +1314,7 @@ class ComelitCard extends HTMLElement {
       this._activeTab === "intercom" &&
       this._selectedIntercomPanel === "entrance" &&
       !document.hidden &&
-      (!this._hass?.comelitMiniApp || window.Telegram?.WebApp?.isActive !== false) &&
+      this._hass?.comelitHostActive?.() !== false &&
       !this._intercomChannelBusy(model);
   }
 
@@ -1558,7 +1596,7 @@ class ComelitCard extends HTMLElement {
 
   async _resumeEntrance() {
     if (document.hidden || this._entranceResuming ||
-        (this._hass?.comelitMiniApp && window.Telegram?.WebApp?.isActive === false) ||
+        this._hass?.comelitHostActive?.() === false ||
         (!this._entranceBlocked && !this._entranceNeedsRefresh)) return;
     this._entranceResuming = true;
     const generation = this._entranceResumeGeneration;

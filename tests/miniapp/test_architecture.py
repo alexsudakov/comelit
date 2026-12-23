@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -132,6 +133,7 @@ def test_surveillance_video_is_bounded_to_mobile_viewport():
     host = _read("custom_components/comelit/frontend/miniapp/host.js")
 
     assert "miniapp-video-shell.surveillance" in host
+    assert "height: clamp(180px, 34vh, 320px)" in host
     assert "height: clamp(180px, 34dvh, 320px)" in host
     assert "object-fit: contain" in host
     assert 'this.attachShadow({mode: "open"})' in host
@@ -350,3 +352,85 @@ def test_webcodecs_client_close_watcher_is_shared_by_entrance_and_ordinary():
         "source_task = self.controller.hass.async_create_task(produce_units())"
     )
     assert watcher_pos < entrance_pos < ordinary_pos < source_task_pos
+
+
+def test_panel_uses_shared_viewer_and_dimension_based_layout():
+    host = _read("custom_components/comelit/frontend/miniapp/host.js")
+    card = _read("custom_components/comelit/frontend/comelit-card.js")
+    player = _read("custom_components/comelit/frontend/miniapp/webcodecs.js")
+    html = _read("custom_components/comelit/miniapp/index.html")
+    views = _read("custom_components/comelit/miniapp/views.py")
+    assert "__COMELIT_TELEGRAM_SDK__" in html
+    assert '"" if panel else' in views
+    assert "const hostAdapter = panelMode ?" in host
+    assert "container-type: inline-size" in card
+    assert '@container (min-width: 710px)' in card
+    assert '@media (max-height: 540px)' in card
+    assert "repeat(2, minmax(0, 1fr))" in card
+    assert "min-height: 44px" in card and "min-height: 44px" in player
+    assert "object-fit: contain" in player
+    assert "clamp(72px, 18vh, 92px)" in player
+    assert "ResizeObserver" not in host + card
+
+
+def test_panel_viewport_matrix_selects_layout_by_available_space():
+    card = _read("custom_components/comelit/frontend/comelit-card.js")
+    styles = _read("custom_components/comelit/frontend/miniapp/styles.css")
+    wide = int(re.search(r"@container \(min-width: (\d+)px\)", card)[1])
+    compact = int(re.search(r"@media \(max-height: (\d+)px\)", card)[1])
+    shell_limits = [int(value) for value in re.findall(r"width: min\(100%, (\d+)px\)", styles)]
+    shell_breakpoint = int(re.search(r"@media \(min-width: (\d+)px\)", styles)[1])
+    for width, height, expected in [
+        (320, 568, "stack"), (360, 800, "stack"), (390, 844, "stack"),
+        (480, 480, "compact stack"), (480, 479, "compact stack"),
+        (480, 431, "compact stack"), (480, 432, "compact stack"),
+        (800, 480, "compact columns"), (768, 1024, "columns"),
+        (1024, 768, "columns"), (1920, 1080, "columns"),
+    ]:
+        card_width = min(width, shell_limits[width >= shell_breakpoint])
+        card_width -= 8 if height <= compact else 20
+        layout = "columns" if card_width >= wide else "stack"
+        assert ("compact " if height <= compact else "") + layout == expected
+    assert 320 < wide  # A narrow HA Card remains stacked on a wide viewport.
+
+
+def test_panel_ring_package_uses_authoritative_call_and_bounded_fully_commands():
+    package = _read("examples/home-assistant/packages/comelit_panelpro.yaml")
+    setup = _read("docs/panelpro-setup.md")
+    assert "event_type: comelit_ring" in package
+    assert "event_type: comelit_panel_mute" in package
+    assert "entity_id: sensor.comelit_call_state" in package
+    assert "trigger.event.data.get('synthetic') != true" in package
+    assert "states('input_text.comelit_panel_last_ring') != event_id" in package
+    assert "as_timestamp(trigger.event.time_fired) < 15" in package
+    assert package.count("action: rest_command.comelit_panel_load") == 1
+    assert "page != panel_page and not page.startswith(panel_page" in package
+    assert "to: [in_call, ending, error, idle]" in package
+    assert "trigger.to_state.state == 'idle'" in package
+    launch, terminal = package.split("{% set current = state_attr", 1)
+    assert launch.index("entity_id: input_text.comelit_panel_last_ring", launch.index("sequence:")) < (
+        launch.index("action: rest_command.comelit_panel_play")
+    )
+    assert launch.index("action: rest_command.comelit_panel_load") < (
+        launch.index("action: rest_command.comelit_panel_foreground")
+    )
+    assert launch.index("action: rest_command.comelit_panel_foreground") < (
+        launch.index("(foreground | default({})).get('status') == 200")
+    ) < launch.index("body.get('status') == 'OK'", launch.index("response_variable: foreground")) < (
+        launch.index("entity_id: input_text.comelit_panel_shown_ring")
+    )
+    assert "states('input_text.comelit_panel_last_ring') == event_id" in terminal
+    assert terminal.index("action: rest_command.comelit_panel_silence") < (
+        terminal.index("states('input_text.comelit_panel_shown_ring') == event_id")
+    ) < terminal.index('value: ""')
+    readback = terminal.split("response_variable: returning_device", 1)[1]
+    assert "(returning_device | default({})).get('status') == 200" in readback
+    assert "page == panel_page or page.startswith(panel_page ~ '&')" in readback
+    assert "is_state('sensor.comelit_call_state', 'idle')" in readback
+    assert "state_attr('sensor.comelit_call_state', 'event_id') == none" in readback
+    assert "last_changed == trigger.to_state.last_changed" in readback
+    assert "action: rest_command.comelit_panel_home" in readback
+    assert "loop=false" in setup
+    assert "&password=" not in setup + package
+    for action in ("button.press", "comelit.open_door", "camera.play_stream"):
+        assert action not in package
