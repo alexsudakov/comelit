@@ -15,6 +15,9 @@ on:
       - "custom_components/comelit/strings.json"
       - "custom_components/comelit/translations/en.json"
       - "tests/miniapp/**"
+      - "package.json"
+      - "package-lock.json"
+      - ".dev/verify-image/**"
       - "docs/miniapp-architecture.md"
       - "README.md"
       - ".github/workflows/miniapp.yml"
@@ -53,7 +56,7 @@ jobs:
           relevant=false
           while IFS= read -r path; do
             case "$path" in
-              custom_components/comelit/miniapp/*|custom_components/comelit/frontend/miniapp/*|custom_components/comelit/frontend/comelit-card.js|custom_components/comelit/__init__.py|custom_components/comelit/config_flow.py|custom_components/comelit/const.py|custom_components/comelit/strings.json|custom_components/comelit/translations/en.json|tests/miniapp/*|docs/miniapp-architecture.md|README.md|.github/workflows/miniapp.yml)
+              custom_components/comelit/miniapp/*|custom_components/comelit/frontend/miniapp/*|custom_components/comelit/frontend/comelit-card.js|custom_components/comelit/__init__.py|custom_components/comelit/config_flow.py|custom_components/comelit/const.py|custom_components/comelit/strings.json|custom_components/comelit/translations/en.json|tests/miniapp/*|package.json|package-lock.json|.dev/verify-image/*|docs/miniapp-architecture.md|README.md|.github/workflows/miniapp.yml)
                 relevant=true
                 break
                 ;;
@@ -99,19 +102,23 @@ jobs:
         if: steps.scope.outputs.relevant == 'true'
         run: node --check custom_components/comelit/frontend/comelit-card.js
 
-      - name: Install browser regression dependencies
+      - name: Verify browser runner failure propagation
         if: steps.scope.outputs.relevant == 'true'
+        run: node --test tests/miniapp/browser-runner.test.cjs
+
+      - name: Install locked browser regression dependencies
+        if: steps.scope.outputs.relevant == 'true'
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/comelit-playwright
         run: |
-          npm install --no-save playwright@1.62.1
-          npx playwright install --with-deps chromium
+          npm ci --include=dev --ignore-scripts --no-audit --no-fund
+          node node_modules/playwright/cli.js install --with-deps chromium
 
-      - name: Verify viewer layout and stalled ICE fallback
+      - name: Verify viewer and WebCodecs browser regressions
         if: steps.scope.outputs.relevant == 'true'
-        run: node tests/miniapp/viewer.browser.cjs
-
-      - name: Verify WebCodecs mock canary
-        if: steps.scope.outputs.relevant == 'true'
-        run: node tests/miniapp/webcodecs.browser.cjs
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/comelit-playwright
+        run: node tests/miniapp/run-browser-tests.cjs
 
       - name: Assert standalone gateway is gone
         if: steps.scope.outputs.relevant == 'true'

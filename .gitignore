@@ -14,3 +14,7 @@ secrets*
 
 *.key
 *.pem
+
+# Local browser test dependencies and Chromium cache (never committed).
+node_modules/
+.cache/ms-playwright/
