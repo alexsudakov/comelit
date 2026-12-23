@@ -54,17 +54,28 @@
   "options": {
     "step": {
       "init": {
-        "title": "Telegram Mini App",
-        "description": "Expose the existing Comelit card as a Telegram Mini App directly from Home Assistant. Telegram initData is verified with Telegram's public Ed25519 key; no bot token or Home Assistant access token is required.",
+        "title": "Comelit Mini App",
+        "description": "Configure Telegram access, PanelPRO access, and the shared camera selection. Telegram initData is verified with Telegram's public Ed25519 key; no bot token or Home Assistant access token is required.",
         "data": {
+          "panel_enabled": "Enable PanelPRO wall panel",
+          "panel_pair": "Show a one-time pairing code",
+          "panel_revoke": "Revoke PanelPRO access",
           "miniapp_enabled": "Enable Telegram Mini App",
           "miniapp_bot_id": "Telegram bot ID",
           "miniapp_allowed_user_ids": "Allowed Telegram user IDs (comma-separated)",
           "miniapp_surveillance_label": "Home Assistant camera label (ID or name)"
         }
+      },
+      "panel_code": {
+        "title": "Pair PanelPRO",
+        "description": "Enter {code} on the panel within five minutes. Save any other settings separately."
       }
     },
+    "abort": {
+      "panel_code_closed": "Pairing code closed."
+    },
     "error": {
+      "panel_enable_first": "Save PanelPRO as enabled before requesting a code. Save revocation separately.",
       "invalid_miniapp_config": "When Mini App is enabled, enter a positive bot ID and at least one positive Telegram user ID."
     }
   }

@@ -1,0 +1,175 @@
+# Optional package. See docs/panelpro-setup.md for the matching HA secrets.
+input_text:
+  comelit_panel_last_ring:
+    name: Comelit PanelPRO last Ring
+    max: 64
+  comelit_panel_shown_ring:
+    name: Comelit PanelPRO shown Ring
+    max: 64
+    initial: ""
+
+rest_command:
+  comelit_panel_wake:
+    <<: &fully_request
+      headers: !secret comelit_panel_auth_headers
+      timeout: 3
+    url: !secret comelit_panel_wake_url
+  comelit_panel_inspect:
+    <<: *fully_request
+    url: !secret comelit_panel_inspect_url
+  comelit_panel_load:
+    <<: *fully_request
+    url: !secret comelit_panel_load_url
+  comelit_panel_foreground:
+    <<: *fully_request
+    url: !secret comelit_panel_foreground_url
+  comelit_panel_home:
+    <<: *fully_request
+    url: !secret comelit_panel_home_url
+  comelit_panel_play:
+    <<: *fully_request
+    url: !secret comelit_panel_play_url
+  comelit_panel_silence:
+    <<: *fully_request
+    url: !secret comelit_panel_silence_url
+
+automation:
+  - id: comelit_panelpro_ring_lifecycle
+    alias: Comelit PanelPRO Ring lifecycle
+    mode: queued
+    triggers:
+      - trigger: event
+        event_type: comelit_ring
+        id: ring
+      - trigger: state
+        entity_id: sensor.comelit_call_state
+        to: [in_call, idle]
+        id: state
+      - trigger: event
+        event_type: comelit_panel_mute
+        id: mute
+    actions:
+      - variables:
+          panel_page: !secret comelit_panel_page
+          event_id: >-
+            {{ trigger.event.data.get('event_id', '') if trigger.id in ['ring', 'mute']
+               else (trigger.from_state.attributes.get('event_id') if trigger.from_state else '') }}
+      - condition: template
+        value_template: "{{ event_id is string and event_id | length in range(1, 65) }}"
+      - choose:
+          - conditions:
+              - condition: trigger
+                id: ring
+              - condition: template
+                value_template: >-
+                  {{ trigger.event.data.get('synthetic') != true
+                     and 0 <= as_timestamp(now()) - as_timestamp(trigger.event.time_fired) < 15
+                     and is_state('sensor.comelit_call_state', 'ringing')
+                     and state_attr('sensor.comelit_call_state', 'event_id') == event_id
+                     and states('input_text.comelit_panel_last_ring') != event_id }}
+            sequence:
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.comelit_panel_last_ring
+                data:
+                  value: "{{ event_id }}"
+              - condition: template
+                value_template: >-
+                  {{ is_state('sensor.comelit_call_state', 'ringing')
+                     and state_attr('sensor.comelit_call_state', 'event_id') == event_id }}
+              # Use a non-looping local sound so no failure to deliver stop
+              # (or HA restart) can leave a continuous ringtone.
+              - action: rest_command.comelit_panel_play
+                continue_on_error: true
+              - action: rest_command.comelit_panel_wake
+                continue_on_error: true
+              - action: rest_command.comelit_panel_inspect
+                response_variable: device
+                continue_on_error: true
+              - variables:
+                  page: >-
+                    {% set content = (device | default({})).get('content') %}
+                    {% set body = content | from_json({}) if content is string else content %}
+                    {{ body.get('currentPage') if body is mapping else none }}
+              - condition: template
+                value_template: >-
+                  {{ (device | default({})).get('status') == 200 and page is string
+                     and is_state('sensor.comelit_call_state', 'ringing')
+                     and state_attr('sensor.comelit_call_state', 'event_id') == event_id
+                     and 0 <= as_timestamp(now()) - as_timestamp(trigger.event.time_fired) < 15 }}
+              - if:
+                  - condition: template
+                    value_template: >-
+                      {{ page != panel_page and not page.startswith(panel_page ~ '&') }}
+                then:
+                  - action: rest_command.comelit_panel_load
+                    response_variable: loaded
+                    continue_on_error: true
+                  - condition: template
+                    value_template: >-
+                      {% set content = (loaded | default({})).get('content') %}
+                      {% set body = content | from_json({}) if content is string else content %}
+                      {{ (loaded | default({})).get('status') == 200
+                         and body is mapping and body.get('status') == 'OK' }}
+              - condition: template
+                value_template: >-
+                  {{ is_state('sensor.comelit_call_state', 'ringing')
+                     and state_attr('sensor.comelit_call_state', 'event_id') == event_id
+                     and 0 <= as_timestamp(now()) - as_timestamp(trigger.event.time_fired) < 15 }}
+              - action: rest_command.comelit_panel_foreground
+                response_variable: foreground
+                continue_on_error: true
+              - condition: template
+                value_template: >-
+                  {% set content = (foreground | default({})).get('content') %}
+                  {% set body = content | from_json({}) if content is string else content %}
+                  {{ (foreground | default({})).get('status') == 200
+                     and body is mapping and body.get('status') == 'OK' }}
+              # Either URL can have been shown by this Ring. Keep this
+              # separate from deduplication, which also covers failed attempts.
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.comelit_panel_shown_ring
+                data:
+                  value: "{{ event_id }}"
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {% set current = state_attr('sensor.comelit_call_state', 'event_id') %}
+                  {{ states('input_text.comelit_panel_last_ring') == event_id
+                     and ((trigger.id == 'mute' and current == event_id
+                           and is_state('sensor.comelit_call_state', 'ringing'))
+                          or (trigger.id == 'state' and trigger.to_state
+                              and (current == event_id
+                                   or (current == none and is_state('sensor.comelit_call_state', 'idle')
+                                       and trigger.to_state.state == 'idle'
+                                       and states.sensor.comelit_call_state.last_changed
+                                           == trigger.to_state.last_changed)))) }}
+            sequence:
+              - action: rest_command.comelit_panel_silence
+                continue_on_error: true
+              - condition: template
+                value_template: >-
+                  {{ trigger.id == 'state' and trigger.to_state.state == 'idle'
+                     and states('input_text.comelit_panel_shown_ring') == event_id }}
+              # Consume the confirmed show once, including on REST failure.
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.comelit_panel_shown_ring
+                data:
+                  value: ""
+              - action: rest_command.comelit_panel_inspect
+                response_variable: returning_device
+                continue_on_error: true
+              - condition: template
+                value_template: >-
+                  {% set content = (returning_device | default({})).get('content') %}
+                  {% set body = content | from_json({}) if content is string else content %}
+                  {% set page = body.get('currentPage') if body is mapping else none %}
+                  {{ (returning_device | default({})).get('status') == 200
+                     and page is string and (page == panel_page or page.startswith(panel_page ~ '&'))
+                     and is_state('sensor.comelit_call_state', 'idle')
+                     and state_attr('sensor.comelit_call_state', 'event_id') == none
+                     and states.sensor.comelit_call_state.last_changed == trigger.to_state.last_changed }}
+              - action: rest_command.comelit_panel_home
+                continue_on_error: true

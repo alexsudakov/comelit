@@ -84,10 +84,11 @@
       overflow: hidden; contain: layout paint size; background: #000;
     }
     .miniapp-video-shell.surveillance .miniapp-video-stage {
+      height: clamp(180px, 34vh, 320px);
       height: clamp(180px, 34dvh, 320px);
     }
     .miniapp-video-shell.intercom .miniapp-video-stage {
-      height: clamp(220px, 52dvh, 520px);
+      height: clamp(90px, 38vh, 520px);
     }
     .miniapp-video {
       position: absolute; inset: 0; display: block;
@@ -1322,7 +1323,7 @@
       }
 
       this._showPlaybackError(
-        "Этот Telegram WebView не поддерживает HLS или MediaSource.",
+        "Этот браузер не поддерживает HLS или MediaSource.",
       );
     }
 
@@ -1754,29 +1755,161 @@
     startupStatus.textContent = "Ошибка";
   }
 
-  async function authenticate() {
-    if (!telegram) {
-      throw new Error("Mini App должен быть открыт внутри Telegram.");
+  const panelMode = document.documentElement.dataset.host === "panel";
+  const panelPair = document.getElementById("panelPair");
+  const panelExit = document.getElementById("panelExit");
+  const panelMute = document.getElementById("panelMute");
+  const panelMuteStatus = document.getElementById("panelMuteStatus");
+  let sessionRefresh = null;
+  let panelStarted = false;
+  let panelStarting = false;
+  // Reads and action results from before a local exit belong to the old UI.
+  let panelGeneration = 0;
+
+  async function postSession(path, data) {
+    const request = new AbortController();
+    const timeout = setTimeout(() => request.abort(), STATE_READ_TIMEOUT_MS);
+    try {
+      return await fetchJson("/api/comelit/miniapp/" + path, {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-Comelit-MiniApp-Request": "1"},
+        body: JSON.stringify(data),
+        signal: request.signal,
+      });
+    } finally {
+      clearTimeout(timeout);
     }
-
-    telegram.ready();
-    telegram.expand();
-
-    if (!telegram.initData) {
-      throw new Error("Telegram не передал initData.");
-    }
-
-    await fetchJson("/api/comelit/miniapp/session", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({init_data: telegram.initData}),
-    });
   }
 
-  async function refreshBootstrap() {
-    bootstrap = await fetchJson("/api/comelit/miniapp/bootstrap");
-    actionNonce = bootstrap.action_nonce;
-    return bootstrap;
+  function requirePairing() {
+    setFatal("Доступ панели завершён. Получите новый код сопряжения в настройках Comelit в Home Assistant.");
+    ++panelGeneration;
+    ++stateReadGeneration;
+    panelStarting = false;
+    sessionRefresh = null;
+    refreshInFlight = 0;
+    actionNonce = null;
+    bootstrap = null;
+    hass = null;
+    // Disconnect all viewers, including the surveillance fallback.
+    card.remove();
+    card.hass = null;
+    panelStarted = false;
+    panelPair.hidden = false;
+    panelMute.hidden = true;
+    panelMuteStatus.textContent = "";
+    delete panelMute.dataset.event;
+  }
+
+  const hostAdapter = panelMode ? {
+    authenticate: (data = {}) => postSession("panel/session", data),
+    async refresh() {
+      if (!sessionRefresh) {
+        const generation = panelGeneration;
+        sessionRefresh = (async () => {
+          try {
+            await this.authenticate();
+          } catch (error) {
+            if (error.status === 403 && generation === panelGeneration) requirePairing();
+            throw error;
+          }
+          if (generation === panelGeneration) return refreshBootstrap(generation);
+        })().finally(() => {
+          if (generation === panelGeneration) sessionRefresh = null;
+        });
+      }
+      return sessionRefresh;
+    },
+    isActive: () => !document.hidden,
+    visibility(resume) {
+      const restore = () => {
+        if (!document.hidden && !panelStarted && panelPair.hidden) startPanel();
+      };
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) return;
+        if (panelStarted) resume();
+        else restore();
+      });
+      // Fully can foreground a retained WebView without loading its URL.
+      window.addEventListener("focus", restore);
+      window.addEventListener("pageshow", (event) => {
+        if (event.persisted) restore();
+      });
+    },
+    close() {
+      // Fully handles the Android intent locally. The exit text remains
+      // available if this WebView requires the Android Back/Home gesture.
+      location.href = "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end";
+    },
+  } : {
+    async authenticate() {
+      if (!telegram) throw new Error("Mini App должен быть открыт внутри Telegram.");
+      telegram.ready();
+      telegram.expand();
+      if (!telegram.initData) throw new Error("Telegram не передал initData.");
+      await postSession("session", {init_data: telegram.initData});
+    },
+    refresh() {
+      setFatal("Сессия Mini App завершена. Закройте окно и откройте «Домофон» снова.");
+    },
+    isActive: () => telegram?.isActive !== false,
+    visibility() {
+      telegram.onEvent?.("deactivated", () => card._onEntrancePageHide());
+      telegram.onEvent?.("activated", () => card._onEntrancePageShow());
+    },
+    close() { telegram.close(); },
+  };
+
+  function closePanel() {
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+    exitAttempted = true;
+    ++panelGeneration;
+    ++stateReadGeneration;
+    panelStarted = false;
+    panelStarting = false;
+    sessionRefresh = null;
+    refreshInFlight = 0;
+    actionNonce = null;
+    bootstrap = null;
+    hass = null;
+    card.remove();
+    if (customElements.get("comelit-card")) card.hass = null;
+    panelPair.hidden = true;
+    panelMute.hidden = true;
+    panelMuteStatus.textContent = "";
+    startupStatus.classList.remove("ready");
+    startupStatus.textContent = "Для возврата в HomeHabit используйте Android «Назад» или «Домой».";
+    hostAdapter.close();
+  }
+
+  function panelCall(states = hass?.states) {
+    const id = bootstrap?.entity_registry.find((entry) =>
+      entry.platform === "comelit" && entry.unique_id === "comelit_call_state")?.entity_id;
+    return states?.[id];
+  }
+
+  async function readBootstrap() {
+    const url = "/api/comelit/miniapp/bootstrap";
+    if (!panelMode) return fetchJson(url);
+    const request = new AbortController();
+    const timeout = setTimeout(() => request.abort(), STATE_READ_TIMEOUT_MS);
+    try {
+      return await fetchJson(url, {signal: request.signal});
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function refreshBootstrap(generation) {
+    const result = await readBootstrap();
+    if (generation === panelGeneration && !exitAttempted) {
+      bootstrap = result;
+      actionNonce = result.action_nonce;
+    }
+    return result;
   }
 
   function doorForEntity(entityId) {
@@ -1798,6 +1931,8 @@
     return {
       states: bootstrap.states || {},
       comelitMiniApp: true,
+      comelitPanel: panelMode,
+      comelitHostActive: hostAdapter.isActive,
       comelitStateFresh: true,
       refreshComelitState: () => refreshState({fresh: true}),
       callWS: async (message) => {
@@ -1820,6 +1955,7 @@
         }
 
         const usedNonce = actionNonce;
+        const generation = panelGeneration;
         actionNonce = null;
         try {
           const result = await fetchJson(
@@ -1832,18 +1968,22 @@
               },
             },
           );
-          actionNonce = result.action_nonce;
-          await refreshState();
+          if (generation === panelGeneration) {
+            actionNonce = result.action_nonce;
+            await refreshState();
+          }
           return result;
         } catch (error) {
           // Never retry the Door action. Only refresh state and obtain a new
           // nonce for a later, explicit user click.
-          try {
-            const generation = ++stateReadGeneration;
-            await refreshBootstrap();
-            if (generation === stateReadGeneration) applyState(bootstrap);
-          } catch (_) {
-            // Preserve the original action error.
+          if (generation === panelGeneration) {
+            try {
+              const read = ++stateReadGeneration;
+              await refreshBootstrap(generation);
+              if (read === stateReadGeneration) applyState(bootstrap);
+            } catch (_) {
+              // Preserve the original action error.
+            }
           }
           throw error;
         }
@@ -1857,20 +1997,43 @@
       hass.states = result.states || {};
       hass.comelitStateFresh = true;
       card.hass = hass;
+      if (panelMode) {
+        const call = panelCall();
+        const eventId = call?.attributes?.event_id || "";
+        panelMute.hidden = call?.state !== "ringing";
+        if (panelMute.hidden || panelMute.dataset.event !== eventId) {
+          panelMuteStatus.textContent = "";
+        }
+        if (panelMute.dataset.event !== eventId) {
+          panelMute.dataset.event = eventId;
+          panelMute.disabled = false;
+          panelMute.textContent = "Выключить звонок";
+        }
+      }
       startupStatus.classList.add("ready");
     }
   }
 
   async function refreshState({fresh = false} = {}) {
     if (!fresh && refreshInFlight) return;
+    if (exitInFlight || exitAttempted) return;
     const generation = ++stateReadGeneration;
     refreshInFlight = generation;
     const request = new AbortController();
     const timeout = setTimeout(() => request.abort(), STATE_READ_TIMEOUT_MS);
     try {
-      const result = await fetchJson("/api/comelit/miniapp/state", {
-        signal: request.signal,
-      });
+      let result;
+      try {
+        result = await fetchJson("/api/comelit/miniapp/state", {signal: request.signal});
+      } catch (error) {
+        if (!panelMode || error.status !== 403 || generation !== stateReadGeneration ||
+            exitAttempted) throw error;
+        if (hass) {
+          hass.comelitStateFresh = false;
+          card.hass = hass;
+        }
+        result = await hostAdapter.refresh();
+      }
       if (generation !== stateReadGeneration || exitInFlight || exitAttempted) return;
       applyState(result);
       return result.states;
@@ -1894,9 +2057,7 @@
     refreshTimer = setInterval(() => {
       refreshState().catch((error) => {
         if (error?.status === 403) {
-          setFatal(
-            "Сессия Mini App завершена. Закройте окно и откройте «Домофон» снова.",
-          );
+          if (!panelMode) hostAdapter.refresh();
           return;
         }
         startupStatus.classList.remove("ready");
@@ -1910,7 +2071,7 @@
     if (exitInFlight) return;
     if (exitAttempted) {
       card?.endEntranceViewing?.();
-      telegram.close();
+      hostAdapter.close();
       return;
     }
     exitInFlight = true;
@@ -1926,7 +2087,7 @@
       const result = card?.requestMiniAppExit?.();
       if (result === null || await result === true) {
         card?.endEntranceViewing?.();
-        telegram.close();
+        hostAdapter.close();
         return;
       }
     } catch (_) {
@@ -1948,11 +2109,21 @@
 
   exitButton?.addEventListener("click", closeMiniApp);
 
-  async function start() {
-    await authenticate();
-    await refreshBootstrap();
+  async function start(data) {
+    const generation = panelGeneration;
+    await hostAdapter.authenticate(data);
+    if (generation !== panelGeneration) return;
+    const result = await readBootstrap();
+    if (generation !== panelGeneration) return;
+    // Dependent elements (for example the attached fallback viewer) resolve
+    // the authorized bootstrap without waiting for the card custom element.
+    // Publish it as soon as the read succeeds, then re-check generation after
+    // awaiting the card definition before mutating the DOM.
+    bootstrap = result;
+    actionNonce = result.action_nonce;
 
     await customElements.whenDefined("comelit-card");
+    if (generation !== panelGeneration) return;
     card.setConfig({
       default_tab: "intercom",
       webcodecs: {
@@ -1965,17 +2136,82 @@
     });
 
     hass = buildHassAdapter();
-    card.hass = hass;
+    if (panelMode) {
+      exitAttempted = false;
+      panelStarted = true;
+      panelPair.hidden = true;
+      fatalError.hidden = true;
+      if (!card.isConnected) startupStatus.after(card);
+    }
+    applyState(bootstrap);
 
     startupStatus.textContent = "Подключено";
     startupStatus.classList.add("ready");
     if (exitButton && typeof telegram?.close === "function") exitButton.hidden = false;
-    telegram.onEvent?.("deactivated", () => card._onEntrancePageHide());
-    telegram.onEvent?.("activated", () => card._onEntrancePageShow());
     scheduleRefresh();
   }
 
-  start().catch((error) => {
-    setFatal(error?.message || "Не удалось запустить Comelit Mini App");
-  });
+  async function startPanel(data) {
+    if (panelStarting) return;
+    panelStarting = true;
+    const generation = panelGeneration;
+    try {
+      await start(data);
+    } catch (error) {
+      if (generation !== panelGeneration) return;
+      if (data) {
+        setFatal(error.status === 403
+          ? "Код не принят. Проверьте код или получите новый в Home Assistant."
+          : "Не удалось выполнить сопряжение.");
+      } else if (error.status === 403) {
+        exitAttempted = false;
+        requirePairing();
+      } else {
+        setFatal(error?.message || "Не удалось запустить Comelit Mini App");
+      }
+    } finally {
+      if (generation === panelGeneration) panelStarting = false;
+    }
+  }
+
+  if (panelMode) {
+    panelExit.hidden = false;
+    panelExit.addEventListener("click", closePanel);
+    panelPair.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const code = panelPair.elements.code.value;
+      panelPair.reset();
+      const button = panelPair.querySelector("button");
+      button.disabled = true;
+      try {
+        await startPanel({code});
+      } finally {
+        button.disabled = false;
+      }
+    });
+    panelMute.addEventListener("click", async () => {
+      const eventId = panelCall()?.attributes?.event_id;
+      if (!eventId || panelMute.disabled) return;
+      const generation = panelGeneration;
+      panelMute.disabled = true;
+      panelMuteStatus.textContent = "";
+      try {
+        await postSession("panel/mute", {event_id: eventId});
+        if (generation === panelGeneration && panelMute.dataset.event === eventId) {
+          panelMute.textContent = "Остановка запрошена";
+        }
+      } catch (_) {
+        if (generation !== panelGeneration || panelMute.dataset.event !== eventId ||
+            panelMute.hidden) return;
+        panelMute.disabled = false;
+        panelMuteStatus.textContent = "Остановка звонка не подтверждена.";
+      }
+    });
+    hostAdapter.visibility(() => refreshState().catch(() => {}));
+    startPanel();
+  } else {
+    start().then(() => hostAdapter.visibility()).catch((error) => {
+      if (!exitAttempted) setFatal(error?.message || "Не удалось запустить Comelit Mini App");
+    });
+  }
 })();

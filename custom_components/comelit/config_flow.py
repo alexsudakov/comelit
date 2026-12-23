@@ -13,6 +13,9 @@ from .const import (
     CONF_MINIAPP_ALLOWED_USER_IDS,
     CONF_MINIAPP_BOT_ID,
     CONF_MINIAPP_ENABLED,
+    CONF_PANEL_ENABLED,
+    CONF_PANEL_GENERATION,
+    DATA_MINIAPP,
     CONF_MINIAPP_SURVEILLANCE_LABEL,
     CONF_OAUTH_ACCESS_TOKEN,
     CONF_OAUTH_EXPIRES_AT,
@@ -221,6 +224,7 @@ class ComelitOptionsFlow(config_entries.OptionsFlow):
         current = self.config_entry.options
 
         if user_input is not None:
+            panel_enabled = bool(user_input.get(CONF_PANEL_ENABLED, False))
             enabled = bool(user_input.get(CONF_MINIAPP_ENABLED, False))
             try:
                 if enabled:
@@ -239,18 +243,37 @@ class ComelitOptionsFlow(config_entries.OptionsFlow):
             except (TypeError, ValueError):
                 errors["base"] = "invalid_miniapp_config"
             else:
-                return self.async_create_entry(
-                    title="",
-                    data={
-                        CONF_MINIAPP_ENABLED: enabled,
-                        CONF_MINIAPP_BOT_ID: bot_id,
-                        CONF_MINIAPP_ALLOWED_USER_IDS: allowed_users,
-                        CONF_MINIAPP_SURVEILLANCE_LABEL: surveillance_label,
-                    },
-                )
+                generation = current.get(CONF_PANEL_GENERATION, 0)
+                if (not panel_enabled and current.get(CONF_PANEL_ENABLED)
+                        or user_input.get("panel_revoke")):
+                    generation += 1
+                options = {
+                    CONF_PANEL_ENABLED: panel_enabled,
+                    CONF_PANEL_GENERATION: generation,
+                    CONF_MINIAPP_ENABLED: enabled,
+                    CONF_MINIAPP_BOT_ID: bot_id,
+                    CONF_MINIAPP_ALLOWED_USER_IDS: allowed_users,
+                    CONF_MINIAPP_SURVEILLANCE_LABEL: surveillance_label,
+                }
+                if panel_enabled and user_input.get("panel_pair"):
+                    controller = self.hass.data.get(DOMAIN, {}).get(DATA_MINIAPP)
+                    scope = f"{self.config_entry.entry_id}:{generation}"
+                    if controller is None or controller.panel_scope != scope:
+                        errors["base"] = "panel_enable_first"
+                    else:
+                        self._panel_code = controller.panel.issue(scope)
+                        return await self.async_step_panel_code()
+                else:
+                    return self.async_create_entry(title="", data=options)
 
         schema = vol.Schema(
             {
+                vol.Optional(
+                    CONF_PANEL_ENABLED,
+                    default=bool(current.get(CONF_PANEL_ENABLED, False)),
+                ): bool,
+                vol.Optional("panel_pair", default=False): bool,
+                vol.Optional("panel_revoke", default=False): bool,
                 vol.Optional(
                     CONF_MINIAPP_ENABLED,
                     default=bool(current.get(CONF_MINIAPP_ENABLED, False)),
@@ -273,4 +296,12 @@ class ComelitOptionsFlow(config_entries.OptionsFlow):
             step_id="init",
             data_schema=schema,
             errors=errors,
+        )
+
+    async def async_step_panel_code(self, user_input=None):
+        if user_input is not None:
+            return self.async_abort(reason="panel_code_closed")
+        return self.async_show_form(
+            step_id="panel_code",
+            description_placeholders={"code": self._panel_code},
         )
