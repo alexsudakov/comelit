@@ -12,31 +12,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 'd8c358ba56b64a43dca2479aeccb169898e4d2fe'
           persist-credentials: false
-      - name: Confirm exact prepared candidate
-        run: |
-          test "$(git rev-parse HEAD)" = "d8c358ba56b64a43dca2479aeccb169898e4d2fe"
-          test "$(git rev-parse 'HEAD^{tree}')" = "51f05d53d46cadda8b25f32da3bd0b73395fbdf9"
-          git rev-parse HEAD 'HEAD^{tree}'
-          sha256sum tests/miniapp/webcodecs.browser.cjs custom_components/comelit/frontend/miniapp/host.js
       - name: Install same browser as miniapp CI
         run: |
           npm install --no-save playwright@1.62.1
           npx playwright install chromium
           browser="$(node -e 'process.stdout.write(require("playwright").chromium.executablePath())')"
           if ldd "$browser" | grep -q 'not found'; then npx playwright install-deps chromium; fi
-          "$browser" --version
-          test "$(node -p 'require("playwright/package.json").version')" = 1.62.1
-          "$browser" --version | grep -F '151.0.7922.34'
-      - name: Full browser matrix (three consecutive runs)
+          node -e 'console.log("PLAYWRIGHT", require("playwright/package.json").version); console.log("BROWSER", require("playwright").chromium.executablePath());'
+          "$(node -e 'process.stdout.write(require("playwright").chromium.executablePath())')" --version
+      - name: Compare external Android navigation versus mock boundary
         shell: bash
         run: |
-          node --check custom_components/comelit/frontend/miniapp/host.js
-          node --check tests/miniapp/webcodecs.browser.cjs
-          node tests/miniapp/viewer.browser.cjs
-          for i in 1 2 3; do
-            echo "WEBCODECS_RUN=$i"
-            node tests/miniapp/webcodecs.browser.cjs
-            echo "WEBCODECS_RUN_${i}_PASS"
-          done
+          set +e
+          PANEL_INTENT_MOCK=0 node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          native=$?
+          echo NATIVE_INTENT_EXIT=$native
+          PANEL_INTENT_MOCK=1 node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          mock=$?
+          echo MOCK_INTENT_EXIT=$mock
+          PANEL_INTENT_MOCK=1 node tests/miniapp/panelpro422-mute-diagnostic.cjs
+          repeat=$?
+          echo MOCK_REPEAT_EXIT=$repeat
+          if (( mock != 0 || repeat != 0 )); then exit 1; fi
