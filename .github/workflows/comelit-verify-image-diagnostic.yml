@@ -85,6 +85,9 @@ jobs:
           run_check "$candidate" 'python3.12 -m pytest -q tests/miniapp/test_architecture.py'
           run_check "$candidate" 'python3.12 -m compileall -q custom_components/comelit/miniapp tests/miniapp'
           run_check "$candidate" 'node --check custom_components/comelit/frontend/miniapp/host.js && node --check custom_components/comelit/frontend/miniapp/webcodecs.js && node --check custom_components/comelit/frontend/miniapp/vendor/hls.min.js && node --check custom_components/comelit/frontend/comelit-card.js'
+          run_check "$candidate" 'python3.12 -m pytest -q tests/miniapp'
+          run_check "$candidate" 'sh safety-poc/scripts/dev_v2_offline_safety.sh'
+          echo ALL_EXISTING_PROJECT_CHECKS_PASS
           echo EXISTING_TOOLS_PASS
           set +e
           run_check "$negative" 'node tests/miniapp/webcodecs.browser.cjs' > "$root/negative.log" 2>&1
