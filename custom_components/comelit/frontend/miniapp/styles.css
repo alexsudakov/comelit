@@ -33,8 +33,9 @@ body {
   margin: 0 auto;
   padding:
     max(10px, env(safe-area-inset-top))
-    10px
-    max(18px, env(safe-area-inset-bottom));
+    max(10px, env(safe-area-inset-right))
+    max(18px, env(safe-area-inset-bottom))
+    max(10px, env(safe-area-inset-left));
 }
 
 comelit-card,
@@ -78,4 +79,43 @@ ha-card {
 
 .miniapp-exit:disabled {
   opacity: 0.5;
+}
+
+.panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+#panelMuteStatus {
+  flex: 1 1 150px;
+  font-size: 0.9rem;
+  color: var(--error-color);
+}
+
+#panelMuteStatus:empty { display: none; }
+
+.panel-actions button,
+#panelPair button,
+.miniapp-exit {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+#panelPair input { min-height: 44px; }
+
+@media (max-height: 540px) {
+  .miniapp-shell {
+    padding: max(2px, env(safe-area-inset-top))
+      max(4px, env(safe-area-inset-right))
+      max(2px, env(safe-area-inset-bottom))
+      max(4px, env(safe-area-inset-left));
+  }
+  .miniapp-exit { margin-top: 2px; }
+}
+
+@media (min-width: 1000px) {
+  .miniapp-shell { width: min(100%, 1120px); }
 }
