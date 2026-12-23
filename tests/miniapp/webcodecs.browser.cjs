@@ -1885,8 +1885,16 @@ async function main() {
         fixture.entity_registry.push({entity_id: entityId, platform: "comelit", unique_id: uniqueId});
       }
       window.__panel = {
-        requests: [], sockets: [], doorNonces: [], fixture, callId, failSession: true, failMute: true,
+        requests: [], sockets: [], doorNonces: [], homeIntents: [], fixture, callId,
+        failSession: true, failMute: true,
       };
+      // Android intents are an out-of-process boundary. Desktop Chromium can
+      // swallow trusted pointer input while an unsupported external protocol
+      // is pending. Assert the exact navigation request without invoking it.
+      window.addEventListener("comelit-panel-home-request", event => {
+        window.__panel.homeIntents.push(event.detail?.url);
+        event.preventDefault();
+      });
       window.fetch = async (url, options) => {
         window.__panel.requests.push([url.split("/miniapp/")[1], options?.body ?? null]);
         const ok = data => ({ok: true, json: async () => data});
@@ -1972,12 +1980,15 @@ async function main() {
       await panelPage.setViewportSize({width, height});
       await checkLayout(panelPage, `idle ${width}×${height}`, true);
     }
-    await panelExit.evaluate(button => {
-      button.click();
+    await panelExit.click();
+    await panelPage.evaluate(() => {
       Object.defineProperty(document, "hidden", {configurable: true, value: true});
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await panelCard.waitFor({state: "detached"});
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.homeIntents), [
+      "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end",
+    ]);
     assert.match(await panelPage.locator("#startupStatus").textContent(), /HomeHabit/);
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
       ([endpoint]) => endpoint !== "state")), [
@@ -2011,6 +2022,8 @@ async function main() {
       ["panel/session", "{}"], ["bootstrap", null],
     ]);
 
+    assert.equal(await panelPage.evaluate(() => window.__panel.homeIntents.length), 1,
+      "foreground and Ring must not issue another HomeHabit intent");
     await panelPage.waitForFunction(() => {
       const mute = document.getElementById("panelMute");
       return !document.hidden && !mute.hidden && !mute.disabled &&

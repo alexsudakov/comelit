@@ -1839,7 +1839,14 @@
     close() {
       // Fully handles the Android intent locally. The exit text remains
       // available if this WebView requires the Android Back/Home gesture.
-      location.href = "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end";
+      const url = "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end";
+      // Keep Android's external navigation at the host boundary. A desktop
+      // host can handle the request without launching an external protocol;
+      // Fully has no handler and follows the original navigation unchanged.
+      const request = new CustomEvent("comelit-panel-home-request", {
+        cancelable: true, detail: {url},
+      });
+      if (window.dispatchEvent(request)) location.href = url;
     },
   } : {
     async authenticate() {
