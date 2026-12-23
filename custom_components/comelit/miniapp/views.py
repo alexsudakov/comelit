@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import contextlib
+from functools import wraps
 from http import HTTPStatus
 import json
 import logging
@@ -20,7 +21,7 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.exceptions import HomeAssistantError
 from webrtc_models import RTCIceCandidateInit
 
-from ..const import DOOR_ENTRANCE, DOOR_GATE
+from ..const import CALL_STATE_ENTITY_ID, DOOR_ENTRANCE, DOOR_GATE
 from .auth import TelegramAuthenticationError, validate_telegram_init_data
 from .controller import (
     ComelitMiniAppController, MiniAppOperationError, MiniAppWebCodecsTarget,
@@ -45,6 +46,8 @@ _WEBSOCKET_SEND_ERRORS = (ConnectionError, BrokenPipeError, RuntimeError) + (
     () if ClientError is Exception else (ClientError,)
 )
 COOKIE_NAME = "comelit_miniapp_session"
+PANEL_COOKIE = "comelit_panel_device"
+PANEL_SESSION_PATH = "/api/comelit/miniapp/panel/session"
 AUTH_MAX_AGE_SECONDS = 300
 AUTH_FUTURE_SKEW_SECONDS = 30
 MAX_AUTH_BODY_BYTES = 20_000
@@ -96,7 +99,7 @@ class _MiniAppView(HomeAssistantView):
     def _require_session(
         self, request: web.Request
     ) -> tuple[str, MiniAppSession]:
-        self._require_configured()
+        self._require_same_origin(request)
         token = self._session_token(request)
         try:
             session = self.controller.sessions.get(token)
@@ -112,9 +115,89 @@ class _MiniAppView(HomeAssistantView):
         return token, session
 
     @staticmethod
-    def _require_miniapp_marker(request: web.Request) -> None:
+    def _require_same_origin(request: web.Request) -> None:
+        site = request.headers.get("Sec-Fetch-Site")
+        origin = request.headers.get("Origin")
+        if site not in (None, "same-origin", "none") or (
+            origin is not None and origin != f"{request.scheme}://{request.host}"
+        ):
+            raise web.HTTPForbidden
+
+    @classmethod
+    def _require_miniapp_marker(cls, request: web.Request) -> None:
+        cls._require_same_origin(request)
         if request.headers.get(MINIAPP_MARKER_HEADER) != "1":
             raise web.HTTPForbidden
+
+
+def _while_panel_authorized(handler):
+    """Bound existing viewers to current authorization without renewing leases."""
+    @wraps(handler)
+    async def guarded(self, request, *args, **kwargs):
+        token, session = self._require_session(request)
+        if session.panel_verifier is None:
+            return await handler(self, request, *args, **kwargs)
+
+        loop = asyncio.get_running_loop()
+        timer = None
+        revoked = False
+        task = asyncio.current_task()
+
+        def check():
+            nonlocal timer, revoked
+            try:
+                current = self.controller.sessions.get(token)
+            except MiniAppSessionError:
+                current = None
+            if current is not session or not self.controller.session_is_allowed(session):
+                revoked = True
+                task.cancel()
+            else:
+                timer = loop.call_later(1, check)
+
+        timer = loop.call_later(1, check)
+        try:
+            return await handler(self, request, *args, **kwargs)
+        except asyncio.CancelledError:
+            if not revoked:
+                raise
+            if request.get("comelit_panel_response_started") and request.transport:
+                request.transport.close()
+            raise web.HTTPForbidden from None
+        finally:
+            timer.cancel()
+    return guarded
+
+
+async def _read_auth_body(request: web.Request) -> dict:
+    body = bytearray()
+    while chunk := await request.content.read(4096):
+        body.extend(chunk)
+        if len(body) > MAX_AUTH_BODY_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_AUTH_BODY_BYTES, actual_size=len(body)
+            )
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise web.HTTPBadRequest from None
+    if not isinstance(payload, dict):
+        raise web.HTTPBadRequest
+    return payload
+
+
+def _session_response(token: str, session: MiniAppSession) -> web.Response:
+    response = _json_response({"authenticated": True, "expires_at": session.expires_at})
+    response.set_cookie(
+        COOKIE_NAME,
+        token,
+        max_age=max(0, session.expires_at - int(time.time())),
+        httponly=True,
+        secure=True,
+        samesite="Strict",
+        path="/api/comelit/miniapp",
+    )
+    return response
 
 
 class MiniAppIndexView(_MiniAppView):
@@ -128,7 +211,12 @@ class MiniAppIndexView(_MiniAppView):
         self._frontend_url = frontend_url
 
     async def get(self, request: web.Request) -> web.StreamResponse:
-        self._require_configured()
+        panel = request.query.get("host") == "panel"
+        if panel:
+            if self.controller.panel_scope is None:
+                raise web.HTTPForbidden
+        else:
+            self._require_configured()
         try:
             html = await self.controller.hass.async_add_executor_job(
                 self.controller.index_path.read_text, "utf-8"
@@ -138,14 +226,19 @@ class MiniAppIndexView(_MiniAppView):
 
         response = _security_headers(
             web.Response(
-                text=html.replace("__COMELIT_FRONTEND_URL__", self._frontend_url),
+                text=html.replace("__COMELIT_FRONTEND_URL__", self._frontend_url).replace(
+                    "__COMELIT_TELEGRAM_SDK__",
+                    "" if panel else
+                    '<script src="https://telegram.org/js/telegram-web-app.js?63"></script>',
+                ).replace("__COMELIT_HOST__", "panel" if panel else "telegram"),
                 content_type="text/html",
             )
         )
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
-            "script-src 'self' https://telegram.org; "
-            "style-src 'self' 'unsafe-inline'; "
+            + ("script-src 'self'; " if panel else "script-src 'self' https://telegram.org; ")
+            + ("frame-ancestors 'none'; " if panel else "")
+            + "style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; "
             "media-src 'self' blob:; "
             "connect-src 'self'; "
@@ -159,31 +252,17 @@ class MiniAppSessionView(_MiniAppView):
     name = "api:comelit:miniapp:session"
 
     async def post(self, request: web.Request) -> web.Response:
-        self._require_configured()
-        body_parts: list[bytes] = []
-        body_size = 0
-        while True:
-            chunk = await request.content.read(4096)
-            if not chunk:
-                break
-            body_size += len(chunk)
-            if body_size > MAX_AUTH_BODY_BYTES:
-                raise web.HTTPRequestEntityTooLarge(
-                    max_size=MAX_AUTH_BODY_BYTES,
-                    actual_size=body_size,
-                )
-            body_parts.append(chunk)
-        body = b"".join(body_parts)
-        try:
-            payload = json.loads(body)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-            raise web.HTTPBadRequest from None
-        init_data = payload.get("init_data") if isinstance(payload, dict) else None
+        self._require_miniapp_marker(request)
+        if not self.controller.settings.configured:
+            raise web.HTTPForbidden
+        payload = await _read_auth_body(request)
+        init_data = payload.get("init_data")
         if not isinstance(init_data, str) or not init_data:
             raise web.HTTPBadRequest
 
         settings = self.controller.settings
-        assert settings.bot_id is not None
+        if not settings.configured:
+            raise web.HTTPForbidden
         try:
             identity = validate_telegram_init_data(
                 init_data,
@@ -201,30 +280,79 @@ class MiniAppSessionView(_MiniAppView):
             identity.user_id,
             settings.bot_id,
         )
-        response = _json_response(
-            {
-                "authenticated": True,
-                "expires_at": session.expires_at,
-            }
-        )
-        response.set_cookie(
-            COOKIE_NAME,
-            token,
-            max_age=session.expires_at - session.issued_at,
-            httponly=True,
-            secure=True,
-            samesite="Strict",
-            path="/api/comelit/miniapp",
-        )
-        return response
+        return _session_response(token, session)
 
     async def delete(self, request: web.Request) -> web.Response:
+        self._require_miniapp_marker(request)
         token = self._session_token(request)
         if token:
             self.controller.sessions.delete(token)
         response = _json_response({"authenticated": False})
         response.del_cookie(COOKIE_NAME, path="/api/comelit/miniapp")
         return response
+
+
+class MiniAppPanelSessionView(_MiniAppView):
+    url = PANEL_SESSION_PATH
+    name = "api:comelit:miniapp:panel_session"
+
+    async def post(self, request: web.Request) -> web.Response:
+        self._require_miniapp_marker(request)
+        scope = self.controller.panel_scope
+        if scope is None:
+            raise web.HTTPForbidden
+        payload = await _read_auth_body(request)
+        if scope != self.controller.panel_scope:
+            raise web.HTTPForbidden
+        code = payload.get("code")
+        try:
+            if "code" in payload:
+                credential = await self.controller.panel.pair(
+                    self.controller.panel_store, scope, code if isinstance(code, str) else ""
+                )
+            else:
+                credential = request.cookies.get(PANEL_COOKIE, "")
+            verifier = await self.controller.panel.authenticate(
+                self.controller.panel_store, scope, credential
+            )
+        except MiniAppSessionError:
+            response = _json_response({"error": "panel_pairing_required"}, status=403)
+            if "code" not in payload:
+                response.del_cookie(PANEL_COOKIE, path=PANEL_SESSION_PATH)
+            return response
+        if scope != self.controller.panel_scope:
+            raise web.HTTPForbidden
+
+        token, session = self.controller.sessions.panel_session(verifier)
+        response = _session_response(token, session)
+        if "code" in payload:
+            response.set_cookie(
+                PANEL_COOKIE, credential, max_age=31536000, secure=True,
+                httponly=True, samesite="Strict", path=PANEL_SESSION_PATH,
+            )
+        return response
+
+
+class MiniAppPanelMuteView(_MiniAppView):
+    url = "/api/comelit/miniapp/panel/mute"
+    name = "api:comelit:miniapp:panel_mute"
+
+    async def post(self, request: web.Request) -> web.Response:
+        self._require_miniapp_marker(request)
+        payload = await _read_auth_body(request)
+        _, session = self._require_session(request)
+        if session.panel_verifier is None:
+            raise web.HTTPForbidden
+        state = self.controller.hass.states.get(CALL_STATE_ENTITY_ID)
+        event_id = payload.get("event_id")
+        if (
+            not isinstance(event_id, str) or not event_id
+            or state is None or state.state != "ringing"
+            or state.attributes.get("event_id") != event_id
+        ):
+            raise web.HTTPConflict
+        self.controller.hass.bus.async_fire("comelit_panel_mute", {"event_id": event_id})
+        return _json_response({"accepted": True})
 
 
 class MiniAppBootstrapView(_MiniAppView):
@@ -300,12 +428,20 @@ class MiniAppEntranceParkView(_MiniAppView):
 
     async def post(self, request: web.Request) -> web.Response:
         self._require_miniapp_marker(request)
-        self._require_session(request)
+        _, session = self._require_session(request)
+        event_id = request.query.get("event_id")
+
+        def authorize_panel_park() -> None:
+            self._require_session(request)
+            viewer = session.panel_entrance
+            if viewer is None or viewer[1] != event_id or viewer[0].released:
+                raise web.HTTPForbidden
+
         try:
-            event_id = request.query.get("event_id")
-            result = await self.controller.async_park_webcodecs_entrance(
-                **({"event_id": event_id} if event_id is not None else {})
-            )
+            kwargs = {"event_id": event_id} if event_id is not None else {}
+            if session.panel_verifier is not None:
+                kwargs["authorize"] = authorize_panel_park
+            result = await self.controller.async_park_webcodecs_entrance(**kwargs)
         except MiniAppOperationError as exc:
             return _json_response(
                 {"error": str(exc)},
@@ -318,6 +454,7 @@ class MiniAppCameraStreamView(_MiniAppView):
     url = r"/api/comelit/miniapp/camera/{entity_id}/stream"
     name = "api:comelit:miniapp:camera_stream"
 
+    @_while_panel_authorized
     async def post(self, request: web.Request, entity_id: str) -> web.Response:
         self._require_miniapp_marker(request)
         token, session = self._require_session(request)
@@ -342,6 +479,7 @@ class MiniAppCameraWebRTCView(_MiniAppView):
     url = r"/api/comelit/miniapp/camera/{entity_id}/webrtc"
     name = "api:comelit:miniapp:camera_webrtc"
 
+    @_while_panel_authorized
     async def get(
         self,
         request: web.Request,
@@ -361,6 +499,8 @@ class MiniAppCameraWebRTCView(_MiniAppView):
             max_msg_size=64 * 1024,
         )
         await websocket.prepare(request)
+        if session.panel_verifier is not None:
+            request["comelit_panel_response_started"] = True
 
         session_id = uuid4().hex
         offer_seen = False
@@ -473,7 +613,11 @@ class MiniAppCameraWebRTCView(_MiniAppView):
         finally:
             camera.close_webrtc_session(session_id)
             if pending_sends:
-                await asyncio.gather(*tuple(pending_sends), return_exceptions=True)
+                sends = tuple(pending_sends)
+                if session.panel_verifier is not None:
+                    for task in sends:
+                        task.cancel()
+                await asyncio.gather(*sends, return_exceptions=True)
 
         return websocket
 
@@ -534,6 +678,7 @@ class MiniAppCameraMSEView(_MiniAppView):
     url = r"/api/comelit/miniapp/camera/{entity_id}/mse"
     name = "api:comelit:miniapp:camera_mse"
 
+    @_while_panel_authorized
     async def get(
         self,
         request: web.Request,
@@ -548,6 +693,8 @@ class MiniAppCameraMSEView(_MiniAppView):
             max_msg_size=MSE_MAX_COMMAND_BYTES,
         )
         await websocket.prepare(request)
+        if session.panel_verifier is not None:
+            request["comelit_panel_response_started"] = True
 
         server_started = time.monotonic()
         server_last = server_started
@@ -765,6 +912,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
     url = r"/api/comelit/miniapp/camera/{entity_id}/webcodecs"
     name = "api:comelit:miniapp:camera_webcodecs"
 
+    @_while_panel_authorized
     async def get(
         self,
         request: web.Request,
@@ -777,12 +925,16 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             target = self.controller.get_webcodecs_camera_target(entity_id)
         except MiniAppOperationError as exc:
             return _json_response({"error": str(exc)}, status=HTTPStatus.CONFLICT)
-        return await self._serve_webcodecs(request, target, expires_at=session.expires_at)
+        return await self._serve_webcodecs(
+            request, target, expires_at=session.expires_at,
+            panel_session=session if session.panel_verifier is not None else None,
+        )
 
     async def _serve_webcodecs(
         self, request: web.Request, target: MiniAppWebCodecsTarget, *,
         expires_at: float | None = None,
         authorize_hangup: Callable[[], MiniAppWebCodecsTarget] | None = None,
+        panel_session: MiniAppSession | None = None,
     ) -> web.StreamResponse:
         lease = None
         entity_id = target.entity_id
@@ -802,6 +954,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             max_msg_size=512,
         )
         await websocket.prepare(request)
+        if panel_session is not None:
+            request["comelit_panel_response_started"] = True
 
         started = time.monotonic()
         units = 0
@@ -1284,6 +1438,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         return websocket
                     if not client_current():
                         return websocket
+                    if panel_session is not None:
+                        panel_session.panel_entrance = (entrance_lease, event_id)
                     source = str(entrance_lease.local_sdp_path)
                     source_kind = (
                         "comelit_attached_miniapp_rtp"
@@ -1832,6 +1988,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 reason = "cancelled"
             raise
         finally:
+            if (
+                panel_session is not None and panel_session.panel_entrance is not None
+                and panel_session.panel_entrance[0] is entrance_lease
+            ):
+                panel_session.panel_entrance = None
             if exit_pending:
                 _LOGGER.info("Comelit call_exit dropped_before_dispatch=%s", exit_pending)
             audio_revoke(detach=True, cause="viewer_teardown")
@@ -2066,6 +2227,7 @@ class MiniAppCameraDiagnosticsView(_MiniAppView):
             raise web.HTTPNotFound
 
         body = await request.content.read(2049)
+        self._require_session(request)
         try:
             payload = loads_limited(body)
             line = format_log_line(entity_id, payload)
@@ -2093,6 +2255,7 @@ class MiniAppMediaView(_MiniAppView):
     url = r"/api/comelit/miniapp/media/{media_id}/{tail:.*}"
     name = "api:comelit:miniapp:media"
 
+    @_while_panel_authorized
     async def get(
         self,
         request: web.Request,
@@ -2151,6 +2314,8 @@ class MiniAppMediaView(_MiniAppView):
                     headers=headers,
                 )
                 await response.prepare(request)
+                if _session.panel_verifier is not None:
+                    request["comelit_panel_response_started"] = True
                 try:
                     async for chunk in upstream.content.iter_chunked(64 * 1024):
                         await response.write(chunk)
@@ -2171,6 +2336,8 @@ def async_register_miniapp_views(
     """Register embedded Mini App views on Home Assistant's HTTP server."""
     hass.http.register_view(MiniAppIndexView(controller, frontend_url))
     hass.http.register_view(MiniAppSessionView(controller))
+    hass.http.register_view(MiniAppPanelSessionView(controller))
+    hass.http.register_view(MiniAppPanelMuteView(controller))
     hass.http.register_view(MiniAppBootstrapView(controller))
     hass.http.register_view(MiniAppStateView(controller))
     hass.http.register_view(MiniAppDoorView(controller))

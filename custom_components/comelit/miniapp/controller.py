@@ -23,6 +23,8 @@ from ..const import (
     CONF_MINIAPP_ALLOWED_USER_IDS,
     CONF_MINIAPP_BOT_ID,
     CONF_MINIAPP_ENABLED,
+    CONF_PANEL_ENABLED,
+    CONF_PANEL_GENERATION,
     CONF_MINIAPP_SURVEILLANCE_LABEL,
     DATA_MEDIA_SESSIONS,
     DATA_MEDIA_TRANSPORTS,
@@ -44,6 +46,7 @@ from .session import (
     MiniAppSessionError,
     MiniAppSessionStore,
 )
+from .panel import PanelCredentials
 from .go2rtc import MiniAppGo2RTCAdapter
 
 
@@ -215,6 +218,8 @@ class ComelitMiniAppController:
         self.hass = hass
         self.frontend_dir = frontend_dir
         self.sessions = MiniAppSessionStore()
+        self.panel = PanelCredentials()
+        self._panel_store = None
         self.media_grants = MiniAppMediaGrantStore()
         self.go2rtc = MiniAppGo2RTCAdapter(hass)
         self._mse_lock = asyncio.Lock()
@@ -249,10 +254,32 @@ class ComelitMiniAppController:
         )
 
     @property
+    def panel_scope(self) -> str | None:
+        entry = self._entry
+        if entry is None or not entry.options.get(CONF_PANEL_ENABLED):
+            return None
+        return f"{entry.entry_id}:{entry.options.get(CONF_PANEL_GENERATION, 0)}"
+
+    @property
+    def panel_store(self):
+        if self._panel_store is None:
+            from homeassistant.helpers.storage import Store
+
+            self._panel_store = Store(self.hass, 1, "comelit.panel")
+        return self._panel_store
+
+    @property
     def index_path(self) -> Path:
         return Path(__file__).resolve().parent / "index.html"
 
     def session_is_allowed(self, session: MiniAppSession) -> bool:
+        if session.panel_verifier is not None:
+            return (
+                session.user_id is None and session.bot_id is None
+                and self.panel_scope is not None
+                and self.panel.scope == self.panel_scope
+                and self.panel.verifier == session.panel_verifier
+            )
         settings = self.settings
         return (
             settings.configured
@@ -583,6 +610,7 @@ class ComelitMiniAppController:
 
     async def async_park_webcodecs_entrance(
         self, *, event_id: str | None = None,
+        authorize: Callable[[], None] | None = None,
     ) -> dict[str, object]:
         """Keep the active Entrance media session warm for a bounded tab switch.
 
@@ -592,6 +620,8 @@ class ComelitMiniAppController:
         transport without another cold P2P/CTPP bootstrap.
         """
         async with self._webcodecs_entrance_lock:
+            if authorize is not None:
+                authorize()
             warm_until = None
             if event_id is not None:
                 manager, _, _ = self._miniapp_attached_runtime()
@@ -843,7 +873,13 @@ class ComelitMiniAppController:
             stream.refcount += 1
 
         try:
-            await stream.register_task
+            await asyncio.shield(stream.register_task)
+        except asyncio.CancelledError:
+            try:
+                await stream.register_task
+            finally:
+                await self.release_mse_stream(entity_id)
+            raise
         except Exception:
             await self.release_mse_stream(entity_id)
             raise
@@ -945,6 +981,7 @@ class ComelitMiniAppController:
             session_token,
             upstream_base,
             session.expires_at,
+            entity_id=entity_id if session.panel_verifier is not None else None,
         )
         return (
             f"/api/comelit/miniapp/media/{media_id}/master_playlist.m3u8"
@@ -962,4 +999,6 @@ class ComelitMiniAppController:
             grant = self.media_grants.get(media_id, session_token)
         except MiniAppSessionError as exc:
             raise MiniAppOperationError("Mini App media grant is unavailable") from exc
+        if grant.entity_id is not None and grant.entity_id not in self._allowed_camera_entity_ids():
+            raise MiniAppOperationError("camera is not allowed for the Mini App")
         return grant.upstream_base_path + tail

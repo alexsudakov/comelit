@@ -484,6 +484,7 @@ class ComelitCard extends HTMLElement {
         :host {
           display: block;
           --comelit-gap: 12px;
+          container-type: inline-size;
         }
 
         ha-card {
@@ -507,6 +508,7 @@ class ComelitCard extends HTMLElement {
           color: var(--primary-text-color);
           font: inherit;
           cursor: pointer;
+          overflow-wrap: anywhere;
         }
 
         .tab.active {
@@ -587,6 +589,7 @@ class ComelitCard extends HTMLElement {
           display: grid;
           grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
           gap: var(--comelit-gap);
+          grid-area: doors;
         }
 
         .intercom-panel {
@@ -603,10 +606,11 @@ class ComelitCard extends HTMLElement {
         }
 
         .intercom-panel.call-locked {
-          opacity: 0.48;
+          background: var(--secondary-background-color);
         }
 
         .call-banner {
+          grid-area: status;
           display: flex;
           justify-content: space-between;
           gap: 12px;
@@ -652,6 +656,8 @@ class ComelitCard extends HTMLElement {
         }
 
         .panel-status {
+          min-width: 0;
+          overflow-wrap: anywhere;
           color: var(--secondary-text-color);
           font-size: 0.82rem;
           font-weight: 400;
@@ -687,6 +693,7 @@ class ComelitCard extends HTMLElement {
         }
 
         .intercom-viewer-block {
+          grid-area: viewer;
           margin-top: 12px;
         }
 
@@ -707,6 +714,7 @@ class ComelitCard extends HTMLElement {
         }
 
         .action-message {
+          grid-area: feedback;
           margin-top: 12px;
           padding: 12px;
           border-radius: 10px;
@@ -719,6 +727,7 @@ class ComelitCard extends HTMLElement {
         }
 
         .runtime-status {
+          grid-area: runtime;
           margin-top: 12px;
         }
 
@@ -731,6 +740,72 @@ class ComelitCard extends HTMLElement {
           margin-top: 6px;
           color: var(--secondary-text-color);
           font-size: 0.9rem;
+        }
+        .tab, .panel-select, .door-action, .secondary-action {
+          min-height: 44px;
+          min-width: 44px;
+        }
+
+        [data-tab-panel="intercom"]:not([hidden]) {
+          display: grid;
+          grid-template-areas: "status" "viewer" "doors" "feedback" "runtime";
+          min-width: 0;
+        }
+
+        @container (min-width: 710px) {
+          [data-tab-panel="intercom"]:not([hidden]) {
+            grid-template-columns: minmax(0, 3fr) minmax(220px, 2fr);
+            grid-template-areas: "status status" "viewer doors" "feedback feedback" "runtime runtime";
+            column-gap: 12px;
+            align-items: start;
+          }
+        }
+
+        @media (max-height: 540px) {
+          .tabs, .content { padding: 3px; }
+          .call-banner { margin: 0 0 3px; padding: 3px 6px; gap: 4px; }
+          .intercom-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+          .intercom-panel { padding: 3px; }
+          .door-action { margin-top: 0; padding: 3px; }
+          .panel-select { gap: 4px; }
+          .intercom-viewer-block, .runtime-status { margin-top: 0; }
+          .viewer-toolbar { gap: 4px; margin-bottom: 3px; }
+          #intercom-viewer { min-height: 0; }
+          .action-message { margin-top: 3px; padding: 3px 6px; }
+
+          @container (min-width: 440px) and (max-width: 709px) {
+            [data-tab-panel="intercom"]:not([hidden]) {
+              grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+              grid-template-areas: "status camera" "viewer viewer" "doors doors"
+                "feedback feedback" "runtime runtime";
+              gap: 3px 6px;
+            }
+            .intercom-viewer-block { display: contents; }
+            .viewer-toolbar { grid-area: camera; margin: 0; }
+            .intercom-feed {
+              grid-area: viewer;
+              min-width: 0;
+              --comelit-intercom-video-columns: minmax(0, 2fr) minmax(0, 3fr);
+            }
+            .call-banner {
+              flex-direction: column;
+              align-items: flex-start;
+              justify-content: center;
+              margin: 0;
+              gap: 0;
+            }
+            .intercom-panel {
+              display: grid;
+              grid-template-columns: repeat(2, minmax(0, 1fr));
+              gap: 4px;
+            }
+            .panel-select {
+              flex-direction: column;
+              align-items: flex-start;
+              justify-content: center;
+            }
+            .panel-status { text-align: left; }
+          }
         }
       </style>
 
@@ -865,6 +940,8 @@ class ComelitCard extends HTMLElement {
         "call-locked",
         this._panelLockedByCall(panelId, call),
       );
+      panel.querySelector("[data-intercom-select]").disabled =
+        panel.classList.contains("call-locked");
     }
 
     this._updateDoorActionUi(model, call);
@@ -877,9 +954,8 @@ class ComelitCard extends HTMLElement {
       const channelLabel = this._intercomChannelBusyLabel(model);
       cameraToggle.disabled = !camera.available || channelLabel !== null;
       cameraToggle.textContent =
-        channelLabel !== null
-          ? channelLabel
-          : this._intercomViewerOpen ? "Скрыть камеру" : "Показать камеру";
+        !camera.available ? "Камера недоступна"
+          : channelLabel ?? (this._intercomViewerOpen ? "Скрыть камеру" : "Показать камеру");
     }
   }
 
@@ -1125,8 +1201,8 @@ class ComelitCard extends HTMLElement {
             }</button>
           </div>
           ${camera.available
-            ? '<div id="intercom-viewer"></div>'
-            : '<div id="intercom-viewer" class="notice compact">Камера подъезда сейчас недоступна.</div>'}
+            ? '<div id="intercom-viewer" class="intercom-feed"></div>'
+            : '<div id="intercom-viewer" class="intercom-feed notice compact">Камера подъезда сейчас недоступна.</div>'}
         </div>
       `
       : `
@@ -1134,7 +1210,7 @@ class ComelitCard extends HTMLElement {
           <div class="viewer-toolbar">
             <strong>Камера калитки</strong>
           </div>
-          <div class="notice compact">
+          <div class="intercom-feed notice compact">
             Отдельная камера калитки пока не опубликована интеграцией.
           </div>
         </div>
@@ -1276,7 +1352,7 @@ class ComelitCard extends HTMLElement {
       this._activeTab === "intercom" &&
       this._selectedIntercomPanel === "entrance" &&
       !document.hidden &&
-      (!this._hass?.comelitMiniApp || window.Telegram?.WebApp?.isActive !== false) &&
+      this._hass?.comelitHostActive?.() !== false &&
       !this._intercomChannelBusy(model);
   }
 
@@ -1558,7 +1634,7 @@ class ComelitCard extends HTMLElement {
 
   async _resumeEntrance() {
     if (document.hidden || this._entranceResuming ||
-        (this._hass?.comelitMiniApp && window.Telegram?.WebApp?.isActive === false) ||
+        this._hass?.comelitHostActive?.() === false ||
         (!this._entranceBlocked && !this._entranceNeedsRefresh)) return;
     this._entranceResuming = true;
     const generation = this._entranceResumeGeneration;
