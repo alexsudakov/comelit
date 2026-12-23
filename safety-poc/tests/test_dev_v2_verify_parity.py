@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DevV2VerifyParity(unittest.TestCase):
-    def test_manifest_is_strict_subset_and_seven_checks(self):
+    def test_manifest_is_strict_subset_and_nine_checks(self):
         text = (ROOT / ".dev/hermes-dev.yaml").read_text(encoding="utf-8")
         lines = [s for s in text.splitlines() if s.strip() and not s.strip().startswith("#")]
         self.assertEqual(lines[0], "version: 1")
@@ -23,9 +23,21 @@ class DevV2VerifyParity(unittest.TestCase):
         ])
 
         checks = lines[checks_at:]
-        self.assertEqual(checks[:2], ["checks:", "  required:"])
-        check_lines = checks[2:]
-        self.assertEqual(len(check_lines), 7)  # 7 single-line checks
+        self.assertEqual(checks[0], "checks:")
+        self.assertRegex(checks[1], r"\A  image: 'comelit-verify@sha256:[0-9a-f]{64}'\Z")
+        self.assertEqual(checks[2], "  required:")
+        check_lines = checks[3:]
+        self.assertEqual(check_lines, [
+            "    - 'node --test tests/miniapp/browser-runner.test.cjs'",
+            "    - 'node tests/miniapp/run-browser-tests.cjs'",
+            "    - 'python3.12 -m pytest -q tests/miniapp'",
+            "    - 'python3.12 -m compileall -q custom_components/comelit/miniapp tests/miniapp'",
+            "    - 'node --check custom_components/comelit/frontend/miniapp/host.js'",
+            "    - 'node --check custom_components/comelit/frontend/miniapp/webcodecs.js'",
+            "    - 'node --check custom_components/comelit/frontend/miniapp/vendor/hls.min.js'",
+            "    - 'node --check custom_components/comelit/frontend/comelit-card.js'",
+            "    - 'sh safety-poc/scripts/dev_v2_offline_safety.sh'",
+        ])
         for line in critic[2:] + check_lines:
             self.assertTrue(line.startswith("    - '") and line.endswith("'"), line)
             self.assertNotIn("\t", line)
