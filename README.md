@@ -13,6 +13,8 @@ Category: Integration
 
 Release **1.9.1** adds incoming-call Answer, full-duplex audio with explicit microphone control, and confirmed call completion from the Telegram Mini App. See [release notes](docs/releases/1.9.1.md) for changes and validation limits.
 
+Prerelease **1.10.0b1** adds the optional PanelPRO wall-panel mode of the shared Mini App, including pairing without Telegram, a responsive layout, and example Home Assistant automation for Fully Kiosk. See [release notes](docs/releases/1.10.0b1.md) and [PanelPRO setup](docs/panelpro-setup.md). Physical PanelPRO acceptance is pending; **1.9.1** remains the stable rollback target.
+
 After updating Comelit and restarting Home Assistant, fully reload every open
 Home Assistant dashboard or app view and close and reopen any Telegram Mini App
 before using Entrance. A client that stays open keeps running its old module
@@ -20,7 +22,7 @@ until reload. An older Lovelace card can still open Entrance over HLS through
 the public Home Assistant camera stream during that window.
 
 Comelit registers the Lovelace module automatically at
-`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For 1.9.1 this is `/api/comelit/frontend/1.9.1/comelit-card.js`. Remove any
+`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For 1.10.0b1 this is `/api/comelit/frontend/1.10.0b1/comelit-card.js`. Remove any
 manually configured Comelit card resource, including unversioned paths and
 previously versioned URLs, from Lovelace Resources or YAML resources before
 reloading clients.
