@@ -19,6 +19,9 @@
   const AUDIO_V1 = 0xa1;
   const AUDIO_RATE = 8000;
   const AUDIO_SAMPLES = 160;
+  const PANEL_MIC_PERIOD_MS = 20;
+  const PANEL_MIC_QUEUE_LIMIT = 6;
+  const PANEL_MIC_MAX_AGE_MS = 140;
 
   function safeEntityId(value) {
     const entityId = String(value || "");
@@ -643,29 +646,115 @@
       packet[0] = AUDIO_V1;
       const pcm = new DataView(packet.buffer);
       const ratio = context.sampleRate / AUDIO_RATE;
+      const panel = this.wallPanel;
+      const binding = this._micBinding;
+      const queue = [];
+      let timer = null, nextSendAt = 0;
       let used = 0, sum = 0, count = 0, lastCallback = 0;
-      const reset = () => { used = 0; sum = 0; count = 0; lastCallback = 0; };
+      let previousPlaybackTime = null, previousBlockSeconds = 0;
+      const clearQueue = () => {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        queue.length = 0;
+        nextSendAt = 0;
+      };
+      const reset = () => {
+        used = 0; sum = 0; count = 0; lastCallback = 0;
+        previousPlaybackTime = null; previousBlockSeconds = 0;
+        clearQueue();
+      };
       this._resetMicFrame = reset;
       this._micSource = source;
       this._micProcessor = processor;
+      const send = (frame) => {
+        try {
+          socket.send(frame);
+          this._stats.audioMicWsFrames += 1;
+        } catch (_) {
+          this._stopMic("Связь с микрофоном потеряна.");
+          return false;
+        }
+        if (this._micState === "ready") {
+          this._micState = "active";
+          this._micMessage = "Микрофон включён";
+          this._syncControls();
+        }
+        return true;
+      };
+      // The old Android WebView can deliver microphone callbacks in bursts.
+      // WebSocket.bufferedAmount rises synchronously on send; a callback must
+      // not discard every subsequent completed 20 ms frame. Bound the local
+      // queue and pace the unsent frames instead. Native still owns RTP pacing.
+      const panelCurrent = () => this._audioStream === stream &&
+        this._micProcessor === processor && this._audioContext === context &&
+        context.state === "running" && this._callPhase === "in_call" &&
+        this._audioTx && this._micBinding === binding && binding !== null &&
+        this._audioCurrent(socket) && ["ready", "active"].includes(this._micState);
+      const schedule = () => {
+        if (timer === null && queue.length) {
+          timer = setTimeout(drain, Math.max(0, nextSendAt - performance.now()));
+        }
+      };
+      const drain = () => {
+        timer = null;
+        if (!panelCurrent()) { reset(); return; }
+        const now = performance.now();
+        if (now < nextSendAt) { schedule(); return; }
+        while (queue.length && queue[0].expires <= now) {
+          queue.shift();
+          this._stats.panelMicDropped += 1;
+        }
+        if (!queue.length) return;
+        // Never catch up by emitting a burst after event-loop delay. Small
+        // phase correction prevents cumulative timer jitter at steady 50 Hz.
+        nextSendAt = Math.max(now + 15, (nextSendAt || now) + PANEL_MIC_PERIOD_MS);
+        if (socket.bufferedAmount === 0) {
+          if (!send(queue.shift().frame)) return;
+        } else {
+          this._stats.panelMicBackpressure += 1;
+        }
+        schedule();
+      };
       processor.onaudioprocess = (event) => {
         if (this._audioStream !== stream) return;
         if (!this._audioCurrent(socket)) {
           this._stopMic("Связь с микрофоном потеряна.");
           return;
         }
-        if (!["ready", "active"].includes(this._micState) || socket.bufferedAmount > 0) {
-          reset();
-          return;
-        }
-        if (context.currentTime - event.playbackTime > 0.06) {
+        if (!["ready", "active"].includes(this._micState) ||
+            (panel ? !panelCurrent() : socket.bufferedAmount > 0)) {
           reset();
           return;
         }
         const now = performance.now();
-        if (lastCallback && now - lastCallback > 60) reset();
+        const samples = event.inputBuffer.getChannelData(0);
+        const lagMs = Math.max(0, (context.currentTime - event.playbackTime) * 1000);
+        if (panel) {
+          const stats = this._stats;
+          stats.panelMicCallbacks += 1;
+          stats.panelMicSamples += samples.length;
+          stats.panelMicBlockMax = Math.max(stats.panelMicBlockMax, samples.length);
+          stats.panelMicSampleRate = context.sampleRate;
+          if (lastCallback) stats.panelMicMaxGapMs = Math.max(stats.panelMicMaxGapMs, now - lastCallback);
+          if (lagMs >= PANEL_MIC_MAX_AGE_MS) {
+            stats.panelMicLateCallbacks += 1;
+            reset();
+            return;
+          }
+          // Playback time describes the audio clock, not the event loop.
+          // Preserve fractional resampling and partial frames across normal
+          // long callbacks; never splice them across a true discontinuity.
+          if ((lastCallback && now - lastCallback > Math.max(160, previousBlockSeconds * 1000 + 60)) ||
+              (previousPlaybackTime !== null && Math.abs(event.playbackTime -
+                previousPlaybackTime - previousBlockSeconds) > 0.06)) reset();
+          previousPlaybackTime = event.playbackTime;
+          previousBlockSeconds = samples.length / context.sampleRate;
+        } else {
+          if (lagMs > 60) { reset(); return; }
+          if (lastCallback && now - lastCallback > 60) reset();
+        }
         lastCallback = now;
-        for (const sample of event.inputBuffer.getChannelData(0)) {
+        for (const sample of samples) {
           // Weighted averaging resamples both integer and fractional ratios.
           const weight = Math.min(1, ratio - used);
           sum += sample * weight;
@@ -677,20 +766,19 @@
           sum = sample * used;
           if (count < AUDIO_SAMPLES) continue;
           count = 0;
-          if (socket.bufferedAmount > 0) continue;
-          try {
-            socket.send(packet);
-            this._stats.audioMicWsFrames += 1;
-          } catch (_) {
-            this._stopMic("Связь с микрофоном потеряна.");
-            return;
-          }
-          if (this._micState === "ready") {
-            this._micState = "active";
-            this._micMessage = "Микрофон включён";
-            this._syncControls();
-          }
+          if (panel) {
+            this._stats.panelMicFramesMade += 1;
+            if (queue.length >= PANEL_MIC_QUEUE_LIMIT) {
+              queue.shift();
+              this._stats.panelMicDropped += 1;
+            }
+            // Copy the reusable accumulator: subsequent samples must not
+            // mutate queued frames. Expiry accounts for callback lateness.
+            queue.push({frame: packet.slice(), expires: now + PANEL_MIC_MAX_AGE_MS - lagMs});
+            this._stats.panelMicQueueMax = Math.max(this._stats.panelMicQueueMax, queue.length);
+          } else if (socket.bufferedAmount === 0 && !send(packet)) return;
         }
+        if (panel) schedule();
       };
       source.connect(processor);
       processor.connect(context.destination);
@@ -764,6 +852,7 @@
       const stream = this._audioStream;
       this._audioStream = null;
       for (const track of stream?.getTracks() || []) track.stop();
+      this._resetMicFrame?.();
       if (this._micProcessor) this._micProcessor.onaudioprocess = null;
       this._micSource?.disconnect();
       this._micProcessor?.disconnect();
@@ -986,6 +1075,9 @@
         audioWsRxFrames: 0,
         audioPlaybackCompleted: 0,
         audioMicWsFrames: 0,
+        panelMicCallbacks: 0, panelMicSamples: 0, panelMicBlockMax: 0,
+        panelMicSampleRate: 0, panelMicMaxGapMs: 0, panelMicLateCallbacks: 0,
+        panelMicFramesMade: 0, panelMicDropped: 0, panelMicBackpressure: 0, panelMicQueueMax: 0,
         unsupported: false,
         error: null,
       };
@@ -1729,6 +1821,10 @@
         `P139_AUDIO_BROWSER_RX_FRAMES=${s.audioWsRxFrames}`,
         `P139_AUDIO_PLAYBACK_COMPLETED_FRAMES=${s.audioPlaybackCompleted}`,
         `P139_AUDIO_MIC_WS_FRAMES=${s.audioMicWsFrames}`,
+        ...(this.wallPanel ? [
+          `P139_PANEL_MIC_CAPTURE=${s.panelMicSampleRate},${s.panelMicCallbacks},${s.panelMicSamples},${s.panelMicBlockMax},${Math.round(s.panelMicMaxGapMs)}`,
+          `P139_PANEL_MIC_QUEUE=${s.panelMicFramesMade},${s.panelMicDropped},${s.panelMicBackpressure},${s.panelMicQueueMax},${s.panelMicLateCallbacks}`,
+        ] : []),
       ];
     }
 

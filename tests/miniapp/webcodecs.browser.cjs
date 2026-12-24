@@ -123,6 +123,7 @@ async function checkLayout(page, label, fullScreen = false) {
 }
 
 async function main() {
+  await require("./panel-mic-pacing.cjs")();
   const browser = await chromium.launch({
     headless: true,
     executablePath: chromium.executablePath(),
@@ -2046,12 +2047,20 @@ async function main() {
             this.onopen?.();
           });
         }
-        send(data) { this.sent.push(JSON.parse(data)); }
+        send(data) {
+          if (typeof data === "string") this.sent.push(JSON.parse(data));
+          else {
+            this.binary ||= [];
+            this.binary.push({at: performance.now(), frame: Uint8Array.from(data)});
+            this.bufferedAmount += data.byteLength;
+            setTimeout(() => { this.bufferedAmount = 0; }, 1);
+          }
+        }
         close() { this.readyState = WebSocket.CLOSED; }
         emit(payload) { this.onmessage?.({data: JSON.stringify(payload)}); }
       };
       window.AudioContext = class {
-        constructor() { window.__panel.contexts = (window.__panel.contexts || 0) + 1; this.destination = {}; this.sampleRate = 16000; }
+        constructor() { window.__panel.contexts = (window.__panel.contexts || 0) + 1; this.destination = {}; this.sampleRate = 44100; this.currentTime = 0; }
         async resume() { this.state = "running"; (window.__panel.gestures ||= []).push(["resume", navigator.userActivation.isActive]); }
         async close() { this.state = "closed"; }
         createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
@@ -2240,6 +2249,19 @@ async function main() {
       return viewer === document.querySelector("#comelitCard")._intercomViewerElement && sockets.length === 2 &&
         viewer.liveSocket === sockets[1] && viewer._audioListening && viewer._audioContext === audio && audio?.state === "running";
     }), true);
+    // Actual panel viewer integration: after confirmed Answer + backend claim,
+    // one long Android-like audio callback must drain all complete frames.
+    await panelPage.evaluate(() => {
+      const {viewer, audio} = window.__panel;
+      audio.currentTime = 4096 / 44100;
+      viewer._micProcessor.onaudioprocess({playbackTime: audio.currentTime, inputBuffer: {
+        getChannelData: () => new Float32Array(4096).fill(0.25),
+      }});
+    });
+    await panelPage.waitForFunction(() => window.__panel.sockets[1].binary?.length === 4);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].binary.every((row, i, all) =>
+      row.frame.length === 321 && row.frame[0] === 0xa1 && (i === 0 || row.at - all[i-1].at >= 13))), true);
+    assert.equal(await hangup.textContent().then(x => x.trim()), "Отбой");
     // Independent toggles. Muting the microphone must not stop RX.
     await mic.click();
     assert.equal(await mic.getAttribute("aria-pressed"), "false");
