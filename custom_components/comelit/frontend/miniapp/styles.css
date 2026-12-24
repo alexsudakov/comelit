@@ -119,3 +119,11 @@ ha-card {
 @media (min-width: 1000px) {
   .miniapp-shell { width: min(100%, 1120px); }
 }
+
+/* Wall-call layout has its own app chrome and no Telegram changes. */
+html[data-host="panel"].wall-call-active, html[data-host="panel"].wall-call-active body {
+  background: #192330;
+}
+html[data-host="panel"].wall-call-active .miniapp-shell { width: 100%; padding: 0; }
+html[data-host="panel"].wall-call-active .panel-actions,
+html[data-host="panel"].wall-call-active .startup-status { display: none; }

@@ -82,6 +82,8 @@ class ComelitCard extends HTMLElement {
     this._rendered = false;
     this._focusedCallEventId = undefined;
     this._forceFullRender = false;
+    this._wallLayout = false;
+    this._wallOpenedEvent = null;
   }
 
   static getStubConfig() {
@@ -165,7 +167,8 @@ class ComelitCard extends HTMLElement {
       return;
     }
 
-    if (this._maybeFocusIncomingCall()) {
+    if (this._maybeFocusIncomingCall() || this._wallLayout !== this._wallCallActive()) {
+      if (this._wallLayout !== this._wallCallActive()) this._forceFullRender = true;
       this._render();
       return;
     }
@@ -458,6 +461,9 @@ class ComelitCard extends HTMLElement {
       return;
     }
 
+    const nextWall = this._wallCallActive();
+    if (this._wallLayout && !nextWall) this.endEntranceViewing();
+    this._wallLayout = nextWall;
     this._viewerGeneration += 1;
     this._viewerElement = undefined;
     this._webcodecsViewerElement = undefined;
@@ -472,7 +478,7 @@ class ComelitCard extends HTMLElement {
       this._selectedCamera = cameras[0].entityId;
     }
 
-    const intercomContent = this._renderIntercom();
+    const intercomContent = this._wallLayout ? this._renderWallCall() : this._renderIntercom();
     const surveillanceContent = this._renderSurveillance(cameras);
     const webcodecsEnabled = this._webcodecsEnabled();
     const webcodecsContent = webcodecsEnabled
@@ -810,9 +816,9 @@ class ComelitCard extends HTMLElement {
             .action-message { margin-top: 0; font-size: 0.9rem; line-height: 1.25; }
           }
         }
+        ${this._wallLayout ? this._wallStyles() : ""}
       </style>
-
-      <ha-card>
+      <ha-card${this._wallLayout ? ' class="wall-call"' : ""}>
         <div class="tabs">
           <button
             class="tab ${this._activeTab === "intercom" ? "active" : ""}"
@@ -948,6 +954,13 @@ class ComelitCard extends HTMLElement {
     }
 
     this._updateDoorActionUi(model, call);
+    if (this._wallLayout) {
+      if (this._hass.comelitStateFresh !== true && this._entranceIntent) {
+        this.endEntranceViewing("Связь с домофоном потеряна.");
+      }
+      this._maybeOpenWallCall();
+      this._updateWallControls();
+    }
 
     const cameraToggle = this.shadowRoot.querySelector(
       "[data-intercom-camera-toggle]",
@@ -1151,6 +1164,152 @@ class ComelitCard extends HTMLElement {
     return '<miniapp-webcodecs-viewer></miniapp-webcodecs-viewer>';
   }
 
+  _wallCallActive() {
+    if (!this._hass?.comelitWallPanelUI || !this._registryLoaded || this._activeTab !== "intercom") return false;
+    const call = this._callPresentation();
+    return Boolean(call.eventId && (call.active || (call.state === "error" && call.mediaAttached)));
+  }
+
+  _wallIcon(name) {
+    const paths = {
+      phone: "M5 4c1-1 3-.8 4 .3l2 3c.4.7.2 1.5-.4 2l-1.6 1.3c1.2 2.4 3 4.2 5.4 5.4l1.3-1.6c.5-.6 1.3-.8 2-.4l3 2c1.1 1 1.3 2.8.3 4-1.5 1.5-4 1.8-7 .5C8 18 5 15 3.5 9.5 3 7 3.6 5.4 5 4Z",
+      end: "M3 15c2.4-3.1 5.4-4.5 9-4.5s6.6 1.4 9 4.5v3h-5v-2.6a11 11 0 0 0-8 0V18H3z",
+      volume: "M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14",
+      volumeOff: "M3 9h4l5-4v14l-5-4H3zM16 9l5 6M21 9l-5 6",
+      mic: "M9 10V5a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0M12 18v4M9 22h6",
+      micOff: "M9 8V5a3 3 0 0 1 6 0v8M5 11a7 7 0 0 0 12 5M12 18v4M9 22h6M3 3l18 18",
+      bell: "M18 15v-5a6 6 0 0 0-12 0v5l-2 2h16zM10 20h4M3 3l18 18",
+      lock: "M6 11h12v10H6zM9 11V7a3 3 0 0 1 6 0v4M12 15v3",
+      gate: "M4 3v18M20 3v18M6 6h12v14H6zM10 6v14M14 6v14",
+      home: "M3 11l9-8 9 8M6 10v11h12V10M10 21v-7h4v7",
+    };
+    return `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${paths[name]}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  }
+
+  _wallStyles() {
+    return `
+      :host { --comelit-gap: 0px; color: #f0f5fb; }
+      ha-card.wall-call { display: block; box-sizing: border-box; height: min(100vh, 560px); max-width: 760px;
+        margin: 0 auto; padding: 8px 12px 12px; background: #192330; color: #f0f5fb; border: 0; border-radius: 0; }
+      .wall-call .tabs { display: none; }
+      .wall-call [data-tab-panel="intercom"]:not([hidden]) { display: block; width: 100%; padding: 0; height: 100%; }
+      .wall-call [hidden] { display: none !important; }
+      .wall-screen { height: 100%; display: grid; grid-template-rows: 52px minmax(0, 1fr); gap: 4px; }
+      .wall-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+      .wall-header strong { display: block; font-size: 21px; line-height: 1.1; }
+      .wall-header span { display: block; font-size: 15px; color: #b7c5d5; line-height: 1.3; }
+      .wall-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(92px, 23%); gap: 12px; min-height: 0; }
+      .wall-left { display: grid; grid-template-rows: minmax(0, 1fr) auto 96px; gap: 6px; min-width: 0; min-height: 0; }
+      .wall-video { display: grid; min-height: 0; background: #080e16; border-radius: 16px; overflow: hidden; }
+      .wall-video #intercom-viewer { grid-area: 1 / 1; min-height: 0; display: grid; align-items: center; justify-items: center;
+        color: #b7c5d5; font-size: 15px; text-align: center; }
+      .wall-video miniapp-webcodecs-viewer { width: 100%; height: 100%; min-height: 0; }
+      .wall-retry { grid-area: 1 / 1; align-self: end; justify-self: center; margin: 6px; }
+      .wall-access { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; min-height: 0; }
+      .wall-side { display: flex; flex-direction: column; min-height: 0; gap: 8px; background: #263444; padding: 7px; border-radius: 18px; }
+      .wall-side button { flex: 1 1 0; }
+      .wall-call button { border: 0; border-radius: 14px; background: #354557; color: #f0f5fb; font-family: inherit; line-height: 1.15;
+        font-size: 15px; font-weight: 600; min-width: 48px; min-height: 48px; padding: 6px; display: flex;
+        flex-direction: column; align-items: center; justify-content: center; gap: 8px; cursor: pointer; text-align: center; }
+      .wall-call button svg { width: 27px; height: 27px; flex: none; }
+      .wall-call button [data-wall-label], .wall-call button small { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+      .wall-call button[data-wall-home] { width: 50px; height: 48px; flex: none; }
+      .wall-call button[data-answer] { background: #116b47; }
+      .wall-call button[data-hangup] { background: #b6323d; }
+      .wall-call button[aria-pressed="true"] { background: #315345; color: #ddf8e9; }
+      .wall-call button:disabled { opacity: .48; cursor: default; }
+      .wall-call button small { font-size: 12px; line-height: 1.1; font-weight: 400; }
+      .wall-call button small:empty { display: none; }
+      .wall-message { color: #b7c5d5; font-size: 13px; line-height: 1.15; min-height: 16px; overflow-wrap: anywhere; }
+      .wall-message .error { color: #ffb8bf; }
+      .wall-message [role="status"] { display: block; margin-top: 2px; }
+      .wall-message [role="status"]:empty { display: none; }
+      .wall-label { font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+      @media (max-height: 450px) { .wall-left { grid-template-rows: minmax(0,1fr) auto 80px; } .wall-call button { gap: 5px; font-size: 14px; } }
+    `;
+  }
+
+  _renderWallCall() {
+    const call = this._callPresentation();
+    const button = (action, attr, icon, label) => `<button type="button" data-wall-action="${action}" ${attr} disabled>${this._wallIcon(icon)}<span data-wall-label>${label}</span></button>`;
+    const door = (id, icon, label) => `<button type="button" data-door-action="${id}">${this._wallIcon(icon)}<span data-wall-label>${label}</span><small data-wall-door-status></small></button>`;
+    return `<div class="wall-screen">
+      <header class="wall-header"><div><strong data-call-panel>${call.panel === "gate" ? "Калитка" : "Подъезд"}</strong><span data-call-state>${escapeHtml(call.label)}</span></div>
+      <button type="button" data-wall-home aria-label="В HomeHabit" title="В HomeHabit">${this._wallIcon("home")}</button></header>
+      <div class="wall-grid"><div class="wall-left">
+        <div class="wall-video"><div id="intercom-viewer">${call.panel === "gate" ? "Камера калитки недоступна" : "Подключение камеры…"}</div>
+        <button type="button" class="wall-retry" data-wall-retry hidden>Повторить видео</button></div>
+        <div class="wall-message"><span class="wall-label">Доступ</span> <span data-wall-status role="status"></span> <span data-door-action-message role="status"></span></div>
+        <div class="wall-access">${door("entrance", "lock", "Открыть подъезд")}${door("gate", "gate", "Открыть калитку")}</div>
+      </div><aside class="wall-side">
+        ${button("answer", "data-answer", "phone", "Ответить")}
+        ${button("listen", "data-listen hidden", "volumeOff", "Звук выкл.")}
+        ${button("mic", "data-mic hidden", "micOff", "Микр. выкл.")}
+        ${button("hangup", "data-hangup", "end", "Отклонить")}
+        ${button("mute-ring", "data-wall-mute", "bell", "Откл. звонок")}
+      </aside></div></div>`;
+  }
+
+  _openWallAttached() {
+    const call = this._callPresentation();
+    const model = this._intercomModel();
+    const camera = this._cameraPresentation(model);
+    if (!this._wallLayout || this._hass?.comelitStateFresh !== true || this._entranceIntent || this._intercomViewerElement ||
+        !call.eventId || call.panel !== "entrance" || !call.mediaAttached ||
+        (!["ringing", "answering", "in_call"].includes(call.state) && model.callState?.state?.attributes?.last_error !== "answer_unconfirmed") ||
+        camera.channelState !== "attached" || !this._canOpenEntrance(model)) return false;
+    this._wallOpenedEvent = call.eventId;
+    this._entranceIntent = {entityId: camera.entityId, eventId: call.eventId,
+      callState: call.state, callEventId: call.eventId, generation: ++this._intercomViewerGeneration};
+    this._entranceParkUntil = 0;
+    this._mountIntercomViewer();
+    return true;
+  }
+
+  _maybeOpenWallCall() {
+    const call = this._callPresentation();
+    if (call.state === "ringing" && call.eventId !== this._wallOpenedEvent && !this._entranceIntent &&
+        !this._intercomViewerElement && this.isConnected) this._openWallAttached();
+  }
+
+  _updateWallControls() {
+    if (!this._wallLayout || !this._hass) return;
+    const call = this._callPresentation();
+    const viewer = this._intercomViewerElement;
+    const state = viewer?.wallControlState?.() || {};
+    const fresh = this._hass.comelitStateFresh === true && !document.hidden && this._hass.comelitHostActive?.() !== false;
+    const inCall = call.state === "in_call" || state.phase === "in_call";
+    const ringing = call.state === "ringing" && !inCall;
+    const set = (action, visible, enabled, label, icon, pressed) => {
+      const button = this.shadowRoot.querySelector(`[data-wall-action="${action}"]`);
+      if (!button) return;
+      button.hidden = !visible;
+      button.disabled = !fresh || !enabled;
+      button.querySelector("[data-wall-label]").textContent = label;
+      if (button.dataset.icon !== icon) {
+        button.querySelector("svg")?.remove();
+        button.insertAdjacentHTML("afterbegin", this._wallIcon(icon));
+        button.dataset.icon = icon;
+      }
+      if (pressed !== undefined) button.setAttribute("aria-pressed", String(pressed));
+    };
+    const mute = this._hass.comelitPanelMuteState?.() || {};
+    set("answer", ringing, state.answer, "Ответить", "phone");
+    set("listen", inCall, state.listen, state.listening ? "Звук вкл." : state.rxPending ? "Звук …" : "Звук выкл.", state.rxRequested ? "volume" : "volumeOff", Boolean(state.rxRequested));
+    set("mic", inCall, state.mic, state.micOn ? "Микр. вкл." : state.micPending ? "Микр. …" : "Микр. выкл.", state.micOn ? "mic" : "micOff", Boolean(state.micOn || state.micPending));
+    set("hangup", true, state.hangup, ringing ? "Отклонить" : "Завершить", "end");
+    set("mute-ring", ringing, !mute.disabled, mute.accepted ? "Запрос принят" : "Откл. звонок", "bell");
+    const status = this.shadowRoot.querySelector("[data-wall-status]");
+    if (status) status.textContent = !fresh ? "Связь недоступна" : [state.message, mute.message].filter(Boolean).join(" · ");
+    const retry = this.shadowRoot.querySelector("[data-wall-retry]");
+    if (retry) {
+      const attempted = this._wallOpenedEvent === call.eventId;
+      retry.hidden = !(fresh && !viewer && !this._entranceIntent && (attempted || call.state !== "ringing") &&
+        call.panel === "entrance" && this._cameraPresentation(this._intercomModel()).channelState === "attached");
+      retry.textContent = attempted ? "Повторить видео" : "Показать видео";
+    }
+  }
+
   _renderIntercom() {
     if (!this._hass) {
       return '<div class="notice">Ожидание Home Assistant…</div>';
@@ -1278,6 +1437,17 @@ class ComelitCard extends HTMLElement {
   }
 
   _bindHandlers() {
+    if (this._wallLayout) {
+      this.shadowRoot.querySelector("[data-wall-home]")?.addEventListener("click", () => this._hass?.comelitPanelHome?.());
+      this.shadowRoot.querySelector("[data-wall-retry]")?.addEventListener("click", () => this._openWallAttached());
+      for (const button of this.shadowRoot.querySelectorAll("[data-wall-action]")) {
+        button.addEventListener("click", () => {
+          if (button.disabled || this._hass?.comelitStateFresh !== true || document.hidden) return;
+          if (button.dataset.wallAction === "mute-ring") this._hass.comelitPanelMute?.();
+          else this._intercomViewerElement?.wallAction?.(button.dataset.wallAction);
+        });
+      }
+    }
     for (const button of this.shadowRoot.querySelectorAll("[data-tab]")) {
       button.addEventListener("click", () => {
         this._setActiveTab(button.dataset.tab);
@@ -1484,7 +1654,8 @@ class ComelitCard extends HTMLElement {
   }
 
   async _pressDoor(panel) {
-    if (!this._hass || (panel !== "entrance" && panel !== "gate")) {
+    if (!this._hass || (panel !== "entrance" && panel !== "gate") ||
+        (this._wallLayout && (this._hass.comelitStateFresh !== true || document.hidden))) {
       return;
     }
 
@@ -1539,14 +1710,17 @@ class ComelitCard extends HTMLElement {
         continue;
       }
       const door = this._doorPresentation(panel, model, call);
-      button.disabled = door.disabled;
-      button.textContent =
+      button.disabled = door.disabled || (this._wallLayout && this._hass.comelitStateFresh !== true);
+      const label = button.querySelector("[data-wall-label]") || button;
+      label.textContent =
         door.inFlight
           ? "Отправка…"
           : panel === "entrance"
             ? "Открыть подъезд"
             : "Открыть калитку";
 
+      const wallStatus = button.querySelector("[data-wall-door-status]");
+      if (wallStatus) wallStatus.textContent = door.disabled ? door.status : "";
       const panelRoot = this.shadowRoot.querySelector(
         `[data-intercom-panel="${panel}"]`,
       );
@@ -1713,6 +1887,7 @@ class ComelitCard extends HTMLElement {
         return;
       }
       const viewer = document.createElement("miniapp-webcodecs-viewer");
+      viewer.wallPanel = this._wallLayout && Boolean(intent.eventId);
       viewer.embedded = true;
       viewer.eventId = intent.eventId;
       viewer.cameras = [{
@@ -1741,8 +1916,12 @@ class ComelitCard extends HTMLElement {
         }
         this._updateDynamicState();
       });
+      viewer.addEventListener("comelit-wall-controls", () => {
+        if (this._intercomViewerElement === viewer) this._updateWallControls();
+      });
       this._intercomViewerElement = viewer;
       target.replaceChildren(viewer);
+      if (this._wallLayout) this._updateWallControls();
     } catch (_) {
       if (intent === this._entranceIntent) {
         this.endEntranceViewing("Видео подъезда недоступно.");

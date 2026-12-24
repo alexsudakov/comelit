@@ -1782,6 +1782,7 @@
   }
 
   function requirePairing() {
+    document.documentElement.classList.remove("wall-call-active");
     setFatal("Доступ панели завершён. Получите новый код сопряжения в настройках Comelit в Home Assistant.");
     ++panelGeneration;
     ++stateReadGeneration;
@@ -1868,6 +1869,7 @@
   };
 
   function closePanel() {
+    document.documentElement.classList.remove("wall-call-active");
     if (refreshTimer) {
       clearInterval(refreshTimer);
       refreshTimer = null;
@@ -1939,6 +1941,14 @@
       states: bootstrap.states || {},
       comelitMiniApp: true,
       comelitPanel: panelMode,
+      comelitWallPanelUI: panelMode,
+      comelitPanelHome: panelMode ? closePanel : undefined,
+      comelitPanelMute: panelMode ? mutePanelRing : undefined,
+      comelitPanelMuteState: panelMode ? () => ({
+        disabled: panelMute.disabled || panelMute.hidden,
+        accepted: panelMute.textContent === "Остановка запрошена",
+        message: panelMuteStatus.textContent,
+      }) : undefined,
       comelitHostActive: hostAdapter.isActive,
       comelitStateFresh: true,
       refreshComelitState: () => refreshState({fresh: true}),
@@ -2003,9 +2013,11 @@
     if (hass) {
       hass.states = result.states || {};
       hass.comelitStateFresh = true;
-      card.hass = hass;
       if (panelMode) {
         const call = panelCall();
+        document.documentElement.classList.toggle("wall-call-active", Boolean(call?.attributes?.event_id &&
+          (["ringing", "answering", "in_call", "ending"].includes(call.state) ||
+           (call.state === "error" && call.attributes.media_attached === true))));
         const eventId = call?.attributes?.event_id || "";
         panelMute.hidden = call?.state !== "ringing";
         if (panelMute.hidden || panelMute.dataset.event !== eventId) {
@@ -2017,6 +2029,7 @@
           panelMute.textContent = "Выключить звонок";
         }
       }
+      card.hass = hass;
       startupStatus.classList.add("ready");
     }
   }
@@ -2181,6 +2194,29 @@
     }
   }
 
+  async function mutePanelRing() {
+    const call = panelCall();
+    const eventId = call?.attributes?.event_id;
+    if (!eventId || call.state !== "ringing" || panelMute.disabled || panelMute.hidden ||
+        hass?.comelitStateFresh !== true || document.hidden || !panelStarted || exitAttempted) return;
+    const generation = panelGeneration;
+    panelMute.disabled = true;
+    panelMuteStatus.textContent = "";
+    card._updateWallControls?.();
+    try {
+      await postSession("panel/mute", {event_id: eventId});
+      if (generation === panelGeneration && panelMute.dataset.event === eventId) {
+        panelMute.textContent = "Остановка запрошена";
+      }
+    } catch (_) {
+      if (generation !== panelGeneration || panelMute.dataset.event !== eventId || panelMute.hidden) return;
+      panelMute.disabled = false;
+      panelMuteStatus.textContent = "Остановка звонка не подтверждена.";
+    } finally {
+      if (generation === panelGeneration && panelMute.dataset.event === eventId) card._updateWallControls?.();
+    }
+  }
+
   if (panelMode) {
     panelExit.hidden = false;
     panelExit.addEventListener("click", closePanel);
@@ -2196,24 +2232,7 @@
         button.disabled = false;
       }
     });
-    panelMute.addEventListener("click", async () => {
-      const eventId = panelCall()?.attributes?.event_id;
-      if (!eventId || panelMute.disabled) return;
-      const generation = panelGeneration;
-      panelMute.disabled = true;
-      panelMuteStatus.textContent = "";
-      try {
-        await postSession("panel/mute", {event_id: eventId});
-        if (generation === panelGeneration && panelMute.dataset.event === eventId) {
-          panelMute.textContent = "Остановка запрошена";
-        }
-      } catch (_) {
-        if (generation !== panelGeneration || panelMute.dataset.event !== eventId ||
-            panelMute.hidden) return;
-        panelMute.disabled = false;
-        panelMuteStatus.textContent = "Остановка звонка не подтверждена.";
-      }
-    });
+    panelMute.addEventListener("click", mutePanelRing);
     hostAdapter.visibility(() => refreshState().catch(() => {}));
     startPanel();
   } else {
