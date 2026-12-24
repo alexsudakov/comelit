@@ -2112,8 +2112,7 @@ async function main() {
             window.__panel.resolveMic = () => {
               const track = {enabled: true, readyState: "live", muted: false, stopped: false,
                 stop() { this.stopped = true; this.readyState = "ended"; }, addEventListener() {},
-                getSettings() { return {echoCancellation: true, noiseSuppression: false, autoGainControl: false,
-                  sampleRate: 16000, channelCount: 1}; }};
+                getSettings() { return {...options.audio, sampleRate: 44100, channelCount: 1}; }};
               (window.__panel.tracks ||= []).push(track);
               resolve({getTracks: () => [track], getAudioTracks: () => [track]});
             };
@@ -2300,7 +2299,7 @@ async function main() {
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].sent.find(x => x.action === "claim").binding), 4);
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.gestures), [["resume", true], ["getUserMedia", true]]);
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.captureOptions),
-      [{audio: {echoCancellation: true, noiseSuppression: false, autoGainControl: false}}]);
+      [{audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}}]);
     await panelPage.evaluate(() => {
       window.__panel.sockets[1].emit({type: "audio", v: 1, tx: true, binding: 4, mic: "ready", rx: "ready", subscribed: true, call_phase: "in_call"});
       window.__panel.audio = window.__panel.viewer._audioContext;
@@ -2334,7 +2333,7 @@ async function main() {
       row.frame.length === 5 + 4 * 322 && row.frame[0] === 0xa2 && new DataView(row.frame.buffer).getUint32(1) === 4)), true);
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer._audioContext.sampleRate), 16000);
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer._stats.panelAudioContext), "16000,16000,0");
-    assert.equal(await panelPage.evaluate(() => window.__panel.viewer._stats.panelMicSettings), "1,0,0,16000,1");
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer._stats.panelMicSettings), "0,0,0,44100,1");
     assert.equal(await hangup.textContent().then(x => x.trim()), "Отбой");
     // Independent toggles. Muting the microphone must not stop RX.
     await mic.click();
@@ -2438,6 +2437,8 @@ async function main() {
     await mic.click(); // cancel the staged, not-yet-resolved permission
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer._panelAnswerAudio), null);
     await mic.click(); // a new manual request
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.captureOptions.at(-1)),
+      {audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
 
     await panelPage.evaluate(() => {
       window.__panel.manualContext = window.__panel.viewer._audioContext;

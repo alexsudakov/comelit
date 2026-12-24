@@ -29,6 +29,12 @@
   const PANEL_RX_LEAD_SECONDS = 0.20;
   const PANEL_RX_START_SECONDS = 0.10;
 
+  function panelMicConstraints() {
+    // On the tested PanelPRO WebView, the raw profile was audibly
+    // cleaner than the AEC-enabled profile even with an AudioWorklet.
+    return {echoCancellation: false, noiseSuppression: false, autoGainControl: false};
+  }
+
   function safeEntityId(value) {
     const entityId = String(value || "");
     return /^camera\.[a-zA-Z0-9_]+$/.test(entityId) ? entityId : "";
@@ -375,9 +381,7 @@
         // tracks remain disabled, with no processor or transport claim.
         const devices = navigator.mediaDevices;
         if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
-        devices.getUserMedia({audio: {
-          echoCancellation: true, noiseSuppression: false, autoGainControl: false,
-        }}).then(stream => {
+        devices.getUserMedia({audio: panelMicConstraints()}).then(stream => {
           if (this._panelAnswerAudio !== stage || stage.txDone || !this._audioCurrent(socket)) {
             for (const track of stream.getTracks()) track.stop();
             return;
@@ -642,11 +646,9 @@
         if (!prepared && !devices?.getUserMedia) throw new Error("microphone_unavailable");
         const context = prepared?.context || this._audioContextForGesture();
         const resumed = prepared ? Promise.resolve(context.state === "running") : context.resume().then(() => true, () => false);
-        // Keep echo cancellation in both paths. On PanelPRO, isolate the
-        // remaining capture processing from the matched 16 kHz baseline.
-        const audio = this.wallPanel
-          ? {echoCancellation: true, noiseSuppression: false, autoGainControl: false}
-          : {echoCancellation: true};
+        // Use the same raw capture profile for the staged Answer and
+        // manual PanelPRO microphone. Ordinary viewers retain AEC.
+        const audio = this.wallPanel ? panelMicConstraints() : {echoCancellation: true};
         if (!prepared) stream = await devices.getUserMedia({audio});
         if (request !== this._audioRequest || !this._audioCurrent(socket) ||
             context !== this._audioContext) {
@@ -696,15 +698,20 @@
     }
 
     async _preparePanelMicWorklet(context) {
-      if (!context.audioWorklet?.addModule || !globalThis.AudioWorkletNode) return null;
-      // The panel index serves a versioned same-origin module. Leave CSP and
-      // the HA/Telegram capture paths unchanged; unsupported browsers fall back.
-      const script = document.querySelector?.('script[src$="/miniapp/webcodecs.js"]');
-      if (!script?.src) return null;
+      const fallback = reason => {
+        // Do not log URLs, exception details, credentials or samples.
+        console.warn("P139_PANEL_MIC_WORKLET_FALLBACK=" + reason);
+        return null;
+      };
+      if (!context.audioWorklet?.addModule || !globalThis.AudioWorkletNode) return fallback("unsupported");
+      // The panel index serves a versioned same-origin module. Keep version
+      // parity with the loaded script rather than mixing incompatible assets.
+      const script = document.querySelector?.('script[src$="/miniapp/webcodecs.js"],script[src="miniapp/webcodecs.js"]');
+      if (!script?.src) return fallback("script_missing");
       let timer;
       try {
         const url = new URL("panel-mic-worklet.js", script.src);
-        if (url.origin !== location.origin) return null;
+        if (url.origin !== location.origin) return fallback("origin_mismatch");
         await Promise.race([
           context.audioWorklet.addModule(url.href),
           new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("worklet_timeout")), 3000); }),
@@ -714,7 +721,7 @@
           channelCount: 1, channelCountMode: "explicit",
         });
       } catch (_) {
-        return null;
+        return fallback("module_or_node_failed");
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
