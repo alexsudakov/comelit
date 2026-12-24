@@ -99,6 +99,20 @@
       width: 100%; height: 100%; max-width: 100%; max-height: 100%;
       object-fit: contain; background: #000;
     }
+    .panel-video-status {
+      position:absolute; inset:0; display:flex; flex-direction:column; gap:12px;
+      align-items:center; justify-content:center; padding:16px; text-align:center;
+      color:#b7c5d5; font:15px/1.35 system-ui,sans-serif; background:#080e16;
+      pointer-events:none;
+    }
+    .panel-video-status[hidden], .panel-video-status button[hidden] { display:none; }
+    .panel-video-status button { min-width:44px; min-height:44px; padding:8px 16px;
+      border:0; border-radius:12px; background:#354557; color:#f0f5fb;
+      font:600 15px system-ui,sans-serif; pointer-events:auto; cursor:pointer; }
+    :host([data-panel-surveillance]) .miniapp-video-error {
+      height:100%; display:grid; place-items:center; text-align:center;
+      background:#080e16; color:#b7c5d5; font:15px/1.35 system-ui,sans-serif;
+    }
     .miniapp-video-label {
       padding: 8px 10px; background: var(--card-background-color, #fff);
       color: var(--primary-text-color, #111827);
@@ -186,6 +200,9 @@
       this._failed = false;
       this._requestGeneration = 0;
       this._diagnostics = null;
+      this._panelStatus = null;
+      this._panelPlay = null;
+      this._panelStartupTimer = null;
     }
 
     setConfig(config) {
@@ -203,6 +220,8 @@
     }
 
     disconnectedCallback() {
+      this._clearPanelStartupTimer();
+      this._logPanelFallback("disconnect");
       if (this._playbackMode === "webrtc" && !this._webrtcFallbackStarted) {
         this._reportDiagnostics("fallback", {reason: "navigate"});
       } else if (this._playbackMode === "mse") {
@@ -212,9 +231,30 @@
       this._destroyPlayback();
       this._video = null;
       this._labelElement = null;
+      this._panelStatus = this._panelPlay = null;
+    }
+
+    _clearPanelStartupTimer() {
+      if (this._panelStartupTimer !== null) clearTimeout(this._panelStartupTimer);
+      this._panelStartupTimer = null;
+    }
+
+    _logPanelFallback(reason) {
+      if (!this._config?.comelit_wall_surveillance || !this._video) return;
+      try {
+        const stats = this._mediaMilestoneCounters(this._video);
+        console.info(`COMELIT_PANEL_SURVEILLANCE_FALLBACK=${this._config.entity},${stats.total_video_frames ?? "n/a"},${stats.video_width ?? "n/a"},${stats.video_height ?? "n/a"},${reason}`);
+      } catch (_) {
+        // Diagnostic readback must never interfere with transport teardown.
+      }
     }
 
     _setTransportLabel(transport) {
+      if (this._panelStatus && String(transport || "").includes("нажмите Play")) {
+        this._panelStatus.hidden = false;
+        this._panelStatus.querySelector("span").textContent = "Для просмотра нажмите «Воспроизвести».";
+        this._panelPlay.hidden = false;
+      }
       if (!this._labelElement) {
         return;
       }
@@ -324,6 +364,13 @@
     }
 
     _showPlaybackError(message) {
+      if (this._config?.comelit_wall_surveillance) {
+        this._clearPanelStartupTimer();
+        this._logPanelFallback("unavailable");
+        // Invalidate all pending fallback/manifest requests before teardown.
+        this._requestGeneration += 1;
+        this._panelStatus = this._panelPlay = null;
+      }
       this._failed = true;
       this._destroyPlayback();
       this._video = null;
@@ -1689,6 +1736,10 @@
       video.setAttribute("playsinline", "");
       video.setAttribute("webkit-playsinline", "");
       video.addEventListener("playing", () => {
+        if (this._panelStatus && video === this._video && video.videoWidth > 0 && video.readyState >= 2) {
+          this._clearPanelStartupTimer();
+          this._panelStatus.hidden = true;
+        }
         this._reportDiagnostics("hls_state", {
           state: "playing",
           counters: this._videoCounters(video),
@@ -1714,6 +1765,30 @@
       });
       this._video = video;
       stage.appendChild(video);
+      if (this._config.comelit_wall_surveillance) {
+        this.setAttribute("data-panel-surveillance", "");
+        const overlay = document.createElement("div");
+        overlay.className = "panel-video-status";
+        overlay.setAttribute("role", "status");
+        const message = document.createElement("span");
+        message.textContent = "Подключаем резервный поток…";
+        const play = document.createElement("button");
+        play.type = "button";
+        play.textContent = "Воспроизвести";
+        play.hidden = true;
+        play.addEventListener("click", async () => {
+          if (!this.isConnected || this._video !== video || this._panelPlay !== play) return;
+          video.muted = true;
+          try { await video.play(); }
+          catch (_) {
+            if (this._video === video && this._panelPlay === play) message.textContent = "Не удалось запустить видео. Повторите.";
+          }
+        });
+        overlay.append(message, play);
+        stage.appendChild(overlay);
+        this._panelStatus = overlay;
+        this._panelPlay = play;
+      }
       shell.appendChild(stage);
 
       if (this._config.show_name !== false) {
@@ -1730,6 +1805,15 @@
       this._firstHlsFrameSeen = false;
       this._webrtcFallbackStarted = false;
       this._startDiagnostics(entityId, generation);
+      if (this._config.comelit_wall_surveillance) {
+        // Preserve the existing MSE → WebRTC → HLS chain, but do not
+        // leave a dead source as an unexplained black screen indefinitely.
+        this._panelStartupTimer = setTimeout(() => {
+          if (this.isConnected && this._requestGeneration === generation && this._video === video &&
+              this._panelStatus && !this._panelStatus.hidden)
+            this._showPlaybackError("Видеопоток не появился.");
+        }, 40000);
+      }
 
       this._openMSE(entityId, generation);
     }

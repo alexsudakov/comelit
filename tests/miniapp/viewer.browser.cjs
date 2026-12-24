@@ -7,13 +7,13 @@ const hostPath = path.resolve(
   "../../custom_components/comelit/frontend/miniapp/host.js",
 );
 
-async function newViewer(page) {
+async function newViewer(page, panel = false) {
   await page.setContent(
     '<div id="comelitCard"></div><div id="startupStatus"></div>' +
     '<div id="fatalError"></div>',
   );
   await page.addScriptTag({ path: hostPath });
-  await page.evaluate(() => {
+  await page.evaluate(panel => {
     const Viewer = customElements.get("miniapp-picture-entity");
     Viewer.prototype._openMSE = function () {};
     Viewer.prototype._openWebRTC = function () {};
@@ -21,7 +21,8 @@ async function newViewer(page) {
     outer.attachShadow({ mode: "open" });
     document.body.appendChild(outer);
     const viewer = new Viewer();
-    viewer.setConfig({ entity: "camera.parking_6048", show_name: true });
+    viewer.setConfig({ entity: "camera.parking_6048", show_name: !panel,
+      ...(panel ? {comelit_wall_surveillance:true} : {}) });
     viewer.hass = {
       states: {
         "camera.parking_6048": {
@@ -31,7 +32,7 @@ async function newViewer(page) {
     };
     outer.shadowRoot.appendChild(viewer);
     window.testViewer = viewer;
-  });
+  }, panel);
 }
 
 async function main() {
@@ -82,6 +83,58 @@ async function main() {
     assert.ok(measurements.videoHeight <= 320, JSON.stringify(measurements));
     assert.ok(measurements.videoWidth <= 390, JSON.stringify(measurements));
     assert.match(measurements.label, /HLS · первый кадр [\d.]+ с/);
+
+    const panelFailurePage = await browser.newPage({viewport:{width:480,height:480}});
+    const panelFailureLogs = [];
+    panelFailurePage.on("console",message=>panelFailureLogs.push(message.text()));
+    await panelFailurePage.clock.install();
+    await newViewer(panelFailurePage,true);
+    const panelFailure = panelFailurePage.locator(".panel-video-status");
+    await panelFailure.waitFor();
+    assert.match(await panelFailure.textContent(), /Подключаем резервный поток/);
+    assert.deepEqual(await panelFailurePage.evaluate(()=>({
+      controls:window.testViewer._video.controls,muted:window.testViewer._video.muted,
+    })),{controls:false,muted:true});
+    await panelFailurePage.evaluate(()=>{
+      window.testViewer._setTransportLabel("HLS · нажмите Play");
+      window.testViewer._video.play = async ()=>{window.panelPlay=true};
+    });
+    await panelFailurePage.getByRole("button",{name:"Воспроизвести"}).click();
+    assert.equal(await panelFailurePage.evaluate(()=>window.panelPlay),true);
+    const generation = await panelFailurePage.evaluate(()=>window.testViewer._requestGeneration);
+    await panelFailurePage.clock.runFor(40001);
+    assert.match(await panelFailurePage.locator(".miniapp-video-error").textContent(),/Камера недоступна/);
+    assert.equal(await panelFailurePage.evaluate(()=>window.testViewer._requestGeneration),generation+1);
+    assert.equal(await panelFailurePage.locator("video").count(),0);
+    assert.ok(panelFailureLogs.some(line=>/^COMELIT_PANEL_SURVEILLANCE_FALLBACK=camera\.parking_6048,(?:\d+|n\/a),0,0,unavailable$/.test(line)),
+      "Fallback counters must be numeric or explicitly unavailable");
+    await panelFailurePage.close();
+
+    const panelPlayingPage = await browser.newPage();
+    await panelPlayingPage.clock.install();
+    await newViewer(panelPlayingPage,true);
+    await panelPlayingPage.evaluate(()=>{
+      const video=window.testViewer._video;
+      Object.defineProperty(video,"videoWidth",{value:640});
+      Object.defineProperty(video,"videoHeight",{value:360});
+      Object.defineProperty(video,"readyState",{value:2});
+      video.dispatchEvent(new Event("playing"));
+    });
+    assert.equal(await panelPlayingPage.locator(".panel-video-status").isHidden(),true);
+    await panelPlayingPage.clock.runFor(40001);
+    assert.equal(await panelPlayingPage.evaluate(()=>window.testViewer._failed),false,
+      "Useful playback must cancel the startup deadline");
+    assert.equal(await panelPlayingPage.locator("video").count(),1);
+    await panelPlayingPage.close();
+
+    const panelClosePage = await browser.newPage();
+    await panelClosePage.clock.install();
+    await newViewer(panelClosePage,true);
+    await panelClosePage.evaluate(()=>window.testViewer.remove());
+    await panelClosePage.clock.runFor(40001);
+    assert.equal(await panelClosePage.evaluate(()=>window.testViewer._failed),false,
+      "Navigation must cancel the panel startup timeout");
+    await panelClosePage.close();
 
     async function verifyFallback(iceState, earliest, latest) {
       const fallbackPage = await browser.newPage();
