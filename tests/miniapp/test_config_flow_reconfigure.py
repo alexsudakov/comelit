@@ -269,13 +269,35 @@ def test_visitor_recording_option_defaults_off_and_preserves_panel_settings(conf
     assert record.default is False
     existing = dict(entry.options)
     result = asyncio.run(flow.async_step_init({**existing, module.CONF_RECORD_VISITOR_AUDIO: True}))
-    assert result["data"] == {**existing, module.CONF_RECORD_VISITOR_AUDIO: True, module.CONF_RECORD_VISITOR_AUDIO_REVISION: 1}
+    assert result["data"] == {**existing, module.CONF_RECORD_VISITOR_AUDIO: True, module.CONF_RECORD_VISITOR_AUDIO_FULL_CLIP: False, module.CONF_RECORD_VISITOR_AUDIO_REVISION: 1}
     entry.options = result["data"]
     form = asyncio.run(flow.async_step_init())
     record = next(marker for marker in form["data_schema"].schema if marker.schema == module.CONF_RECORD_VISITOR_AUDIO)
     assert record.default is True
     result = asyncio.run(flow.async_step_init({**existing, module.CONF_RECORD_VISITOR_AUDIO: False}))
-    assert result["data"] == {**existing, module.CONF_RECORD_VISITOR_AUDIO: False, module.CONF_RECORD_VISITOR_AUDIO_REVISION: 2}
+    assert result["data"] == {**existing, module.CONF_RECORD_VISITOR_AUDIO: False, module.CONF_RECORD_VISITOR_AUDIO_FULL_CLIP: False, module.CONF_RECORD_VISITOR_AUDIO_REVISION: 2}
     entry.options = result["data"]
     result = asyncio.run(flow.async_step_init({**existing, module.CONF_RECORD_VISITOR_AUDIO: True}))
     assert result["data"][module.CONF_RECORD_VISITOR_AUDIO_REVISION] == 3
+
+
+def test_full_clip_requires_explicit_opt_in_and_changes_consent_revision(config_flow_module):
+    module = config_flow_module
+    entry = _entry(module)
+    entry.options.update({"panel_enabled": True, "panel_generation": 7, "miniapp_allowed_user_ids": "100", "miniapp_surveillance_label": "CCTV", module.CONF_RECORD_VISITOR_AUDIO: True, module.CONF_RECORD_VISITOR_AUDIO_REVISION: 1})
+    flow = module.ComelitOptionsFlow()
+    flow.config_entry = entry
+    flow.async_show_form = lambda **kwargs: kwargs
+    flow.async_create_entry = lambda **kwargs: kwargs
+    form = asyncio.run(flow.async_step_init())
+    assert next(m for m in form["data_schema"].schema if m.schema == module.CONF_RECORD_VISITOR_AUDIO_FULL_CLIP).default is False
+    same = asyncio.run(flow.async_step_init(dict(entry.options)))["data"]
+    assert not same[module.CONF_RECORD_VISITOR_AUDIO_FULL_CLIP]
+    assert same[module.CONF_RECORD_VISITOR_AUDIO_REVISION] == 1
+    on = asyncio.run(flow.async_step_init({**same, module.CONF_RECORD_VISITOR_AUDIO_FULL_CLIP: True}))["data"]
+    assert on[module.CONF_RECORD_VISITOR_AUDIO_FULL_CLIP]
+    assert on[module.CONF_RECORD_VISITOR_AUDIO_REVISION] == 2
+    entry.options = on
+    off = asyncio.run(flow.async_step_init({**on, module.CONF_RECORD_VISITOR_AUDIO: False}))["data"]
+    assert not off[module.CONF_RECORD_VISITOR_AUDIO_FULL_CLIP]
+    assert off[module.CONF_RECORD_VISITOR_AUDIO_REVISION] == 3

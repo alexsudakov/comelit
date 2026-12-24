@@ -787,3 +787,17 @@ def test_decoder_seed_pps_binding_and_bounded_identity(reason):
             for i in range(1, 5):
                 cache.observe_packet(_rtp_packet(i+1, 100+i*100, _test_seed_pps(i), marker=True))
     assert cache.decoder_seed() is None
+
+
+def test_input_summary_reports_forward_holes_and_late_packets_without_filtering(caplog):
+    protocol, _, ha, late = _protocol()
+    frames = [_rtp_packet(seq, 90000+i*3600, b"\x61\x88", marker=True)
+              for i, seq in enumerate([65534, 65535, 0, 3, 2, 3, 4])]
+    with caplog.at_level(logging.INFO, logger="custom_components.comelit.h264_recovery"):
+        for packet in frames:
+            protocol.datagram_received(packet, ("127.0.0.1", 1))
+        protocol.datagram_received(_rtp_packet(100, 120000, b"\x61\x88", marker=True, ssrc=8), ("127.0.0.1", 1))
+        protocol.emit_input_summary()
+    assert len(ha.packets) == 8 and late.packets == []
+    line = next(r.message for r in caplog.records if "input_rtp_summary" in r.message)
+    assert "gap_events=1 gap_slots=2 late_or_duplicate=2 ssrc_changes=1 fanout_send_errors=0" in line

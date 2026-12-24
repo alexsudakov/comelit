@@ -178,6 +178,7 @@ class HAStreamMediaProvider:
         stream_label: str | None = None,
         record_visitor_audio: Callable[[], bool] | None = None,
         record_visitor_audio_revision: Callable[[], object] | None = None,
+        record_visitor_audio_full_clip: Callable[[], bool] | None = None,
     ) -> None:
         self._hass = hass
         self._manager = manager
@@ -188,6 +189,7 @@ class HAStreamMediaProvider:
         self._stream_label = stream_label or camera_entity
         self._record_visitor_audio = record_visitor_audio
         self._record_visitor_audio_revision = record_visitor_audio_revision
+        self._record_visitor_audio_full_clip = record_visitor_audio_full_clip
         self._stream: Any | None = None
         self._create_stream_lock: asyncio.Lock | None = None
         self._consumer_lock = asyncio.Lock()
@@ -360,12 +362,15 @@ class HAStreamMediaProvider:
             if enabled is not None and enabled() and owner is not None:
                 revision = self._record_visitor_audio_revision
                 admitted_revision = revision() if revision is not None else None
+                full_clip_option = self._record_visitor_audio_full_clip
+                full_clip = full_clip_option is not None and full_clip_option() is True
                 capture = RingAudioCapture(
                     owner,
                     lambda: (getattr(self._manager, "owner", None) is owner
                              and not stop_event.is_set() and not owner.stopping),
-                    clock=monotonic, wall=time, seconds=target_seconds,
-                    consent=lambda: enabled() and (revision is None or revision() == admitted_revision),
+                    clock=monotonic, wall=time, seconds=target_seconds, full_clip=full_clip,
+                    consent=lambda: enabled() and (revision is None or revision() == admitted_revision)
+                        and (full_clip_option is None or (full_clip_option() is True) == full_clip),
                 )
                 if capture.start():
                     capture.observe_segments(stream, path)
@@ -391,6 +396,7 @@ class HAStreamMediaProvider:
         finally:
             self.last_recording_finished_at = monotonic()
             if capture is not None:
+                capture.video_finished_at = self.last_recording_finished_at
                 try:
                     capture.observe_segments(stream, path)
                 except Exception:
