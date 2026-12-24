@@ -2069,7 +2069,8 @@ async function main() {
         emitBinary(data) { this.onmessage?.({data}); }
       };
       window.AudioContext = class {
-        constructor() { window.__panel.contexts = (window.__panel.contexts || 0) + 1; this.destination = {}; this.sampleRate = 44100; this.currentTime = 0; }
+        constructor(options) { window.__panel.contexts = (window.__panel.contexts || 0) + 1;
+          this.destination = {}; this.sampleRate = options?.sampleRate || 44100; this.currentTime = 0; }
         async resume() { this.state = "running"; (window.__panel.gestures ||= []).push(["resume", navigator.userActivation.isActive]); }
         async close() { this.state = "closed"; }
         createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
@@ -2281,14 +2282,16 @@ async function main() {
     // one long Android-like audio callback must drain all complete frames.
     await panelPage.evaluate(() => {
       const {viewer, audio} = window.__panel;
-      audio.currentTime = 4096 / 44100;
+      audio.currentTime = 1536 / 16000;
       viewer._micProcessor.onaudioprocess({playbackTime: audio.currentTime, inputBuffer: {
-        getChannelData: () => new Float32Array(4096).fill(0.25),
+        getChannelData: () => new Float32Array(1536).fill(0.25),
       }});
     });
     await panelPage.waitForFunction(() => window.__panel.sockets[1].binary?.length === 1);
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].binary.every(row =>
       row.frame.length === 5 + 4 * 322 && row.frame[0] === 0xa2 && new DataView(row.frame.buffer).getUint32(1) === 4)), true);
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer._audioContext.sampleRate), 16000);
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer._stats.panelAudioContext), "16000,16000,0");
     assert.equal(await hangup.textContent().then(x => x.trim()), "Отбой");
     // Independent toggles. Muting the microphone must not stop RX.
     await mic.click();
@@ -2432,8 +2435,8 @@ async function main() {
       const {viewer, sockets} = window.__panel;
       sockets[8].emit({type: "audio", v: 1, tx: true, binding: 12, mic: "ready", rx: "off"});
       const ctx = viewer._audioContext;
-      ctx.currentTime = 4096 / 44100;
-      viewer._micProcessor.onaudioprocess({playbackTime: ctx.currentTime, inputBuffer: {getChannelData: () => new Float32Array(4096).fill(0.25)}});
+      ctx.currentTime = 1536 / 16000;
+      viewer._micProcessor.onaudioprocess({playbackTime: ctx.currentTime, inputBuffer: {getChannelData: () => new Float32Array(1536).fill(0.25)}});
     });
     await panelPage.waitForFunction(() => window.__panel.sockets[8].binary?.length === 1);
     await listen.click();
