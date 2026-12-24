@@ -4170,7 +4170,7 @@ class _FakeAttachedStreamProvider:
     async def async_capture_jpeg(self):
         return None
 
-    async def async_record_mp4(self, path, *, target_seconds, stop_event):
+    async def async_record_mp4(self, path, *, target_seconds, stop_event, owner=None):
         await stop_event.wait()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"truncated")
@@ -4186,7 +4186,7 @@ class _BlockingRecordingProvider:
         self.last_failure_reason = None
         self.target_seconds = None
 
-    async def async_record_mp4(self, path, *, target_seconds, stop_event):
+    async def async_record_mp4(self, path, *, target_seconds, stop_event, owner=None):
         self.target_seconds = target_seconds
         self.started.set()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -4198,7 +4198,7 @@ class _BlockingRecordingProvider:
 class _ImmediateRecordingProvider:
     last_failure_reason = None
 
-    async def async_record_mp4(self, path, *, target_seconds, stop_event):
+    async def async_record_mp4(self, path, *, target_seconds, stop_event, owner=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"complete")
         return "completed"

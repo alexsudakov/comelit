@@ -191,6 +191,7 @@ class FakeRecordingProvider:
         *,
         target_seconds: int,
         stop_event: asyncio.Event,
+        owner=None,
     ) -> str:
         self.calls += 1
         self.target_seconds = target_seconds
@@ -225,6 +226,7 @@ class RaisingRecordingProvider:
         *,
         target_seconds: int,
         stop_event: asyncio.Event,
+        owner=None,
     ) -> str:
         raise RuntimeError("recorder failed")
 
@@ -996,6 +998,7 @@ class MVP1IntegrationRingMediaTests(unittest.IsolatedAsyncioTestCase):
                 *,
                 target_seconds: int,
                 stop_event: asyncio.Event,
+                owner=None,
             ) -> str:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"mp4")
@@ -1095,3 +1098,122 @@ class MVP1IntegrationRingMediaTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RingVisitorAudioLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_enabled_exact_attached_owner_and_no_leaked_listener(self):
+        import tempfile
+        from unittest.mock import patch
+
+        class Owner:
+            ready = True
+            stopping = False
+            def __init__(self):
+                self.audio_listeners = set()
+                self.listen_count = 0
+            def audio_listen(self):
+                self.listen_count += 1
+                return True
+
+        class Stream:
+            fail = False
+            def outputs(self):
+                raise OSError("optional diagnostics failure")
+            async def async_record(self, path, duration, lookback):
+                for cb in tuple(owner.audio_listeners):
+                    cb(bytes(320))
+                Path(path).write_bytes(b"video-only")
+                if self.fail:
+                    raise OSError("original recorder failed")
+
+        hass, manager = FakeHass(), FakeManager()
+        owner = Owner()
+        manager.owner = owner
+        enabled = [False]
+        provider = ring_media.HAStreamMediaProvider(hass, manager, object(), record_visitor_audio=lambda: enabled[0])
+        provider._stream = stream = Stream()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "recording.mp4"
+            stop = asyncio.Event()
+            with patch.object(ring_media, "stage_ring_audio", return_value="no_video_anchor") as stage:
+                self.assertEqual(await provider.async_record_mp4(path, target_seconds=20, stop_event=stop, owner=owner), "completed")
+                self.assertEqual(owner.listen_count, 0)
+                stage.assert_not_called()
+                enabled[0] = True
+                other = Owner()
+                await provider.async_record_mp4(path, target_seconds=20, stop_event=stop, owner=other)
+                self.assertEqual(other.listen_count, 0)
+                await provider.async_record_mp4(path, target_seconds=20, stop_event=stop)
+                self.assertEqual(owner.listen_count, 0)
+                stage.assert_not_called()
+                await provider.async_record_mp4(path, target_seconds=20, stop_event=stop, owner=owner)
+                self.assertEqual(owner.listen_count, 1)
+                self.assertFalse(owner.audio_listeners)
+                stage.assert_called_once()
+                self.assertEqual(path.read_bytes(), b"video-only")
+                stream.fail = True
+                self.assertEqual(await provider.async_record_mp4(path, target_seconds=20, stop_event=stop, owner=owner), "truncated")
+                self.assertFalse(owner.audio_listeners)
+                self.assertEqual(stage.call_count, 1)
+
+    async def test_cancel_during_mux_cannot_publish_or_leave_audio_subscription(self):
+        import tempfile
+        from unittest.mock import patch
+        class Owner:
+            ready = True
+            stopping = False
+            audio_listeners = set()
+            def audio_listen(self): return True
+        owner = Owner()
+        class Stream:
+            def outputs(self): return {}
+            async def async_record(self, path, duration, lookback):
+                Path(path).write_bytes(b"video-only")
+                for cb in tuple(owner.audio_listeners): cb(bytes(320))
+        class Hass(FakeHass):
+            async def async_add_executor_job(self, func, *args):
+                if func is ring_media.stage_ring_audio:
+                    entered.set()
+                    await finish.wait()
+                return func(*args)
+        hass, manager = Hass(), FakeManager()
+        manager.owner = owner
+        provider = ring_media.HAStreamMediaProvider(hass, manager, object(), record_visitor_audio=lambda: True)
+        provider._stream = Stream()
+        entered, finish = asyncio.Event(), asyncio.Event()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "recording.mp4"
+            stage_path = Path(td) / ".staged.mp4"
+            def stage(path, capture):
+                stage_path.write_bytes(b"with-audio")
+                st = path.stat()
+                return ring_media.StagedRingAudio(stage_path, (st.st_ino, st.st_size, st.st_mtime_ns), 0o600)
+            with patch.object(ring_media, "stage_ring_audio", side_effect=stage):
+                task = asyncio.create_task(provider.async_record_mp4(path, target_seconds=20, stop_event=asyncio.Event(), owner=owner))
+                await asyncio.wait_for(entered.wait(), 1)
+                self.assertFalse(owner.audio_listeners)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError): await task
+                # Coordinator cancellation classification preserves a fully
+                # finished original, even though optional mux did not finish.
+                coordinator = ring_media.RingMediaCoordinator(hass, manager, snapshot_provider=provider, recording_provider=provider)
+                paths = ring_media.RingMediaPaths(path.parent, path.parent / "latest.jpg", path)
+                self.assertEqual(await coordinator._async_recording_cancel_state(paths), "completed")
+                finish.set()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                self.assertFalse(stage_path.exists())
+                self.assertEqual(path.read_bytes(), b"video-only")
+                # Off/on during the next mux cannot re-authorise an already
+                # captured recording: the options-flow revision changed.
+                entered.clear()
+                finish.clear()
+                revision = [0]
+                provider._record_visitor_audio_revision = lambda: revision[0]
+                task = asyncio.create_task(provider.async_record_mp4(path, target_seconds=20, stop_event=asyncio.Event(), owner=owner))
+                await asyncio.wait_for(entered.wait(), 1)
+                revision[0] += 2
+                finish.set()
+                self.assertEqual(await task, "completed")
+                self.assertFalse(stage_path.exists())
+                self.assertEqual(path.read_bytes(), b"video-only")

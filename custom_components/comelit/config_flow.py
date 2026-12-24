@@ -14,6 +14,8 @@ from .const import (
     CONF_MINIAPP_BOT_ID,
     CONF_MINIAPP_ENABLED,
     CONF_PANEL_ENABLED,
+    CONF_RECORD_VISITOR_AUDIO,
+    CONF_RECORD_VISITOR_AUDIO_REVISION,
     CONF_PANEL_GENERATION,
     DATA_MINIAPP,
     CONF_MINIAPP_SURVEILLANCE_LABEL,
@@ -247,8 +249,16 @@ class ComelitOptionsFlow(config_entries.OptionsFlow):
                 if (not panel_enabled and current.get(CONF_PANEL_ENABLED)
                         or user_input.get("panel_revoke")):
                     generation += 1
+                record_audio = user_input.get(CONF_RECORD_VISITOR_AUDIO) is True
+                audio_revision = current.get(CONF_RECORD_VISITOR_AUDIO_REVISION, 0)
+                if type(audio_revision) is not int or audio_revision < 0:
+                    audio_revision = 0
+                if record_audio != (current.get(CONF_RECORD_VISITOR_AUDIO) is True):
+                    audio_revision += 1
                 options = {
                     CONF_PANEL_ENABLED: panel_enabled,
+                    CONF_RECORD_VISITOR_AUDIO: record_audio,
+                    CONF_RECORD_VISITOR_AUDIO_REVISION: audio_revision,
                     CONF_PANEL_GENERATION: generation,
                     CONF_MINIAPP_ENABLED: enabled,
                     CONF_MINIAPP_BOT_ID: bot_id,
@@ -271,6 +281,10 @@ class ComelitOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_PANEL_ENABLED,
                     default=bool(current.get(CONF_PANEL_ENABLED, False)),
+                ): bool,
+                vol.Optional(
+                    CONF_RECORD_VISITOR_AUDIO,
+                    default=current.get(CONF_RECORD_VISITOR_AUDIO) is True,
                 ): bool,
                 vol.Optional("panel_pair", default=False): bool,
                 vol.Optional("panel_revoke", default=False): bool,

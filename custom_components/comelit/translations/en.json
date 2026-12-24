@@ -58,6 +58,7 @@
         "description": "Configure Telegram access, PanelPRO access, and the shared camera selection. Telegram initData is verified with Telegram's public Ed25519 key; no bot token or Home Assistant access token is required.",
         "data": {
           "panel_enabled": "Enable PanelPRO wall panel",
+          "record_visitor_audio": "Include visitor audio in the 20-second Ring recording (including after manual Answer; shared with existing recording recipients)",
           "panel_pair": "Show a one-time pairing code",
           "panel_revoke": "Revoke PanelPRO access",
           "miniapp_enabled": "Enable Telegram Mini App",
