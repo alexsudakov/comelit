@@ -19,6 +19,7 @@
   const AUDIO_V1 = 0xa1;
   const AUDIO_RATE = 8000;
   const AUDIO_SAMPLES = 160;
+  const PANEL_AUDIO_CONTEXT_RATE = 16000;
   const PANEL_MIC_PERIOD_MS = 10;
   const PANEL_MIC_QUEUE_LIMIT = 8;
   const PANEL_MIC_MAX_AGE_MS = 180;
@@ -495,7 +496,17 @@
       const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
       if (!Context) throw new Error("audio_unavailable");
       if (!this._audioContext) {
-        const context = new Context();
+        let context;
+        if (this.wallPanel) {
+          // PanelPRO exposes a 16 kHz microphone track. Avoid the unnecessary
+          // track-to-44.1 kHz conversion in legacy Android WebView; the wire
+          // format stays at 8 kHz and both directions share this context.
+          let fallback = false;
+          try { context = new Context({sampleRate: PANEL_AUDIO_CONTEXT_RATE}); }
+          catch (_) { fallback = true; context = new Context(); }
+          this._stats.panelAudioContext = [PANEL_AUDIO_CONTEXT_RATE,
+            Number.isFinite(context.sampleRate) ? context.sampleRate : 0, Number(fallback)].join(",");
+        } else context = new Context();
         this._audioContext = context;
         context.onstatechange = () => {
           if (context === this._audioContext &&
@@ -1203,6 +1214,7 @@
         audioWsRxFrames: 0,
         audioPlaybackCompleted: 0,
         audioMicWsFrames: 0,
+        panelAudioContext: "0,0,0",
         panelMicCallbacks: 0, panelMicSamples: 0, panelMicBlockMax: 0,
         panelMicSampleRate: 0, panelMicMaxGapMs: 0, panelMicLateCallbacks: 0,
         panelMicFramesMade: 0, panelMicDropped: 0, panelMicBackpressure: 0, panelMicQueueMax: 0,
@@ -1957,6 +1969,7 @@
         `P139_AUDIO_PLAYBACK_COMPLETED_FRAMES=${s.audioPlaybackCompleted}`,
         `P139_AUDIO_MIC_WS_FRAMES=${s.audioMicWsFrames}`,
         ...(this.wallPanel ? [
+          `P139_PANEL_AUDIO_CONTEXT=${s.panelAudioContext}`,
           `P139_PANEL_MIC_CAPTURE=${s.panelMicSampleRate},${s.panelMicCallbacks},${s.panelMicSamples},${s.panelMicBlockMax},${Math.round(s.panelMicMaxGapMs)}`,
           `P139_PANEL_MIC_QUEUE=${s.panelMicFramesMade},${s.panelMicDropped},${s.panelMicBackpressure},${s.panelMicQueueMax},${s.panelMicLateCallbacks}`,
           `P139_PANEL_MIC_RESET=${s.panelMicCleared},${s.panelMicPartialDiscarded},${s.panelMicCaptureResets},${Math.round(s.panelMicClockGapMaxMs)}`,

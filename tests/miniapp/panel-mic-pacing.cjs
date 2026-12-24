@@ -7,7 +7,7 @@ const vm = require("node:vm");
 // Exercise the exact production viewer with a deterministic clock and a
 // WebSocket that buffers synchronously, as Chromium does. No media device,
 // network, physical call, or actual audio playback is needed.
-function fixture() {
+function fixture(sampleRate = 44100) {
   let now = 100, next = 0, Viewer;
   const timers = new Map(), frames = [], commands = [];
   const document = {hidden: false};
@@ -54,7 +54,7 @@ function fixture() {
   const track = {enabled: true, readyState: "live", stop() {this.readyState = "ended";}};
   const stream = {getTracks: () => [track], getAudioTracks: () => [track]};
   const node = () => ({connect() {}, disconnect() {}});
-  const context = {state: "running", sampleRate: 44100, currentTime: 0, destination: {},
+  const context = {state: "running", sampleRate, currentTime: 0, destination: {},
     createMediaStreamSource: node, createScriptProcessor: node, close: async () => {}};
   const viewer = Object.assign(Object.create(Viewer.prototype), {wallPanel: true, eventId: "ring-fixture", _audioStream: stream,
     _audioContext: context, _socket: socket, _running: true, isConnected: true, _audioTx: true,
@@ -68,7 +68,7 @@ function fixture() {
     context.currentTime = playbackTime + lagMs / 1000;
     viewer._micProcessor.onaudioprocess({playbackTime, inputBuffer: {getChannelData: () => new Float32Array(length).fill(value)}});
   };
-  return {viewer, context, socket, stream, track, commands, frames, document, callback, advance,
+  return {viewer, context, socket, stream, track, commands, frames, document, callback, advance, browser, Viewer,
     now: () => now, setTimeout, clearTimeout: clearTimer, jump: target => {assert.ok(target >= now); now = target;}, stall: target => {
       assert.ok(target >= now); now = target;
       for (const [id, timer] of [...timers]) if (timer.at <= target && timers.delete(id)) timer.fn();
@@ -107,6 +107,47 @@ async function verifyPanelMicPacing() {
   assert.ok(stats.panelMicRawBoundarySq > 0);
   assert.equal(stats.panelMicRawInteriorSq, 0, "Constant blocks differ only at callback boundary");
   assert.equal(stats.panelMicPcmBoundaryN, 9);
+
+  // PanelPRO asks for the rate matching its observed 16 kHz microphone
+  // track; legacy implementations may reject/ignore constructor options.
+  for (const [wallPanel, mode, rate, requests, diagnostic] of [
+    [true, "supported", 16000, [16000], "16000,16000,0"],
+    [true, "rejected", 44100, [16000, null], "16000,44100,1"],
+    [true, "ignored", 44100, [16000], "16000,44100,0"],
+    [false, "supported", 44100, [null], "0,0,0"],
+  ]) {
+    const test = fixture();
+    const calls = [];
+    test.browser.AudioContext = class {
+      constructor(options) {
+        calls.push(options?.sampleRate ?? null);
+        if (mode === "rejected" && options) throw new Error("unsupported sampleRate");
+        this.sampleRate = mode === "ignored" ? 44100 : options?.sampleRate || 44100;
+      }
+    };
+    const viewer = Object.assign(Object.create(test.Viewer.prototype), {wallPanel, _audioContext: null});
+    viewer._stats = viewer._newStats();
+    const context = viewer._audioContextForGesture();
+    assert.equal(context.sampleRate, rate);
+    assert.equal(viewer._audioContextForGesture(), context, "Mic and playback share a single context");
+    assert.deepEqual(calls, requests);
+    assert.equal(viewer._stats.panelAudioContext, diagnostic);
+  }
+  // 512 sample callbacks at 16 kHz produce 32 ms blocks. The 8 kHz wire
+  // frames cross block boundaries without dropping partial samples.
+  const matched = fixture(16000);
+  for (let i = 0; i < 50; i++) {
+    matched.advance(100 + i * 32);
+    matched.callback(512, 0.25);
+  }
+  matched.advance(matched.now() + 180);
+  assert.equal(matched.frames.length, 80);
+  assert.equal(matched.viewer._stats.panelMicFramesMade, 80);
+  assert.equal(matched.viewer._stats.panelMicDropped, 0);
+  assert.equal(matched.viewer._stats.panelMicSampleRate, 16000);
+  assert.equal(matched.viewer._stats.panelMicRawBoundaryN, 49);
+  assert.equal(matched.viewer._stats.panelMicRawBoundarySq, 0);
+  assert.ok(matched.frames.every(frame => new DataView(frame.bytes.buffer).getInt16(1, true) === 8191));
 
   // Burst of small contiguous blocks reflecting delayed event-loop delivery.
   const batched = fixture();
@@ -226,8 +267,8 @@ async function verifyPanelMicPacing() {
 
 // Use a virtual audio clock; sources expose their scheduled times and stop
 // behavior, not audio output. A 100 ms event-loop burst delivers five frames.
-function rxFixture(preview = false) {
-  const f = fixture();
+function rxFixture(preview = false, sampleRate = 44100) {
+  const f = fixture(sampleRate);
   if (preview) { f.viewer.eventId = null; f.viewer._callPhase = null; }
   f.viewer._audioListenSocket = f.socket;
   f.viewer._audioAvailable = true;
@@ -235,6 +276,7 @@ function rxFixture(preview = false) {
   Object.defineProperty(f.context, "currentTime", {get: () => f.now() / 1000});
   f.context.createBuffer = (channelCount, length, sampleRate) => {
     assert.equal(channelCount, 1);
+    assert.equal(sampleRate, 8000, "RX buffers keep the wire sample rate");
     const samples = new Float32Array(length);
     return {duration: length / sampleRate, getChannelData: () => samples};
   };
@@ -256,8 +298,8 @@ function rxFixture(preview = false) {
 }
 
 function verifyPanelRxPacing() {
-  for (const preview of [true, false]) {
-    const f = rxFixture(preview);
+  for (const [preview, sampleRate] of [[true, 44100], [false, 44100], [true, 16000], [false, 16000]]) {
+    const f = rxFixture(preview, sampleRate);
     for (let i = 0; i < 10; i++) {
       f.advance(100 + i * 100 + (i % 2 ? 50 : 0));
       for (let j = 0; j < 5; j++) f.receive(i * 5 + j + 1);
