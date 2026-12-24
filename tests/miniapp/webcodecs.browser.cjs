@@ -181,6 +181,9 @@ async function main() {
       window.VideoDecoder = class {
         static async isConfigSupported(config) {
           window.__webcodecs.supportChecks.push(config);
+          if (window.__webcodecs.deferSupport) {
+            await new Promise(resolve => { window.__webcodecs.resolveSupport = resolve; });
+          }
           return { supported: true, config };
         }
         constructor(init) {
@@ -202,6 +205,7 @@ async function main() {
           setTimeout(() => {
             this.decodeQueueSize -= 1;
             this.init.output({
+              timestamp: chunk.timestamp,
               codedWidth: 640,
               codedHeight: 258,
               visibleRect: { width: 640, height: 258 },
@@ -211,7 +215,7 @@ async function main() {
                 window.__webcodecs.closedFrames += 1;
               },
             });
-          }, 0);
+          }, chunk.timestamp === -1 ? (window.__webcodecs.seedDelay || 0) : 0);
         }
         async flush() {}
         close() {
@@ -1487,6 +1491,96 @@ async function main() {
         ]);
       }
     }
+
+    for (const panel of [true, false]) {
+      const seeded = await page.evaluate(async (panel) => {
+        const viewer = document.createElement("miniapp-webcodecs-viewer");
+        viewer.hass = {comelitMiniApp: true, comelitPanel: panel};
+        viewer.embedded = true;
+        viewer.eventId = "seed-ring";
+        viewer.cameras = [{entityId: "camera.comelit_entrance", kind: "intercom_entrance"}];
+        document.body.append(viewer);
+        try {
+          await viewer._start();
+          const socket = viewer._socket;
+          const draws = window.__webcodecs.drawCount;
+          const closed = window.__webcodecs.closedFrames;
+          const chunks = window.__webcodecs.chunks.length;
+          socket.emitText({type: "hello", protocol: 2, codec: "avc1.42801E",
+            attached_webcodecs: true, decoder_seed: btoa("\x00\x00\x00\x01\x65\x88")});
+          await new Promise(resolve => setTimeout(resolve, 20));
+          const seedOnly = {frames: viewer._stats.frames, units: viewer._stats.units,
+            first: viewer._stats.firstDecodedAt, timer: !!viewer._timer,
+            draws: window.__webcodecs.drawCount - draws,
+            closed: window.__webcodecs.closedFrames - closed};
+          if (panel) {
+            socket.emitBinary(window.__frame());
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          return {url: socket.url, seedOnly, frames: viewer._stats.frames,
+            units: viewer._stats.units, draws: window.__webcodecs.drawCount-draws,
+            timestamps: window.__webcodecs.chunks.slice(chunks).map(c => c.timestamp),
+            error: viewer._stats.error};
+        } finally { viewer.remove(); }
+      }, panel);
+      assert.equal(seeded.url.includes("decoder_seed=idr-v1"), panel);
+      assert.deepEqual(seeded.seedOnly, {frames: 0, units: 0, first: null,
+        timer: panel, draws: 0, closed: panel ? 1 : 0});
+      assert.deepEqual(seeded.timestamps, panel ? [-1, 33333] : []);
+      assert.equal(seeded.frames, panel ? 1 : 0);
+      assert.equal(seeded.units, panel ? 1 : 0);
+      assert.equal(seeded.draws, panel ? 1 : 0);
+      assert.equal(seeded.error, panel ? null : "decoder_error");
+    }
+    const seedRaces = await page.evaluate(async () => {
+      async function makeViewer() {
+        const viewer = document.createElement("miniapp-webcodecs-viewer");
+        viewer.hass = {comelitMiniApp: true, comelitPanel: true};
+        viewer.embedded = true;
+        viewer.eventId = "seed-race";
+        viewer.cameras = [{entityId: "camera.comelit_entrance", kind: "intercom_entrance"}];
+        document.body.append(viewer);
+        await viewer._start();
+        return viewer;
+      }
+      const hello = {type: "hello", protocol: 2, codec: "avc1.42801E",
+        attached_webcodecs: true, decoder_seed: btoa("\x00\x00\x00\x01\x65\x88")};
+      const viewer = await makeViewer();
+      const drawBefore = window.__webcodecs.drawCount;
+      const closeBefore = window.__webcodecs.closedFrames;
+      window.__webcodecs.seedDelay = 100;
+      viewer._socket.emitText(hello);
+      viewer._socket.emitBinary(window.__frame());
+      await new Promise(resolve => setTimeout(resolve, 25));
+      const first = viewer._stats.firstDecodedAt;
+      const early = {frames: viewer._stats.frames, units: viewer._stats.units,
+        pending: viewer._pendingReceives.length, draws: window.__webcodecs.drawCount-drawBefore};
+      await new Promise(resolve => setTimeout(resolve, 120));
+      const late = {frames: viewer._stats.frames, units: viewer._stats.units,
+        sameFirst: first === viewer._stats.firstDecodedAt, pending: viewer._pendingReceives.length,
+        draws: window.__webcodecs.drawCount-drawBefore, closed: window.__webcodecs.closedFrames-closeBefore};
+      viewer.remove();
+      window.__webcodecs.seedDelay = 0;
+      const duplicate = await makeViewer();
+      window.__webcodecs.deferSupport = true;
+      const count = window.__webcodecs.chunks.length;
+      const socket = duplicate._socket;
+      socket.emitText(hello);
+      socket.emitText(hello);
+      window.__webcodecs.deferSupport = false;
+      window.__webcodecs.resolveSupport();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const dup = {error: duplicate._stats.error, running: duplicate._running,
+        chunks: window.__webcodecs.chunks.length-count, closed: socket.readyState === WebSocket.CLOSED};
+      duplicate.remove();
+      return {early, late, dup};
+    });
+    assert.deepEqual(seedRaces, {
+      early: {frames: 1, units: 1, pending: 0, draws: 1},
+      late: {frames: 1, units: 1, sameFirst: true, pending: 0, draws: 1, closed: 2},
+      dup: {error: "protocol_mismatch", running: false, chunks: 0, closed: true},
+    });
+    console.log("PANEL_DECODER_SEED_MOCK=PASS");
 
     // Let Chromium render PCM through the real AudioContext and speaker graph.
     await page.evaluate(async () => {

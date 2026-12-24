@@ -64,6 +64,13 @@ class MiniAppAttachedWebCodecsEntranceLease:
         """Wait until consumer readiness and RTP output activation complete."""
         await asyncio.shield(self.activation_task)
 
+    def decoder_seed(self) -> bytes | None:
+        if self.released or not self.activation_task.done() or self.activation_task.cancelled():
+            return None
+        if self.activation_task.exception() is not None:
+            return None
+        return self.session.miniapp_decoder_seed(owner=self.native_owner)
+
     async def release(self) -> None:
         if self.released:
             return

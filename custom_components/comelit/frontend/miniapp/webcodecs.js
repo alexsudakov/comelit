@@ -8,6 +8,9 @@
   const FLAG_DELTA = 2;
   const FLAG_PTS_VALID = 4;
   const MAX_UNIT_BYTES = 1024 * 1024;
+  const MAX_DECODER_SEED_BYTES = 256 * 1024;
+  // Normal wire timestamps are unsigned (or 0 if unavailable).
+  const DECODER_SEED_TIMESTAMP = -1;
   const CANARY_MS = 60_000;
   const MAX_DECODE_QUEUE = 8;
   const BACKLOG_STALL_MS = 2000;
@@ -1053,6 +1056,7 @@
       this._pendingReceives = [];
       this._pendingDecodeStarts = [];
       this._pendingBinary = [];
+      this._helloReceived = false;
       this._stats.startedAt = performance.now();
       const result = this.shadowRoot?.querySelector("[data-result]");
       if (result) {
@@ -1081,6 +1085,10 @@
       let socket;
       try {
         let path = `/api/comelit/miniapp/camera/${encodeURIComponent(entityId)}/webcodecs`;
+        if (this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel && this.eventId &&
+            this._selectedCamera()?.kind === "intercom_entrance") {
+          path += "?decoder_seed=idr-v1";
+        }
         if (this._selectedCamera()?.kind === "intercom_entrance" && !this._hass.comelitMiniApp) {
           const endpoint = `/api/comelit/entrance/${encodeURIComponent(entityId)}/webcodecs`;
           const signed = await this._hass.callWS({
@@ -1173,11 +1181,12 @@
         return;
       }
       if (message.type === "hello") {
-        if (Number(message.protocol) !== PROTOCOL_VERSION) {
+        if (this._helloReceived || Number(message.protocol) !== PROTOCOL_VERSION) {
           this._stats.error = "protocol_mismatch";
           this._stop("protocol_mismatch", true);
           return;
         }
+        this._helloReceived = true;
         this._stats.codec = String(message.codec || "n/a");
         if (Object.prototype.hasOwnProperty.call(message, "zero_transcode")) {
           this._stats.zeroTranscode = message.zero_transcode === true;
@@ -1190,6 +1199,30 @@
           codec: this._stats.codec,
           optimizeForLatency: true,
         };
+        // A seed is a real historical IDR from this same attached call, not a
+        // frame for display. Only the opted-in panel path may consume it.
+        let seed = null;
+        if (Object.prototype.hasOwnProperty.call(message, "decoder_seed")) {
+          try {
+            if (!(this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel && this.eventId &&
+                this._selectedCamera()?.kind === "intercom_entrance" &&
+                this._stats.attachedWebCodecs) ||
+                typeof message.decoder_seed !== "string" ||
+                message.decoder_seed.length > Math.ceil(MAX_DECODER_SEED_BYTES / 3) * 4) {
+              throw new Error("invalid_decoder_seed");
+            }
+            seed = Uint8Array.from(atob(message.decoder_seed), c => c.charCodeAt(0));
+            if (!seed.length || seed.length > MAX_DECODER_SEED_BYTES) {
+              throw new Error("invalid_decoder_seed");
+            }
+          } catch (_) {
+            this._stats.error = "decoder_error";
+            this._stop(this._attachedTerminalReason("decoder_error"), true);
+            return;
+          }
+        }
+        const hasSeed = seed !== null;
+        let decoder;
         try {
           const support = await VideoDecoder.isConfigSupported(config);
           if (socket !== this._socket) return;
@@ -1199,27 +1232,43 @@
             this._stop(this._attachedTerminalReason("codec_unsupported"), true);
             return;
           }
-          this._decoder = new VideoDecoder({
+          decoder = new VideoDecoder({
             output: (frame) => {
-              if (socket === this._socket) {
+              if (socket === this._socket && decoder === this._decoder &&
+                  !(hasSeed && frame.timestamp === DECODER_SEED_TIMESTAMP)) {
                 this._drawFrame(frame);
               } else {
                 frame.close();
               }
             },
             error: () => {
-              if (socket !== this._socket) return;
+              if (socket !== this._socket || decoder !== this._decoder) return;
               this._stats.error = "decoder_error";
               this._stop(this._attachedTerminalReason("decoder_error"), true);
             },
           });
-          this._decoder.configure(config);
+          this._decoder = decoder;
+          decoder.configure(config);
         } catch (_) {
           if (socket !== this._socket) return;
           this._stats.unsupported = true;
           this._stats.error = "codec_unsupported";
           this._stop(this._attachedTerminalReason("codec_unsupported"), true);
           return;
+        }
+        if (seed) {
+          try {
+            // Do not wait for seed output or flush: Android may buffer the
+            // single IDR and flush would require a new true key picture.
+            decoder.decode(new EncodedVideoChunk({
+              type: "key", timestamp: DECODER_SEED_TIMESTAMP, data: seed,
+            }));
+            seed = null;
+          } catch (_) {
+            this._stats.error = "decoder_error";
+            this._stop(this._attachedTerminalReason("decoder_error"), true);
+            return;
+          }
         }
         for (const data of this._pendingBinary.splice(0)) {
           this._handleBinary(data);

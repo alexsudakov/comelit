@@ -292,3 +292,35 @@ def test_miniapp_reason_cannot_bootstrap_native_attached_media_even_without_flag
     assert coordinator.attached_transport.start_calls == 0
     assert coordinator.attached_transport.stop_calls == 0
     assert native.status()["leases"] == {}
+
+
+def test_decoder_seed_is_scoped_to_activated_current_lease():
+    controller, hass, _module = _fixed_controller()
+    coordinator = base._install_attached_ring_coordinator(hass, inbound_call=True)
+    transport = coordinator.attached_transport
+    reads = []
+    def read_seed(*, owner):
+        reads.append(owner)
+        return b"seed" if transport.owner is owner and transport.active else None
+    transport.miniapp_decoder_seed = read_seed
+
+    async def run():
+        lease_a = await _join(controller)
+        assert lease_a.decoder_seed() is None
+        await lease_a.wait_activation()
+        assert lease_a.decoder_seed() == b"seed"
+        await coordinator.attached_session.async_force_stop(reason="call_a_ended", owner=lease_a.native_owner)
+        coordinator.active_event_id = "ring-2"
+        owner_b = base._bind_attached_call(hass, coordinator, transport)
+        await coordinator.attached_session.async_acquire(panel="entrance", reason="camera_view", owner=owner_b)
+        lease_b = await _join(controller, "ring-2")
+        await lease_b.wait_activation()
+        assert lease_a.decoder_seed() is None
+        assert lease_b.decoder_seed() == b"seed"
+        await lease_b.release()
+        assert lease_b.decoder_seed() is None
+        await lease_a.release()
+        await coordinator.attached_session.async_release(reason="camera_view", owner=owner_b)
+
+    asyncio.run(run())
+    assert len(set(map(id, reads))) == 2

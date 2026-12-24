@@ -263,6 +263,7 @@ class ComelitAttachedRingMediaTransport:
                     MEDIA_VIDEO_MINIAPP_RTP_PORT,
                 ),
                 inactive_output_ports=(MEDIA_VIDEO_MINIAPP_RTP_PORT,),
+                retain_decoder_seed=True,
             )
             try:
                 await shim.async_start()
@@ -295,6 +296,13 @@ class ComelitAttachedRingMediaTransport:
 
             self._video_recovery_shim = shim
             self._active = True
+
+    def miniapp_decoder_seed(self, *, owner: NativeMediaReservation) -> bytes | None:
+        """Read only the current, call-bound shim; never activate a media sink."""
+        shim = self._video_recovery_shim
+        if not self.active or owner is not self._owner or shim is None or not shim.running:
+            return None
+        return shim.decoder_seed()
 
     async def async_activate_miniapp_output(
         self, *, owner: NativeMediaReservation | None = None,
@@ -561,6 +569,11 @@ class ComelitAttachedRingMediaSession:
             if reason == "miniapp_attached_view":
                 _LOGGER.info("miniapp_attached_lease_acquired")
             return self.status()
+
+    def miniapp_decoder_seed(self, *, owner: NativeMediaReservation) -> bytes | None:
+        if not self.active or not self._leases.get("miniapp_attached_view"):
+            return None
+        return self._transport.miniapp_decoder_seed(owner=owner)
 
     async def async_activate_miniapp_output(
         self, *, owner: NativeMediaReservation, still_current: Callable[[], bool]

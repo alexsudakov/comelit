@@ -6574,3 +6574,80 @@ def test_panel_viewer_revocation_cancels_only_its_request():
             await asyncio.gather(telegram_task, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("panel,optin,start_kind,expected", [
+    (True, True, "recovery", True), (True, True, "idr", False),
+    (True, False, "recovery", False), (False, True, "recovery", False),
+    (True, True, "mismatch", False), (True, True, "missing", False),
+])
+def test_attached_panel_decoder_seed_is_scoped_and_first_live_frame_unchanged(
+    monkeypatch, panel, optin, start_kind, expected,
+):
+    import base64
+    controller, hass = _controller(surveillance_label="Outside")
+    manager, _ = _install_webcodecs_entrance_runtime(hass)
+    coordinator = _install_attached_ring_coordinator(hass)
+    h264 = _h264_recovery_mod()
+    start = b"\0\0\0\1"
+    params = start + b"\x67\x42\x80\x1e" + start + b"\x68\xee"
+    idr = params + start + b"\x65\x88"
+    recovery = params + start + h264.build_recovery_point_sei_nal() + start + b"\x41\xb8"
+    live = idr if start_kind == "idr" else recovery
+    seed = None if start_kind == "missing" else idr
+    if start_kind == "mismatch":
+        seed = idr.replace(b"\x68\xee", b"\x68\xef")
+    reads = []
+    def read_seed(*, owner):
+        assert owner is coordinator.attached_transport.owner
+        reads.append(owner)
+        return seed
+    coordinator.attached_transport.miniapp_decoder_seed = read_seed
+    class Request(dict, _FakeRequest):
+        def __init__(self, token):
+            _FakeRequest.__init__(self, {}, token=token)
+            self.query = {"decoder_seed": "idr-v1"} if optin else {}
+    async def open_sdp(_):
+        return _AsyncUnitSource([webcodecs_mod.H264AccessUnit(
+            payload=live, keyframe=True, media_pts_us=12345, codec="avc1.42801E",
+        )])
+    async def run():
+        if panel:
+            controller.set_entry(_ConfigEntry(options={
+                "panel_enabled": True, "miniapp_enabled": True,
+                "miniapp_bot_id": "12345678", "miniapp_allowed_user_ids": "424242",
+            }))
+            store = _PanelStore()
+            scope = controller.panel_scope
+            credential = await controller.panel.pair(store, scope, controller.panel.issue(scope))
+            verifier = await controller.panel.authenticate(store, scope, credential)
+            token, _ = controller.sessions.panel_session(verifier)
+        else:
+            token, _ = controller.sessions.create(424242, 12345678)
+        await coordinator.attached_session.async_acquire(panel="entrance", reason="camera_view")
+        monkeypatch.setattr(views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+        with _MSEWebSocketPatch(monkeypatch, _attached_command(), messages=("wait_forever",)):
+            await views_mod.MiniAppCameraWebCodecsView(controller).get(Request(token), "camera.comelit_entrance")
+    asyncio.run(run())
+    sock = _CaptureWebSocket.instances[-1]
+    hello = next(item for item in _json_texts(sock) if item["type"] == "hello")
+    assert ("decoder_seed" in hello) is expected
+    if expected:
+        assert base64.b64decode(hello["decoder_seed"]) == idr
+    frames = [webcodecs_mod.decode_webcodecs_frame(raw) for raw in sock.binaries]
+    assert len(frames) == 1 and frames[0].payload == live and frames[0].sequence == 1
+    assert frames[0].media_pts_us == 12345 and frames[0].keyframe
+    assert len(reads) == int(panel and optin and start_kind != "idr")
+    assert manager.acquire_calls == []
+    assert coordinator.attached_transport.stop_calls == 0
+
+
+def test_panel_decoder_seed_compatibility_rejects_mixed_intra_and_delta_slices():
+    h264 = _h264_recovery_mod()
+    start = b"\0\0\0\1"
+    params = start+b"\x67\x42\x80\x1e"+start+b"\x68\xee"
+    seed = params+start+b"\x65\x88"
+    recovery = params+start+h264.build_recovery_point_sei_nal()+start+b"\x41\xb8"
+    assert webcodecs_mod.compatible_decoder_seed(seed, recovery) == seed
+    assert webcodecs_mod.compatible_decoder_seed(seed, recovery+start+b"\x41\xc0") is None
+    assert webcodecs_mod.compatible_decoder_seed(seed, recovery.replace(b"\x68\xee", b"\x68\xef")) is None
