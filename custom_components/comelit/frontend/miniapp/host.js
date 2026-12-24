@@ -1767,6 +1767,15 @@
   let sessionRefresh = null;
   let panelStarted = false;
   let panelStarting = false;
+  // One idle-preview admission per actual foreground visit. An automatic
+  // Ring URL must not turn a late/expired Ring into an ordinary preview.
+  const panelRingLaunch = new URLSearchParams(location.search).get("auto") === "1";
+  let panelPreviewSequence = 0;
+  let panelPreviewEpoch = panelRingLaunch ? null : ++panelPreviewSequence;
+  let panelSeenForeground = !document.hidden;
+  let panelWasHidden = document.hidden;
+  let panelExitBlurred = false;
+
   // Reads and action results from before a local exit belong to the old UI.
   let panelGeneration = 0;
 
@@ -1800,6 +1809,7 @@
     card.remove();
     card.hass = null;
     panelStarted = false;
+    panelPreviewEpoch = null;
     panelPair.hidden = false;
     panelMute.hidden = true;
     panelMuteStatus.textContent = "";
@@ -1830,15 +1840,45 @@
       const restore = () => {
         if (!document.hidden && !panelStarted && panelPair.hidden) startPanel();
       };
-      document.addEventListener("visibilitychange", () => {
+      const foreground = () => {
         if (document.hidden) return;
+        if (panelWasHidden || (exitAttempted && panelExitBlurred)) {
+          // A first foreground of the HA's auto=1 page remains Ring-only.
+          panelPreviewEpoch = panelSeenForeground || !panelRingLaunch
+            ? ++panelPreviewSequence : null;
+          panelSeenForeground = true;
+          panelWasHidden = false;
+          panelExitBlurred = false;
+        }
         if (panelStarted) resume();
         else restore();
+      };
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          panelWasHidden = true;
+          panelPreviewEpoch = null;
+          if (hass) hass.comelitPanelPreviewEpoch = null;
+          return;
+        }
+        foreground();
       });
       // Fully can foreground a retained WebView without loading its URL.
-      window.addEventListener("focus", restore);
+      // Focus noise while already visible must not re-arm an idle preview.
+      window.addEventListener("blur", () => {
+        if (exitAttempted && !panelStarted) panelExitBlurred = true;
+      });
+      window.addEventListener("focus", () => {
+        if (panelWasHidden || (exitAttempted && panelExitBlurred)) foreground();
+        else if (panelStarted && panelPreviewEpoch !== null) resume();
+        else restore();
+      });
+      window.addEventListener("pagehide", () => {
+        panelWasHidden = true;
+        panelPreviewEpoch = null;
+        if (hass) hass.comelitPanelPreviewEpoch = null;
+      });
       window.addEventListener("pageshow", (event) => {
-        if (event.persisted) restore();
+        if (event.persisted) foreground();
       });
     },
     async close() {
@@ -1903,6 +1943,9 @@
       refreshTimer = null;
     }
     exitAttempted = true;
+    panelPreviewEpoch = null;
+    panelExitBlurred = false;
+    if (hass) hass.comelitPanelPreviewEpoch = null;
     ++panelGeneration;
     ++stateReadGeneration;
     panelStarted = false;
@@ -2043,6 +2086,9 @@
       hass.states = result.states || {};
       hass.comelitStateFresh = true;
       if (panelMode) {
+        // Publish the epoch only with a fresh authorized snapshot, never
+        // before a retained WebView has refreshed on resume.
+        hass.comelitPanelPreviewEpoch = document.hidden || !document.hasFocus() ? null : panelPreviewEpoch;
         const call = panelCall();
         const eventId = call?.attributes?.event_id || "";
         panelMute.hidden = call?.state !== "ringing";
@@ -2200,6 +2246,7 @@
   async function startPanel(data) {
     if (panelStarting) return;
     panelStarting = true;
+    if (data?.code && !document.hidden) panelPreviewEpoch = ++panelPreviewSequence;
     const generation = panelGeneration;
     try {
       await start(data);

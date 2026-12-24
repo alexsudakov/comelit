@@ -304,11 +304,12 @@
       const rxRequested = Boolean(this._audioListening || (stage && !stage.rxDone));
       const listening = Boolean(this._audioListenSocket && this._audioListenSocket === this.liveSocket &&
         (this._wallRxConfirmed || this._audioRxMessage === "Звук включён"));
+      const stagedMic = Boolean(stage && !stage.txDone);
       const micOn = Boolean(this._audioStream && ["ready", "active"].includes(this._micState));
       return {phase: this._callPhase, answer: Boolean(this.eventId) && current && this._audioAvailable && this._callPhase === "ringing" && !this._answerAttempted,
         hangup: Boolean(this.eventId) && current && this._hangupAvailable, listen: current && active && this._audioAvailable,
-        mic: current && active && ((this._audioTx && this._micBinding !== null) || this._micState === "pending"),
-        listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: this._micState === "pending",
+        mic: current && active && ((this._audioTx && this._micBinding !== null) || this._micState === "pending" || stagedMic),
+        listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: this._micState === "pending" || stagedMic,
         message: [this._answerMessage, this._hangupMessage,
           this._audioRxMessage && !["Звук включён", "Ожидаем аудио…"].includes(this._audioRxMessage) ? this._audioRxMessage : "",
           this._micMessage && !["Микрофон готов", "Микрофон включён", "Микрофон выключен"].includes(this._micMessage) ? this._micMessage : ""
@@ -329,22 +330,28 @@
           this._syncControls();
         } else this._listenAudio();
       } else if (action === "mic") {
-        if (this._micState === "pending") this._stopMic("Микрофон выключен");
+        if (this._panelAnswerAudio && !this._panelAnswerAudio.txDone) {
+          this._cancelPanelAnswerMic(this._panelAnswerAudio, "Микрофон выключен");
+          this._commitPanelAnswerAudio();
+          this._syncControls();
+        } else if (this._micState === "pending") this._stopMic("Микрофон выключен");
         else this._toggleMic();
       }
     }
 
-    // Answer authorizes speaker playback only. In particular it must never
-    // request microphone permission, acquire a stream, or claim TX. Resume
-    // local playback synchronously in the Answer gesture before awaiting proof.
+    // A deliberate PanelPRO Answer authorizes duplex audio; no request is
+    // made by Ring, video preview, remote Answer, or a reconnect. Prepare
+    // browser permissions in the gesture, but do not claim or transmit until
+    // the same socket's affirmative Answer, in_call phase and fresh binding.
     _preparePanelAnswerAudio(socket) {
       this._cancelPanelAnswerAudio();
       const stage = {socket, eventId: this.eventId, accepted: false, contextReady: false,
-        rxDone: false, timer: null};
+        rxDone: false, txDone: false, stream: null, timer: null};
       this._panelAnswerAudio = stage;
       stage.timer = setTimeout(() => {
         if (this._panelAnswerAudio === stage) {
           if (!stage.rxDone) this._audioRxMessage = "Звук не подтверждён.";
+          if (!stage.txDone) this._micMessage = "Микрофон не подтверждён.";
           this._cancelPanelAnswerAudio();
           this._syncControls();
         }
@@ -360,13 +367,49 @@
         }).catch(() => {
           if (this._panelAnswerAudio !== stage) return;
           this._audioRxMessage = "Не удалось включить звук.";
+          this._micMessage = "Микрофон недоступен.";
           this._cancelPanelAnswerAudio();
           this._syncControls();
         });
+        // The permission promise is scoped to this exact Answer. Returned
+        // tracks remain disabled, with no processor or transport claim.
+        const devices = navigator.mediaDevices;
+        if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
+        devices.getUserMedia({audio: {
+          echoCancellation: true, noiseSuppression: false, autoGainControl: false,
+        }}).then(stream => {
+          if (this._panelAnswerAudio !== stage || stage.txDone || !this._audioCurrent(socket)) {
+            for (const track of stream.getTracks()) track.stop();
+            return;
+          }
+          for (const track of stream.getAudioTracks()) track.enabled = false;
+          stage.stream = stream;
+          this._commitPanelAnswerAudio();
+        }).catch(() => {
+          if (this._panelAnswerAudio !== stage || stage.txDone) return;
+          this._cancelPanelAnswerMic(stage, "Микрофон недоступен.");
+          this._commitPanelAnswerAudio();
+          this._syncControls();
+        });
       } catch (_) {
-        this._audioRxMessage = "Звук недоступен.";
-        this._cancelPanelAnswerAudio();
+        if (stage.context) {
+          // A microphone API/permission failure does not revoke playback.
+          this._cancelPanelAnswerMic(stage, "Микрофон недоступен.");
+          this._commitPanelAnswerAudio();
+        } else {
+          this._audioRxMessage = "Звук недоступен.";
+          this._micMessage = "Микрофон недоступен.";
+          this._cancelPanelAnswerAudio();
+        }
       }
+    }
+
+    _cancelPanelAnswerMic(stage, message = "") {
+      if (!stage || stage.txDone) return;
+      stage.txDone = true;
+      for (const track of stage.stream?.getTracks() || []) track.stop();
+      stage.stream = null;
+      if (message) this._micMessage = message;
     }
 
     _cancelPanelAnswerAudio() {
@@ -374,27 +417,42 @@
       if (!stage) return;
       this._panelAnswerAudio = null;
       clearTimeout(stage.timer);
+      this._cancelPanelAnswerMic(stage);
       if (!this._audioListening && !this._audioStream && this._micState !== "pending" && this._audioContext === stage.context) this._closeAudioContext();
     }
 
     _commitPanelAnswerAudio() {
       const stage = this._panelAnswerAudio;
       if (!stage) return;
-      if (stage.rxDone) { this._cancelPanelAnswerAudio(); this._syncControls(); return; }
+      if (stage.rxDone && stage.txDone) {
+        this._cancelPanelAnswerAudio();
+        this._syncControls();
+        return;
+      }
       if (!stage.accepted || this._callPhase !== "in_call" || !stage.contextReady) return;
       const socket = stage.socket;
       if (stage.eventId !== this.eventId || !this._audioCurrent(socket) || stage.context !== this._audioContext) {
         this._cancelPanelAnswerAudio();
         return;
       }
-      stage.rxDone = true;
-      this._wallRxConfirmed = false;
-      if (this._audioAvailable && this._audioCommand("listen", socket)) {
-        this._audioListening = true;
-        this._audioListenSocket = socket;
-        this._audioRxMessage = "Ожидаем аудио…";
-      } else this._audioRxMessage = "Звук недоступен.";
-      this._cancelPanelAnswerAudio();
+      if (!stage.rxDone) {
+        stage.rxDone = true;
+        this._wallRxConfirmed = false;
+        if (this._audioAvailable && this._audioCommand("listen", socket)) {
+          this._audioListening = true;
+          this._audioListenSocket = socket;
+          this._audioRxMessage = "Ожидаем аудио…";
+        } else this._audioRxMessage = "Звук недоступен.";
+      }
+      if (!stage.txDone && stage.stream && this._audioTx && this._micBinding !== null) {
+        const stream = stage.stream;
+        stage.stream = null;
+        stage.txDone = true;
+        // Transfer ownership synchronously before cancel/finalize. _toggleMic
+        // revalidates the binding through its asynchronous Worklet setup.
+        this._toggleMic({stream, context: stage.context, socket, binding: this._micBinding});
+      }
+      if (stage.rxDone && stage.txDone) this._cancelPanelAnswerAudio();
       this._syncControls();
     }
 
@@ -549,10 +607,15 @@
       }
     }
 
-    async _toggleMic() {
+    async _toggleMic(prepared = null) {
       const socket = this.liveSocket;
       if (!this._audioCurrent(socket) || !this._audioTx || this._micBinding === null ||
-          (this.wallPanel && !this._panelAudioAllowed())) return;
+          (this.wallPanel && !this._panelAudioAllowed()) ||
+          (prepared && (prepared.socket !== socket || prepared.binding !== this._micBinding ||
+            prepared.context !== this._audioContext || this._audioStream || this._micState === "pending"))) {
+        for (const track of prepared?.stream?.getTracks() || []) track.stop();
+        return;
+      }
       if (this._audioStream) {
         const mute = this._micState !== "muted";
         this._micState = mute ? "muted" : "pending";
@@ -571,18 +634,19 @@
       this._micState = "pending";
       this._micMessage = "Запрашиваем доступ к микрофону…";
       this._syncControls();
-      let stream, worklet;
+      let stream = prepared?.stream, worklet;
+      const initialBinding = this._micBinding;
       try {
         const devices = navigator.mediaDevices;
-        if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
-        const context = this._audioContextForGesture();
-        const resumed = context.resume().then(() => true, () => false);
+        if (!prepared && !devices?.getUserMedia) throw new Error("microphone_unavailable");
+        const context = prepared?.context || this._audioContextForGesture();
+        const resumed = prepared ? Promise.resolve(context.state === "running") : context.resume().then(() => true, () => false);
         // Keep echo cancellation in both paths. On PanelPRO, isolate the
         // remaining capture processing from the matched 16 kHz baseline.
         const audio = this.wallPanel
           ? {echoCancellation: true, noiseSuppression: false, autoGainControl: false}
           : {echoCancellation: true};
-        stream = await devices.getUserMedia({audio});
+        if (!prepared) stream = await devices.getUserMedia({audio});
         if (request !== this._audioRequest || !this._audioCurrent(socket) ||
             context !== this._audioContext) {
           for (const track of stream.getTracks()) track.stop();
@@ -605,7 +669,7 @@
           track.addEventListener("ended", lost, {once: true});
           track.addEventListener("mute", lost, {once: true});
         }
-        const binding = this._micBinding;
+        const binding = prepared ? initialBinding : this._micBinding;
         worklet = this.wallPanel ? await this._preparePanelMicWorklet(context) : null;
         if (request !== this._audioRequest || stream !== this._audioStream ||
             context !== this._audioContext || context.state !== "running" || !this._audioCurrent(socket) ||
@@ -616,6 +680,8 @@
           else for (const track of stream.getTracks()) track.stop();
           return;
         }
+        // An Answer-staged track remains disabled through native claim.
+        // Only a matching ready acknowledgement enables capture.
         this._startMicCapture(context, stream, socket, worklet);
         this._micMessage = "Проверяем доступ к разговору…";
         this._micAwaitingReady = true;
@@ -1138,15 +1204,19 @@
         this._stopPlayback("Звук недоступен.");
       }
       if (message.mic === "busy") {
+        this._cancelPanelAnswerMic(this._panelAnswerAudio, "Микрофон уже используется в другом окне.");
         this._stopMic("Микрофон уже используется в другом окне.", false);
       } else if (message.mic === "unavailable" ||
                  ((!this._audioTx || bindingChanged) &&
                    (this._audioStream || this._micState === "pending"))) {
+        if (message.mic === "unavailable" && this._callPhase === "in_call")
+          this._cancelPanelAnswerMic(this._panelAnswerAudio, "Передача звука недоступна.");
         this._stopMic("Передача звука недоступна.", false);
       } else if (this._audioStream && message.mic === "ready" && this._micState === "pending" &&
                  this._micAwaitingReady) {
         this._micAwaitingReady = false;
         this._micState = "ready";
+        if (this.wallPanel) for (const track of this._audioStream.getAudioTracks()) track.enabled = true;
         this._panelMicWorkletSetEnabled?.(true);
         this._micMessage = "Микрофон готов";
       } else if (this._audioStream && message.mic === "muted" && this._micState === "muted") {

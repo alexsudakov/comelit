@@ -298,8 +298,139 @@ async function verifyPanelWorklet() {
   console.log("PANEL_MIC_WORKLET=PASS credit=6, explicit ready, stale mute/rebind rejected, fallback");
 }
 
+async function verifyPanelAnswerAndPreview() {
+  const drain = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+  function answerFixture() {
+    const f = fixture(16000);
+    f.viewer._stopMic("", false);
+    Object.assign(f.viewer, {_audioListening: false, _audioListenSocket: null, _callPhase: "ringing",
+      _answerAttempted: false, _audioAvailable: true, _audioTx: false, _micBinding: null});
+    f.browser.AudioContext = class {constructor() {return f.context;}};
+    f.context.resume = async () => {};
+    f.context.close = async () => { f.context.state = "closed"; };
+    let resolve, reject, prompts = 0;
+    const track = {enabled: true, readyState: "live", muted: false, stop() {
+      this.readyState = "ended"; this.enabled = false;
+    }, addEventListener() {}, getSettings() { return {sampleRate: 16000, channelCount: 1}; }};
+    const stream = {getTracks: () => [track], getAudioTracks: () => [track]};
+    f.browser.navigator = {mediaDevices: {getUserMedia() {
+      prompts++;
+      return new Promise((ok, no) => {resolve = ok; reject = no;});
+    }}};
+    return {...f, track, stream, resolve: () => resolve(stream), reject: () => reject(new Error("denied")),
+      prompts: () => prompts, actions: () => f.commands.filter(x => x.type === "audio").map(x => x.action),
+      answer: accepted => f.viewer._handleText(JSON.stringify({type: "answer_result", accepted}), f.socket),
+      phase: (binding = null) => f.viewer._audioStatus({call_phase: "in_call", tx: binding !== null, binding}),
+    };
+  }
+  {
+    const f = answerFixture();
+    assert.equal(f.prompts(), 0);
+    f.viewer.wallAction("answer");
+    assert.equal(f.prompts(), 1);
+    f.resolve();
+    await drain();
+    assert.equal(f.track.enabled, false);
+    assert.deepEqual(f.actions(), []);
+    f.phase(9);
+    await drain();
+    assert.deepEqual(f.actions(), []);
+    await f.answer(true);
+    await drain();
+    assert.deepEqual(f.actions(), ["listen", "claim"]);
+    assert.equal(f.commands.find(x => x.action === "claim").binding, 9);
+    assert.equal(f.track.enabled, false, "still disabled before native ready proof");
+    f.viewer._audioStatus({call_phase:"in_call", tx:true, binding:9, mic:"ready"});
+    assert.equal(f.track.enabled, true);
+    assert.equal(f.viewer._micState, "ready");
+    f.viewer._stopAudio();
+    assert.equal(f.track.readyState, "ended");
+  }
+  {
+    const f = answerFixture();
+    f.viewer.wallAction("answer");
+    await f.answer(true);
+    f.phase();
+    await drain();
+    assert.deepEqual(f.actions(), ["listen"]);
+    f.resolve(); await drain();
+    assert.equal(f.track.enabled, false);
+    f.phase(10); await drain();
+    assert.deepEqual(f.actions(), ["listen", "claim"]);
+    assert.equal(f.commands.find(x => x.action === "claim").binding, 10);
+  }
+  for (const [label, stop] of [
+    ["negative Answer", f => f.answer(false)],
+    ["hidden", f => {f.document.hidden = true; f.viewer._stopAudio();}],
+    ["terminal", f => f.viewer._setCallPhase("idle")],
+    ["timeout", f => f.advance(f.now() + 15001)],
+  ]) {
+    const f = answerFixture();
+    f.viewer.wallAction("answer");
+    await stop(f);
+    f.resolve(); await drain();
+    assert.equal(f.track.readyState, "ended", label);
+    assert.deepEqual(f.actions(), [], label);
+  }
+  {
+    const f = answerFixture();
+    f.viewer.wallAction("answer");
+    await f.answer(true); f.phase(11);
+    f.reject(); await drain();
+    assert.deepEqual(f.actions(), ["listen"]);
+    assert.equal(f.viewer._audioListening, true);
+    assert.equal(f.viewer._micMessage, "Микрофон недоступен.");
+  }
+  {
+    const f = answerFixture();
+    f.viewer.wallAction("answer");
+    await f.answer(true); f.phase();
+    await drain();
+    f.viewer.wallAction("mic");
+    f.resolve(); await drain();
+    assert.equal(f.track.readyState, "ended");
+    f.phase(12); await drain();
+    assert.deepEqual(f.actions(), ["listen"]);
+    assert.equal(f.prompts(), 1);
+  }
+  {
+    const f = answerFixture();
+    f.phase(13); await drain();
+    assert.equal(f.prompts(), 0, "external Answer cannot capture");
+    assert.deepEqual(f.actions(), []);
+  }
+  let Card;
+  const document = {hidden:false, hasFocus:()=>true};
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,
+    "../../custom_components/comelit/frontend/comelit-card.js"), "utf8"), {
+    HTMLElement: class {}, document, window:{}, customElements:{get:()=>null,define:(_,c)=>{Card=c;}},
+  });
+  const call = {state:"idle", eventId:null, mediaAttached:false};
+  let ready = true, count = 0;
+  const card = Object.assign(Object.create(Card.prototype), {
+    isConnected:true, _hass:{comelitStateFresh:true, comelitPanelPreviewEpoch:1},
+    _wallPreviewEpochUsed:null, _wallPreviewTabRequested:false,
+    _callPresentation:()=>call, _wallIdlePreviewReady:()=>ready,
+    _toggleEntrance() {count++; this._maybeOpenWallPreview();},
+  });
+  card._maybeOpenWallPreview(); card._maybeOpenWallPreview();
+  assert.equal(count, 1, "one launch including reentry/poll");
+  card._hass.comelitPanelPreviewEpoch=2;
+  call.state="ringing"; call.eventId="ring"; card._maybeOpenWallPreview();
+  Object.assign(call,{state:"idle",eventId:null}); card._maybeOpenWallPreview();
+  assert.equal(count, 1, "Ring terminal must not reopen an idle preview");
+  card._hass.comelitPanelPreviewEpoch=3; document.hidden=true; card._maybeOpenWallPreview();
+  assert.equal(count, 1);
+  document.hidden=false; ready=false; card._maybeOpenWallPreview();
+  assert.equal(count, 1);
+  ready=true; card._maybeOpenWallPreview(); assert.equal(count, 2);
+  card._wallPreviewTabRequested=true; card._maybeOpenWallPreview(); assert.equal(count, 3);
+  console.log("PANEL_ANSWER_PREVIEW=PASS epoch, gesture, ACK/phase/binding, disabled track, cancellation, denial");
+}
+
 async function verifyPanelMicPacing() {
   await verifyPanelWorklet();
+  await verifyPanelAnswerAndPreview();
   // 10 normal 93 ms blocks, noninteger resampling; the original callback
   // drops all but one frame per block and resets the partial frame each time.
   const f = fixture();
