@@ -1957,6 +1957,9 @@ async function main() {
     // Fully's same-page Ring branch foregrounds the existing WebView.
     const panelPage = await browser.newPage({viewport: {width: 480, height: 431}});
     const panelBody = miniAppMarkup.match(/<body>([\s\S]*?)<\/body>/)[1];
+    const visitUrl = "https://panel.fixture/api/comelit/miniapp?host=panel&manual=1&visit=" + Date.now();
+    await panelPage.route(visitUrl, route => route.fulfill({status:200, contentType:"text/html", body:"<!doctype html>"}));
+    await panelPage.goto(visitUrl);
     await panelPage.setContent(`<!doctype html><html data-host="panel">
       <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
       <body>${panelBody}</body></html>`);
@@ -2162,13 +2165,22 @@ async function main() {
     // Restore the test page to the foreground before simulating Android resume.
     await panelPage.bringToFront();
     await panelPage.evaluate(() => {
-      const {fixture, callId} = window.__panel;
-      fixture.states[callId] = {state: "ringing",
-        attributes: {event_id: "ring-after-homehabit", panel: "entrance", media_attached: true}};
       delete document.hidden;
       document.dispatchEvent(new Event("visibilitychange"));
       // Fully can deliver both signals for the same foreground.
       window.dispatchEvent(new Event("focus"));
+    });
+    await panelCard.waitFor();
+    await panelPage.evaluate(async () => {
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    });
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 0,
+      "late auto foreground of retained manual URL must not start preview");
+    await panelPage.evaluate(async () => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId] = {state: "ringing",
+        attributes: {event_id: "ring-after-homehabit", panel: "entrance", media_attached: true}};
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
     });
     const wallMute = panelCard.locator("[data-wall-mute]");
     const answer = panelCard.locator("[data-answer]");
@@ -2439,18 +2451,14 @@ async function main() {
     await setPanelCall("idle", {media_attached: false});
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 8,
       "Ring terminal must not open an idle preview in the same visit");
-    await panelCard.locator("[data-wall-home]").click();
-    await panelPage.evaluate(() => {
-      Object.defineProperty(document, "hidden", {configurable: true, value: true});
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
-    await panelCard.waitFor({state: "detached"});
-    await panelPage.evaluate(() => {
-      delete document.hidden;
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("focus"));
-    });
-    await openPanelViewer(8);
+    // Explicit navigation back from the other cameras is another user
+    // request for entrance video, without a dedicated launch button.
+    await panelCard.locator("[data-wall-cameras]").click();
+    await openPanelViewer(8, true);
+    await panelCard.locator('[data-tab="intercom"]').click();
+    await openPanelViewer(9);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[8].readyState), 3);
+    await panelPage.evaluate(() => window.__panel.sockets.splice(8, 1));
     assert.equal(await panelCamera.count(), 0);
     assert.equal(await answer.isHidden(), true);
     assert.equal(await hangup.isHidden(), true);

@@ -409,6 +409,7 @@
       stage.txDone = true;
       for (const track of stage.stream?.getTracks() || []) track.stop();
       stage.stream = null;
+      if (!this._audioStream && this._micState !== "pending") this._micState = "off";
       if (message) this._micMessage = message;
     }
 

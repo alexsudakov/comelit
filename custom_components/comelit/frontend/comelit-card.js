@@ -76,6 +76,10 @@ class ComelitCard extends HTMLElement {
     };
     this._onEntrancePageHide = () => this._pauseEntrance();
     this._onEntrancePageShow = () => this._resumeEntrance();
+    this._onWallBlur = () => {
+      if (this._wallLayout && ((this._entranceIntent && !this._entranceIntent.eventId) ||
+          this._entranceChecking)) this._pauseEntrance();
+    };
     this._selectedIntercomPanel = "entrance";
     this._doorActionInFlight = new Set();
     this._doorActionMessage = undefined;
@@ -105,12 +109,14 @@ class ComelitCard extends HTMLElement {
     document.addEventListener("visibilitychange", this._onEntranceVisibility);
     window.addEventListener("pagehide", this._onEntrancePageHide);
     window.addEventListener("pageshow", this._onEntrancePageShow);
+    window.addEventListener("blur", this._onWallBlur);
   }
 
   disconnectedCallback() {
     document.removeEventListener("visibilitychange", this._onEntranceVisibility);
     window.removeEventListener("pagehide", this._onEntrancePageHide);
     window.removeEventListener("pageshow", this._onEntrancePageShow);
+    window.removeEventListener("blur", this._onWallBlur);
     this.endEntranceViewing();
     this._entranceParkUntil = 0;
   }
@@ -1674,7 +1680,7 @@ class ComelitCard extends HTMLElement {
     }
     const model = this._intercomModel();
     if (!this._canOpenEntrance(model) ||
-        (this._wallLayout && this._hass.comelitStateFresh !== true)) return;
+        (this._wallLayout && (this._hass.comelitStateFresh !== true || !document.hasFocus()))) return;
     const camera = this._cameraPresentation(model);
     const call = this._callPresentation();
     if (call.state !== requested.state || call.eventId !== requested.eventId ||
@@ -1740,6 +1746,7 @@ class ComelitCard extends HTMLElement {
         if (this._callPresentation().state !== "idle") return;
         this.endEntranceViewing();
         this._entranceParkUntil = 0;
+        this._wallPreviewEpochUsed = this._hass.comelitPanelPreviewEpoch;
       }
       this._wallPreviewTabRequested = nextTab === "intercom";
       this._wallPreviewAttempted = false;
@@ -1936,7 +1943,8 @@ class ComelitCard extends HTMLElement {
   _pauseEntrance() {
     this._cancelWallRejoin();
     if (this._wallLayout) {
-      this._wallPreviewEpochUsed = this._hass?.comelitPanelPreviewEpoch;
+      if (Number.isInteger(this._hass?.comelitPanelPreviewEpoch))
+        this._wallPreviewEpochUsed = this._hass.comelitPanelPreviewEpoch;
       this._wallPreviewTabRequested = false;
       // Do not retain an ordinary preview in the hidden Android WebView.
       // An attached call is only presentation-blocked by the existing path.
@@ -2026,7 +2034,8 @@ class ComelitCard extends HTMLElement {
         this._intercomViewerElement ||
         target !== this.shadowRoot.querySelector("#intercom-viewer")
       ) return;
-      if (this._entranceBlocked || document.hidden) {
+      if (this._entranceBlocked || document.hidden ||
+          (this._wallLayout && !intent.eventId && !document.hasFocus())) {
         this.endEntranceViewing();
         this._updateDynamicState();
         return;

@@ -20,6 +20,9 @@ rest_command:
   comelit_panel_load:
     <<: *fully_request
     url: !secret comelit_panel_load_url
+  comelit_panel_manual_load:
+    <<: *fully_request
+    url: !secret comelit_panel_manual_load_url
   comelit_panel_foreground:
     <<: *fully_request
     url: !secret comelit_panel_foreground_url
@@ -32,6 +35,33 @@ rest_command:
   comelit_panel_silence:
     <<: *fully_request
     url: !secret comelit_panel_silence_url
+
+script:
+  comelit_panel_open:
+    alias: Домофон PanelPRO
+    icon: mdi:video-doorbell
+    mode: single
+    sequence:
+      # HomeHabit exposes this one action, not the REST credential. A new
+      # visit URL proves explicit launch; auto Ring toForeground reuses a
+      # retained page without creating another ordinary-preview grant.
+      - variables:
+          visit: "{{ (as_timestamp(now()) * 1000) | int }}"
+      - action: rest_command.comelit_panel_wake
+        continue_on_error: true
+      - action: rest_command.comelit_panel_manual_load
+        data:
+          visit: "{{ visit }}"
+        response_variable: manual_loaded
+        continue_on_error: true
+      - condition: template
+        value_template: >-
+          {% set content = (manual_loaded | default({})).get('content') %}
+          {% set body = content | from_json({}) if content is string else content %}
+          {{ (manual_loaded | default({})).get('status') == 200
+             and body is mapping and body.get('status') == 'OK' }}
+      - action: rest_command.comelit_panel_foreground
+        continue_on_error: true
 
 automation:
   - id: comelit_panelpro_ring_lifecycle

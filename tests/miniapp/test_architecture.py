@@ -408,7 +408,13 @@ def test_panel_ring_package_uses_authoritative_call_and_bounded_fully_commands()
     assert "page != panel_page and not page.startswith(panel_page" in package
     assert "to: [in_call, idle]" in package
     assert "trigger.to_state.state == 'idle'" in package
-    launch, terminal = package.split("{% set current = state_attr", 1)
+    manual, ring_package = package.split("\nautomation:", 1)
+    assert "comelit_panel_open:" in manual
+    assert "comelit_panel_manual_load_url" in manual
+    assert "as_timestamp(now()) * 1000" in manual
+    assert manual.index("action: rest_command.comelit_panel_manual_load") < manual.index("body.get('status') == 'OK'") < manual.index("action: rest_command.comelit_panel_foreground")
+    assert "manual%3D1%26visit%3D{{ visit }}" in setup
+    launch, terminal = ring_package.split("{% set current = state_attr", 1)
     assert launch.index("entity_id: input_text.comelit_panel_last_ring", launch.index("sequence:")) < (
         launch.index("action: rest_command.comelit_panel_play")
     )

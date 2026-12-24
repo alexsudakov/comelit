@@ -425,6 +425,23 @@ async function verifyPanelAnswerAndPreview() {
   assert.equal(count, 1);
   ready=true; card._maybeOpenWallPreview(); assert.equal(count, 2);
   card._wallPreviewTabRequested=true; card._maybeOpenWallPreview(); assert.equal(count, 3);
+  {
+    let finishRead, mounted = 0, focused = true;
+    document.hasFocus = () => focused;
+    const call = {state:"idle",eventId:null,mediaAttached:false};
+    const c = Object.assign(Object.create(Card.prototype), {
+      isConnected:true, _wallLayout:true, _hass:{comelitStateFresh:true,
+        refreshComelitState:()=>new Promise(resolve=>{finishRead=resolve;})},
+      _entranceResumeGeneration:0, _intercomViewerGeneration:0,
+      _intercomModel:()=>({}), _canOpenEntrance:()=>true,
+      _cameraPresentation:()=>({channelState:"idle", entityId:"camera.fixture"}),
+      _callPresentation:()=>call, _updateDynamicState(){}, _mountIntercomViewer(){mounted++;},
+    });
+    const pending = c._toggleEntrance();
+    focused = false; finishRead({}); await pending;
+    assert.equal(mounted, 0, "blur during the authorization refresh cannot mount a preview");
+    document.hasFocus = () => true;
+  }
   console.log("PANEL_ANSWER_PREVIEW=PASS epoch, gesture, ACK/phase/binding, disabled track, cancellation, denial");
 }
 
