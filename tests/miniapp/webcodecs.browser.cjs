@@ -2533,6 +2533,65 @@ async function main() {
     assert.equal(await panelPage.evaluate(() => window.__panel.homeIntents.length), 0);
     await setPanelCall("idle", {media_attached: false});
 
+    // A fresh, same-event bootstrap race reopens only the media socket. No
+    // answer, hangup, microphone, playback, or door operation is replayed.
+    const rejoinCall = {...attachedCall, event_id: "rejoin-ring"};
+    await setPanelCall("ringing", rejoinCall);
+    await openPanelViewer(13);
+    const micRequestsBeforeRetry = await panelPage.evaluate(() =>
+      window.__panel.requests.filter(([ep]) => ep === "getUserMedia").length);
+    await panelPage.evaluate(() => window.__panel.sockets[13].emit({
+      type: "error", code: "attached_webcodecs_bootstrap_not_ready",
+    }));
+    await setPanelCall("ringing", {...rejoinCall, media_attached: false});
+    await panelPage.waitForTimeout(1100);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 14,
+      "retry must not start an idle preview before owner admission");
+    await setPanelCall("ringing", rejoinCall);
+    await panelPage.waitForFunction(() => window.__panel.sockets[14]?.sent.length === 1);
+    await panelPage.evaluate(() => window.__panel.sockets[14].emit({
+      type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing",
+    }));
+    await answer.waitFor();
+    assert.equal(await answer.isEnabled(), true, "control ready independent of decoded video");
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.slice(13).some(s =>
+      s.sent.some(x => ["answer", "audio", "hangup", "app_exit"].includes(x.type)))), false);
+    assert.equal(await panelPage.evaluate(() =>
+      window.__panel.requests.filter(([ep]) => ep === "getUserMedia").length), micRequestsBeforeRetry);
+    await answer.click();
+    await panelPage.evaluate(() => window.__panel.sockets[14].emit({
+      type: "error", code: "attached_webcodecs_decoder_init_failed",
+    }));
+    await panelPage.waitForTimeout(1150);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 15,
+      "no rejoin after an uncertain explicit answer");
+
+    const cancelledRejoinCall = {...attachedCall, event_id: "cancelled-rejoin"};
+    await setPanelCall("ringing", cancelledRejoinCall);
+    await openPanelViewer(15);
+    await panelPage.evaluate(() => window.__panel.sockets[15].emit({
+      type: "error", code: "attached_webcodecs_transport_closed",
+    }));
+    await setPanelCall("idle", {media_attached: false});
+    await panelPage.waitForTimeout(1150);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 16,
+      "terminal call must cancel a pending retry");
+
+    const oldRejoin = {...attachedCall, event_id: "old-rejoin"};
+    const newRejoin = {...attachedCall, event_id: "new-rejoin"};
+    await setPanelCall("ringing", oldRejoin);
+    await openPanelViewer(16);
+    await panelPage.evaluate(() => window.__panel.sockets[16].emit({
+      type: "error", code: "attached_webcodecs_bootstrap_not_ready",
+    }));
+    await setPanelCall("ringing", newRejoin);
+    await openPanelViewer(17);
+    await panelPage.waitForTimeout(1150);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 18,
+      "new Ring replaces a scheduled retry; stale timer cannot reconnect old Ring");
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer.eventId), "new-rejoin");
+    await setPanelCall("idle", {media_attached: false});
+
     // Measure the shared HA Card at its real container width on a short, wide viewport.
     await panelPage.setViewportSize({width: 1024, height: 480});
     await panelPage.evaluate(() => {
