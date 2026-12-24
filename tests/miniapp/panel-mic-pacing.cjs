@@ -16,6 +16,7 @@ function fixture() {
     timers.set(id, {at: now + Math.max(0, delay), fn});
     return id;
   };
+  const clearTimer = id => timers.delete(id);
   const advance = target => {
     assert.ok(target >= now);
     for (let count = 0; count < 10000; count++) {
@@ -29,7 +30,7 @@ function fixture() {
   };
   const browser = {document, HTMLElement: class {}, customElements: {get: () => undefined, define: (_, value) => {Viewer = value;}},
     WebSocket: {OPEN: 1}, performance: {now: () => now}, setTimeout,
-    clearTimeout: id => timers.delete(id), console};
+    clearTimeout: clearTimer, console};
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, "../../custom_components/comelit/frontend/miniapp/webcodecs.js"), "utf8"), browser);
   const socket = {readyState: 1, bufferedAmount: 0, congested: false, send(frame) {
     if (typeof frame === "string") { commands.push(JSON.parse(frame)); return; }
@@ -43,10 +44,10 @@ function fixture() {
   const node = () => ({connect() {}, disconnect() {}});
   const context = {state: "running", sampleRate: 44100, currentTime: 0, destination: {},
     createMediaStreamSource: node, createScriptProcessor: node, close: async () => {}};
-  const viewer = Object.assign(Object.create(Viewer.prototype), {wallPanel: true, _audioStream: stream,
+  const viewer = Object.assign(Object.create(Viewer.prototype), {wallPanel: true, eventId: "ring-fixture", _audioStream: stream,
     _audioContext: context, _socket: socket, _running: true, isConnected: true, _audioTx: true,
     _hass: {comelitStateFresh: true}, _micBinding: 7, _micState: "ready", _callPhase: "in_call",
-    _audioListening: true, _audioRequest: 0, _syncControls() {}});
+    _audioListening: true, _audioRequest: 0, _audioSources: new Set(), _syncControls() {}});
   viewer._stats = viewer._newStats();
   viewer._startMicCapture(context, stream, socket);
   let playbackTime = 0;
@@ -55,7 +56,11 @@ function fixture() {
     context.currentTime = playbackTime + lagMs / 1000;
     viewer._micProcessor.onaudioprocess({playbackTime, inputBuffer: {getChannelData: () => new Float32Array(length).fill(value)}});
   };
-  return {viewer, context, socket, stream, track, commands, frames, document, callback, advance, now: () => now};
+  return {viewer, context, socket, stream, track, commands, frames, document, callback, advance,
+    now: () => now, setTimeout, clearTimeout: clearTimer, stall: target => {
+      assert.ok(target >= now); now = target;
+      for (const [id, timer] of [...timers]) if (timer.at <= target && timers.delete(id)) timer.fn();
+    }};
 }
 
 async function verifyPanelMicPacing() {
@@ -146,7 +151,98 @@ async function verifyPanelMicPacing() {
     test.advance(test.now() + 200);
     assert.equal(test.frames.length, 0, label + " must discard queued audio");
   }
+  // Preview may use the same paced capture only when it has no Ring ID.
+  const preview = fixture();
+  preview.viewer.eventId = null;
+  preview.viewer._callPhase = null;
+  preview.callback();
+  preview.advance(preview.now() + 130);
+  assert.equal(preview.frames.length, 4);
+  preview.callback();
+  preview.viewer._setCallPhase("ringing");
+  preview.advance(preview.now() + 200);
+  assert.equal(preview.frames.length, 4, "Ring revokes old preview PCM");
+  assert.equal(preview.track.readyState, "ended");
   console.log(`PANEL_MIC_PACING=PASS frames=${expected} callbacks=10 queue_limit=6`);
+  verifyPanelRxPacing();
+}
+
+// Use a virtual audio clock; sources expose their scheduled times and stop
+// behavior, not audio output. A 100 ms event-loop burst delivers five frames.
+function rxFixture(preview = false) {
+  const f = fixture();
+  if (preview) { f.viewer.eventId = null; f.viewer._callPhase = null; }
+  f.viewer._audioListenSocket = f.socket;
+  f.viewer._audioAvailable = true;
+  const scheduled = [];
+  Object.defineProperty(f.context, "currentTime", {get: () => f.now() / 1000});
+  f.context.createBuffer = (channelCount, length, sampleRate) => {
+    assert.equal(channelCount, 1);
+    const samples = new Float32Array(length);
+    return {duration: length / sampleRate, getChannelData: () => samples};
+  };
+  f.context.createBufferSource = () => ({connect() {}, disconnect() {},
+    start(at) {
+      this.row = {at, value: this.buffer.getChannelData(0)[0], stopped: false, ended: false};
+      scheduled.push(this.row);
+      this.timer = f.setTimeout(() => {this.row.ended = true; this.onended?.();},
+        (at + this.buffer.duration - f.context.currentTime) * 1000);
+    }, stop() { this.row.stopped = true; f.clearTimeout(this.timer); }});
+  const receive = (value = 1) => {
+    const data = new Uint8Array(321);
+    data[0] = 0xa1;
+    const pcm = new DataView(data.buffer);
+    for (let i = 0; i < 160; i++) pcm.setInt16(1 + i * 2, value, true);
+    f.viewer._playAudio(data.buffer);
+  };
+  return {...f, scheduled, receive};
+}
+
+function verifyPanelRxPacing() {
+  for (const preview of [true, false]) {
+    const f = rxFixture(preview);
+    for (let i = 0; i < 10; i++) {
+      f.advance(100 + i * 100);
+      for (let j = 0; j < 5; j++) f.receive(i * 5 + j + 1);
+    }
+    f.advance(f.now() + 300);
+    assert.equal(f.scheduled.length, 50, "Every useful frame in bounded 100ms bursts plays");
+    assert.equal(f.viewer._stats.audioPlaybackCompleted, 50);
+    assert.equal(f.viewer._stats.panelRxDropped, 0);
+    assert.equal(f.viewer._stats.panelRxUnderruns, 0);
+    assert.ok(f.scheduled.every((row, i, all) => row.ended && !row.stopped &&
+      Math.round(row.value * 32768) === i + 1 && (i === 0 || Math.abs(row.at - all[i-1].at - 0.02) < 1e-6)),
+      "20ms continuous audio-clock sequence, FIFO content and no overlapping source");
+  }
+  const over = rxFixture();
+  for (let i = 0; i < 50; i++) over.receive(i + 1);
+  assert.equal(over.viewer._stats.panelRxQueueMax, 8);
+  assert.ok(over.viewer._stats.panelRxDropped > 0);
+  const scheduled = over.scheduled.length;
+  over.stall(over.now() + 300);
+  assert.equal(over.scheduled.length, scheduled, "Never play expired backlog after a stall");
+  assert.equal(over.viewer._panelRxState.queue.length, 0);
+  over.receive(111);
+  assert.equal(Math.round(over.scheduled.at(-1).value * 32768), 111);
+  for (const [label, stop] of [
+    ["speaker mute", f => f.viewer._stopPlayback()],
+    ["preview→Ring", f => f.viewer._setCallPhase("ringing")],
+    ["hidden", f => {f.document.hidden = true; f.viewer._stopAudio();}],
+    ["stale host", f => {f.viewer._hass.comelitStateFresh = false; f.viewer._drainPanelAudio(f.viewer._panelRxState);}],
+    ["socket closed", f => {f.socket.readyState = 3; f.viewer._drainPanelAudio(f.viewer._panelRxState);}],
+  ]) {
+    const f = rxFixture(true);
+    for (let i = 0; i < 8; i++) f.receive(i + 1);
+    const count = f.scheduled.length;
+    const old = f.viewer._panelRxState;
+    stop(f);
+    f.viewer._drainPanelAudio(old);
+    f.advance(f.now() + 400);
+    assert.equal(f.scheduled.length, count, label + " must discard queued audio");
+    assert.ok(f.scheduled.every(row => row.stopped && !row.ended), label + " must stop scheduled audio");
+    assert.equal(f.viewer._panelRxState, null);
+  }
+  console.log("PANEL_RX_PACING=PASS frames=50/50 in preview and attached, queue_limit=8");
 }
 
 module.exports = verifyPanelMicPacing;
