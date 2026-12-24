@@ -75,15 +75,15 @@ def test_unavailable_owner_and_unrelated_output():
     cap.close()
 
 
-def make_video(av, path):
+def make_video(av, path, *, frames=45):
     with av.open(str(path), mode="w", format="mp4") as dst:
         stream = dst.add_stream("libx264", rate=15)
         stream.width, stream.height, stream.pix_fmt = 160, 120, "yuv420p"
         stream.options = {"preset": "ultrafast", "tune": "zerolatency", "g": "15", "bf": "0"}
-        for i in range(45):
+        for i in range(frames):
             frame = av.VideoFrame(160, 120, "yuv420p")
             for n, plane in enumerate(frame.planes):
-                plane.update(bytes([16 + i if n == 0 else 128]) * plane.buffer_size)
+                plane.update(bytes([16 + i % 200 if n == 0 else 128]) * plane.buffer_size)
             frame.pts = i
             frame.time_base = Fraction(1, 15)
             for packet in stream.encode(frame):
@@ -209,3 +209,97 @@ def test_aac_decoded_audio_alignment_and_silence(tmp_path):
     assert peak(1.60, 1.80) > .05
     assert peak(2.2, 2.8) < .02
     assert 2.9 <= samples[-1][0] <= 3.15
+
+
+def test_full_clip_admission_covers_late_rx_and_keeps_hard_limit():
+    owner = Owner()
+    clock = [100.0]
+    cap = ring.RingAudioCapture(owner, lambda: True, clock=lambda: clock[0], wall=lambda: 100.0, seconds=20, full_clip=True)
+    assert cap.start() and cap.deadline == 130
+    # The physical test began video 5.78 s after capture admission, and
+    # received first RX at about 14.3 s. HA still recorded after 120.
+    for i in range(600):
+        clock[0] = 114.3 + i * .02
+        cap.receive(bytes([1, 0]) * 160)
+    assert len(cap.frames) == 600
+    clock[0] = 130; cap.receive(bytes(320)); assert len(cap.frames) == 600
+    cap.close()
+    pcm, covered = cap.pcm_for_video(105.78, 24.40)
+    assert len(pcm) == int(24.4 * 8000) * 2
+    assert covered >= 590 * 160  # real RX retained even after previous 20 s cutoff
+    assert pcm[:int(8.4 * 8000) * 2] == bytes(int(8.4 * 8000) * 2)
+    assert any(pcm[int(15 * 8000) * 2:int(20 * 8000) * 2])
+    assert pcm[-320:] == bytes(320)  # unmatched end is silence, not reconstructed
+    assert len(cap.pcm_for_video(105.78, 40)[0]) == 30 * 8000 * 2
+    assert not owner.audio_listeners
+
+
+def test_all_video_packet_identity_and_timing_checked():
+    from dataclasses import replace
+    t = Fraction(1, 90000)
+    identities = [ring.VideoPacketIdentity(bytes([i]), i * 3600 * t, i * 3600 * t, 3600 * t, t, i == 0) for i in range(10)]
+    assert ring._video_packets_match(identities, identities)
+    altered = list(identities); altered[7] = replace(altered[7], digest=b"changed")
+    assert not ring._video_packets_match(identities, altered)
+    altered = list(identities); altered[8] = replace(altered[8], pts=altered[8].pts+Fraction(1,10))
+    assert not ring._video_packets_match(identities, altered)
+    altered = list(identities); altered[8] = replace(altered[8], duration=Fraction(0))
+    assert not ring._video_packets_match(identities, altered)
+    # A global container timeline offset does not change media pacing.
+    shifted = [replace(p, pts=p.pts+1, dts=p.dts+1) for p in identities]
+    assert ring._video_packets_match(identities, shifted)
+
+
+def test_actual_24_second_clip_mux_has_full_audio_timeline(tmp_path):
+    av = pytest.importorskip("av")
+    path = tmp_path / "recording.mp4"
+    make_video(av, path, frames=366)
+    original = path.read_bytes()
+    owner = Owner(); clock = [100.]
+    cap = ring.RingAudioCapture(owner, lambda: True, clock=lambda: clock[0], wall=lambda: 100., seconds=20, full_clip=True)
+    cap.frames = [(114.3 + i * .02, bytes(320)) for i in range(600)]
+    cap.anchors[(1, 1)] = ring.VideoAnchor(SimpleNamespace(complete=True, data_size_with_init=len(original), init=b"", get_data=lambda: original), 105.78)
+    result = ring.stage_ring_audio(path, cap)
+    assert isinstance(result, ring.StagedRingAudio)
+    assert result.publish(path) == "aac_added"
+    with av.open(str(path)) as f:
+        v, a = f.streams.video[0], f.streams.audio[0]
+        assert abs(float(v.duration * v.time_base)-24.4) < .1
+        assert abs(float(a.duration * a.time_base)-24.4) < .1
+
+
+def test_full_clip_anchor_cannot_place_video_after_recorder_finish():
+    owner = Owner(); clock = [100.]
+    cap = ring.RingAudioCapture(owner, lambda: True, clock=lambda: clock[0], wall=lambda: 100., seconds=20, full_clip=True)
+    # Match the physical b17 proportions. HA's derived timestamp was late
+    # relative to the 24.4-second file's actual successful completion.
+    cap.video_finished_at = 125.85
+    origin = cap.video_origin(105.78, 24.4)
+    assert origin == pytest.approx(101.45)
+    assert cap.video_origin(101.4, 24.4) == 101.4
+    # Only use a plausible earlier bound; never extend capture after finish.
+    assert cap.video_origin(105.78, 100.) == 105.78
+    cap.frames = [(114.3 + i * .02, bytes([1, 0]) * 160) for i in range(575)]
+    pcm, covered = cap.pcm_for_video(origin, 24.4)
+    assert covered >= 570 * 160 and any(pcm[-1600:])
+
+
+def test_nonempty_source_packet_without_timestamp_fails_closed(tmp_path, monkeypatch):
+    av = pytest.importorskip("av")
+    path = tmp_path / "recording.mp4"
+    path.write_bytes(b"original retained")
+    cap, _, _, _ = new_capture()
+    cap.full_clip = True
+    cap.frames = [(100, bytes(320))]
+    cap.anchors[(1, 1)] = ring.VideoAnchor(object(), 100)
+    video = SimpleNamespace(codec_context=SimpleNamespace(name="h264"), time_base=Fraction(1,90000))
+    class Source:
+        streams = SimpleNamespace(video=[video], audio=[])
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def demux(self, **kwargs):
+            yield SimpleNamespace(size=0)
+            yield SimpleNamespace(size=123, pts=None, dts=0, time_base=Fraction(1,90000))
+    monkeypatch.setattr(av, "open", lambda *a, **k: Source())
+    assert ring.stage_ring_audio(path, cap) == "video_invalid"
+    assert path.read_bytes() == b"original retained"

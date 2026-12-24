@@ -24,6 +24,7 @@ CONF_OAUTH_EXPIRES_AT = "oauth_expires_at"
 CONF_OAUTH_SCOPE = "oauth_scope"
 
 CONF_RECORD_VISITOR_AUDIO = "record_visitor_audio"
+CONF_RECORD_VISITOR_AUDIO_FULL_CLIP = "record_visitor_audio_full_clip"
 CONF_RECORD_VISITOR_AUDIO_REVISION = "record_visitor_audio_revision"
 CONF_PANEL_ENABLED = "panel_enabled"
 CONF_PANEL_GENERATION = "panel_generation"

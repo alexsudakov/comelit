@@ -1156,6 +1156,12 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
         self._first_idr_start_logged = False
         self._first_complete_idr_logged = False
         self._input_rtp_packets = 0
+        self._input_last_identity: tuple[int, int] | None = None
+        self._input_gap_events = 0
+        self._input_gap_slots = 0
+        self._input_late_or_duplicate = 0
+        self._input_ssrc_changes = 0
+        self._fanout_send_errors = 0
         self._first_rtp_at: str | None = None
         self._last_rtp_at: str | None = None
         self._first_rtp_monotonic: float | None = None
@@ -1168,6 +1174,22 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
             now = _utc_now_iso()
             monotonic_now = time.monotonic()
             self._input_rtp_packets = _inc(self._input_rtp_packets)
+            last = self._input_last_identity
+            if last is None or last[0] != rtp.ssrc:
+                if last is not None:
+                    self._input_ssrc_changes = _inc(self._input_ssrc_changes)
+                self._input_last_identity = (rtp.ssrc, rtp.sequence)
+            else:
+                advance = (rtp.sequence - last[1]) & 0xFFFF
+                if 0 < advance < 0x8000:
+                    if advance > 1:
+                        # Observed forward holes, not final loss: a reordered
+                        # datagram might still arrive. No packet is suppressed.
+                        self._input_gap_events = _inc(self._input_gap_events)
+                        self._input_gap_slots = min(MAX_SAFE_COUNTER, self._input_gap_slots + advance - 1)
+                    self._input_last_identity = (rtp.ssrc, rtp.sequence)
+                else:
+                    self._input_late_or_duplicate = _inc(self._input_late_or_duplicate)
             if self._first_rtp_at is None:
                 self._first_rtp_at = now
                 self._first_rtp_monotonic = monotonic_now
@@ -1339,11 +1361,14 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
             )
         _safe_log_info(
             "input_rtp_summary input_rtp_packets=%d first_rtp_at=%s "
-            "last_rtp_at=%s input_rtp_duration_ms=%d",
+            "last_rtp_at=%s input_rtp_duration_ms=%d gap_events=%d gap_slots=%d "
+            "late_or_duplicate=%d ssrc_changes=%d fanout_send_errors=%d",
             self._input_rtp_packets,
             self._first_rtp_at or "NA",
             self._last_rtp_at or "NA",
             duration_ms,
+            self._input_gap_events, self._input_gap_slots, self._input_late_or_duplicate,
+            self._input_ssrc_changes, self._fanout_send_errors,
         )
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
@@ -1375,6 +1400,7 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
                         sink.transport.sendto(packet)
                     except Exception:
                         self.last_error = "fanout_send_exception"
+                        self._fanout_send_errors = _inc(self._fanout_send_errors)
         except Exception:
             self.last_error = "rewrite_exception"
             self._rewriter.last_error = "rewrite_exception"

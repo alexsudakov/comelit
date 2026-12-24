@@ -18,7 +18,8 @@ from typing import Any
 _RATE = 8000
 _SAMPLES = 160
 _FRAME_BYTES = _SAMPLES * 2
-_MAX_SECONDS = 20
+_LEGACY_MAX_SECONDS = 20
+_MAX_SECONDS = 30
 _MAX_VIDEO_BYTES = 48 * 1024 * 1024
 _MAX_ANCHORS = 8
 _LOGGER = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ class RingAudioCapture:
 
     def __init__(self, owner: Any, current: Callable[[], bool], *,
                  clock: Callable[[], float], wall: Callable[[], float], seconds: int,
-                 consent: Callable[[], bool] = lambda: True) -> None:
+                 consent: Callable[[], bool] = lambda: True, full_clip: bool = False) -> None:
         self.owner = owner
         self.current = current
         self.consent = consent
@@ -43,11 +44,14 @@ class RingAudioCapture:
         self.clock = clock
         self.started = clock()
         self.wall_offset = self.started - wall()
-        self.seconds = max(0, min(seconds, _MAX_SECONDS))
+        self.full_clip = full_clip
+        self.seconds = (_MAX_SECONDS if full_clip and seconds > 0 else
+                        max(0, min(seconds, _LEGACY_MAX_SECONDS)))
         self.deadline = self.started + self.seconds
         self.frames: list[tuple[float, bytes]] = []
         self.anchors: dict[tuple[int, int], VideoAnchor] = {}
         self.next_at: float | None = None
+        self.video_finished_at: float | None = None
         self.active = False
 
     def permitted(self) -> bool:
@@ -133,13 +137,37 @@ class RingAudioCapture:
             self.observe_segments(stream, path)
             await asyncio.sleep(0.025)
 
+    def video_origin(self, anchor: float, duration: float) -> float:
+        """Keep the matched HA timestamp unless it implies future video.
+
+        HA segment start_time uses the stream muxer clock, which can be late
+        relative to packets buffered before it. Every recorded video packet
+        must have arrived by the recorder's successful return. This provides
+        a conservative upper bound on the origin when its estimated end lies
+        in the future. Still an approximate alignment, not an RTP audio PTS.
+        """
+        finished = self.video_finished_at
+        if (self.full_clip and finished is not None and math.isfinite(finished)
+                and math.isfinite(duration) and duration > 0
+                and anchor + duration > finished + 0.50):
+            bound = finished - duration
+            if self.started - self.seconds <= bound <= anchor:
+                return bound
+        return anchor
+
     def pcm_for_video(self, start: float, duration: float) -> tuple[bytes, int]:
         """Clip to the actual video and authorised capture interval; retain gaps."""
         if self.revoked or not math.isfinite(duration) or duration <= 0:
             return b"", 0
-        # Do not extend recording audio past the physical Ring capture deadline.
-        end = min(start + duration, self.deadline)
-        size = min(_RATE * (2 * _MAX_SECONDS), max(0, round((end - start) * _RATE)))
+        # In the explicitly authorised full-clip mode reserve audio timeline
+        # over the actual video length (up to 30 s). Real RX is still collected
+        # only while the original HA record runs, at most 30 s from admission.
+        # Uncaptured leading/trailing intervals are silence, never speech.
+        if self.full_clip:
+            end = min(start + duration, start + _MAX_SECONDS)
+        else:
+            end = min(start + duration, self.deadline)
+        size = min(_RATE * _MAX_SECONDS, max(0, round((end - start) * _RATE)))
         if size <= 0:
             return b"", 0
         pcm = bytearray(size * 2)
@@ -159,16 +187,92 @@ def _fingerprint(packets: list[Any]) -> tuple[bytes, ...]:
     return tuple(sha256(bytes(packet)).digest() for packet in packets[:3])
 
 
+@dataclass(frozen=True)
+class VideoPacketIdentity:
+    digest: bytes
+    pts: Fraction
+    dts: Fraction
+    duration: Fraction
+    tick: Fraction
+    keyframe: bool
+
+
+def _video_packet_identity(packet: Any) -> VideoPacketIdentity:
+    tb = Fraction(packet.time_base)
+    return VideoPacketIdentity(
+        sha256(bytes(packet)).digest(), packet.pts * tb, packet.dts * tb,
+        (packet.duration or 0) * tb, tb, bool(packet.is_keyframe),
+    )
+
+
+def _video_packets_match(original: list[VideoPacketIdentity], output: list[VideoPacketIdentity]) -> bool:
+    """Verify ALL packet bytes and timestamp deltas (allow mux tick rounding)."""
+    if not original or len(original) != len(output):
+        return False
+    origin, staged_origin = original[0].dts, output[0].dts
+    for a, b in zip(original, output):
+        tolerance = max(a.tick, b.tick)
+        if a.digest != b.digest or a.keyframe != b.keyframe:
+            return False
+        if (abs((a.pts - origin) - (b.pts - staged_origin)) > tolerance
+                or abs((a.dts - origin) - (b.dts - staged_origin)) > tolerance):
+            return False
+        if bool(a.duration) != bool(b.duration) or abs(a.duration - b.duration) > tolerance:
+            return False
+    return True
+
+
+def _audit_source_video(av: Any, path: Path) -> None:
+    """Decode the local source once; log only counts, never decoded imagery.
+
+    This is deliberately separate from packet identity. Corrupt input must
+    remain deliverable as available video; it is not evidence that AAC mux
+    corrupted H.264. No re-encoding or reconstruction of missing frames.
+    """
+    frames = corrupt = errors = 0
+    try:
+        with av.open(str(path), mode="r") as source:
+            video = source.streams.video[0]
+            if video.width * video.height > 1920 * 1080:
+                _LOGGER.info("Comelit ring video source_audit=skipped_resolution")
+                return
+            video.codec_context.thread_count = 1
+            with av.logging.Capture(local=True) as messages:
+                for packet in source.demux(video=0):
+                    try:
+                        for frame in packet.decode():
+                            frames += 1
+                            corrupt += int(bool(frame.is_corrupt))
+                            if frames > 1000:
+                                _LOGGER.info("Comelit ring video source_audit=bounded frames=%d corrupt=%d", frames, corrupt)
+                                return
+                    except Exception:
+                        errors += 1
+                # PyAV's decoder may conceal broken macroblocks without an
+                # exception. Keep only a count of the known error diagnostics.
+                logged_errors = sum(1 for _, _, message in messages
+                                    if any(mark in str(message).lower() for mark in (
+                                        "error while decoding", "corrupted macroblock",
+                                        "out of range intra", "invalid nal", "concealing")))
+            _LOGGER.info("Comelit ring video source_audit=complete frames=%d corrupt=%d errors=%d decoder_warnings=%d",
+                         frames, corrupt, errors, logged_errors)
+    except Exception:
+        _LOGGER.info("Comelit ring video source_audit=unavailable frames=%d corrupt=%d errors=%d", frames, corrupt, errors)
+
+
 def _segment_fingerprint(av: Any, segment: Any) -> tuple[bytes, ...]:
     if not segment.complete or segment.data_size_with_init > _MAX_VIDEO_BYTES:
         return ()
     with av.open(BytesIO(segment.init + segment.get_data()), mode="r", format="mp4") as source:
         packets = []
         for packet in source.demux(video=0):
-            if packet.dts is not None and packet.pts is not None and packet.size:
-                packets.append(packet)
-                if len(packets) == 3:
-                    break
+            if not packet.size:
+                continue
+            if packet.dts is None or packet.pts is None or packet.time_base is None:
+                return ()
+            packets.append(packet)
+            if len(packets) == 3:
+                break
         return _fingerprint(packets)
 
 
@@ -226,11 +330,19 @@ def stage_ring_audio(path: Path, capture: RingAudioCapture) -> str | StagedRingA
             video = source.streams.video[0]
             if video.codec_context.name != "h264" or video.time_base is None:
                 return "video_stream_unsupported"
-            packets = [packet for packet in source.demux(video=0)
-                       if packet.pts is not None and packet.dts is not None and packet.size]
+            packets = []
+            for packet in source.demux(video=0):
+                if not packet.size:
+                    continue  # demux flush packet only
+                if packet.pts is None or packet.dts is None or packet.time_base is None:
+                    _LOGGER.warning("Comelit ring video packet_validation=source_timestamp_missing")
+                    return "video_invalid"
+                packets.append(packet)
             if len(packets) < 3 or not packets[0].is_keyframe:
                 return "video_invalid"
             key = _fingerprint(packets)
+            original_packets = [_video_packet_identity(packet) for packet in packets]
+            original_extradata = bytes(video.codec_context.extradata or b"")
             matches = []
             for anchor in capture.anchors.values():
                 try:
@@ -243,9 +355,18 @@ def stage_ring_audio(path: Path, capture: RingAudioCapture) -> str | StagedRingA
             start_pts = min(p.pts for p in packets)
             end_pts = max(p.pts + max(1, p.duration or 0) for p in packets)
             duration = float((end_pts - start_pts) * video.time_base)
-            pcm, covered = capture.pcm_for_video(matches[0], duration)
+            origin = capture.video_origin(matches[0], duration)
+            pcm, covered = capture.pcm_for_video(origin, duration)
             if not covered:
                 return "no_rx_overlap"
+            _LOGGER.info("Comelit ring audio timeline video_ms=%d audio_ms=%d rx_ms=%d anchor_offset_ms=%d anchor_correction_ms=%d capture_limit_ms=%d",
+                         round(duration * 1000), round(len(pcm) / 2 / _RATE * 1000),
+                         round(covered / _RATE * 1000), round((matches[0] - capture.started) * 1000),
+                         round((origin - matches[0]) * 1000), capture.seconds * 1000)
+            # Observe source decoder integrity before creating the output. The
+            # audit is read-only and optional, so a decoder error cannot
+            # destroy video or suppress the otherwise valid visitor audio.
+            _audit_source_video(av, path)
             fd, name = tempfile.mkstemp(prefix=".ring-audio-", suffix=".mp4", dir=path.parent)
             os.close(fd)
             staged = Path(name)
@@ -285,18 +406,26 @@ def stage_ring_audio(path: Path, capture: RingAudioCapture) -> str | StagedRingA
             if (result.streams.video[0].codec_context.name != "h264"
                     or result.streams.audio[0].codec_context.name != "aac"):
                 return "mux_validation_failed"
+            if bytes(result.streams.video[0].codec_context.extradata or b"") != original_extradata:
+                _LOGGER.warning("Comelit ring video packet_validation=extradata_mismatch")
+                return "mux_validation_failed"
             counts = {"video": 0, "audio": 0}
-            output_first = []
+            output_packets = []
             for packet in result.demux():
-                if packet.dts is None or not packet.size:
+                if not packet.size:
                     continue
                 if packet.stream.type in counts:
+                    if packet.pts is None or packet.dts is None or packet.time_base is None:
+                        _LOGGER.warning("Comelit ring video packet_validation=output_timestamp_missing")
+                        return "mux_validation_failed"
                     counts[packet.stream.type] += 1
-                if packet.stream.type == "video" and len(output_first) < 3:
-                    output_first.append(packet)
-            if (counts["video"] != len(packets) or counts["audio"] <= 0
-                    or _fingerprint(output_first) != key):
+                if packet.stream.type == "video":
+                    output_packets.append(_video_packet_identity(packet))
+            if counts["audio"] <= 0 or not _video_packets_match(original_packets, output_packets):
+                _LOGGER.warning("Comelit ring video packet_validation=failed original=%d output=%d",
+                                len(original_packets), len(output_packets))
                 return "mux_validation_failed"
+            _LOGGER.info("Comelit ring video packet_validation=pass packets=%d", len(output_packets))
         # Protect against an external writer/replaced original. Maintain the
         # original permission bits for the already authorised delivery route.
         keep_staged = True

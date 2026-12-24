@@ -13,6 +13,8 @@ Category: Integration
 
 Release **1.9.1** adds incoming-call Answer, full-duplex audio with explicit microphone control, and confirmed call completion from the Telegram Mini App. See [release notes](docs/releases/1.9.1.md) for changes and validation limits.
 
+Prerelease **1.10.0b18** adds a separate explicit full-clip visitor-audio opt-in (up to 30 seconds; existing 20-second consent unchanged). It aligns AAC duration to the actual Ring video and validates every H.264 packet, codec configuration and timing before replacement. Source-decoder and RTP sequence-hole counters distinguish upstream corruption from mux changes; no video reconstruction or new upstream session. [Release notes](docs/releases/1.10.0b18.md).
+
 Prerelease **1.10.0b17** optionally adds visitor-side AAC audio to the existing 20-second physical Ring MP4, preserving H.264 and the existing recording-complete event and Telegram delivery. The recording-audio option defaults to off and must be explicitly enabled by an owner who authorizes it. No automatic Answer, microphone/TX recording, new upstream session, or preview audio recording. See [release notes](docs/releases/1.10.0b17.md).
 
 Prerelease **1.10.0b16** retains the dedicated PanelPRO surveillance view from b15 and shows a connection status, a browser-required muted Play action, or an actionable unavailable-camera message instead of an indefinite black legacy video. The existing camera allowlist, WebCodecs and MSE/WebRTC/HLS playback chain are unchanged; b14 entrance video and duplex Answer remain unchanged. See [release notes](docs/releases/1.10.0b16.md) and [PanelPRO setup](docs/panelpro-setup.md). Physical call, door and surveillance-source playback acceptance remain pending. **1.9.1** remains the stable rollback target.
