@@ -58,7 +58,10 @@ class ComelitPanelMicProcessor extends AudioWorkletProcessor {
       this.previous = sample;
       this.samples[this.used++] = sample;
       if (this.used !== this.samples.length) continue;
-      if (this.outstanding.size < 4) {
+      // 6 x 32 ms blocks at the PanelPRO's matched 16 kHz rate cover
+      // observed ~130 ms main-thread stalls plus boundary/ACK jitter.
+      // The viewer still rejects audio older than 180 ms.
+      if (this.outstanding.size < 6) {
         const samples = this.samples;
         this.samples = new Float32Array(512);
         const sequence = ++this.sequence;

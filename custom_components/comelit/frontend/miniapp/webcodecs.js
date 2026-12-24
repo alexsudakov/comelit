@@ -903,7 +903,7 @@
         worklet.port.onmessage = ({data}) => {
           if (data?.type !== "block" || this._micProcessor !== worklet) return;
           // ACK stale generations too, but never handle their PCM. This keeps
-          // total in-flight blocks at four even during rapid mute/unmute.
+          // total in-flight blocks at six even during rapid mute/unmute.
           if (data.generation !== workletGeneration || !workletEnabled) {
             worklet.port.postMessage({type: "ack", generation: data.generation, sequence: data.sequence});
             return;

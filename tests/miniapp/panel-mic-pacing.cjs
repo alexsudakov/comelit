@@ -98,29 +98,69 @@ async function verifyPanelWorklet() {
   assert.equal(messages.length, 0, "Disabled before explicit ready");
   state(1, true);
   for (let n = 0; n < 40; n++) quantum();
-  assert.equal(messages.length, 4, "Credit cap during stalled main thread");
+  assert.equal(messages.length, 6, "Credit cap during stalled main thread");
   assert.ok(messages.every(m => m.samples.length === 512 && m.quantum === 128 && m.generation === 1));
   assert.equal(messages[1].boundaryN, 4);
   assert.equal(messages[1].boundarySq, 0);
-  assert.equal(processor.outstanding.size, 4);
+  assert.equal(processor.outstanding.size, 6);
   ack(0, messages[0].sequence);
   for (let n = 0; n < 4; n++) quantum();
-  assert.equal(messages.length, 4, "Stale ACK does not release credit");
+  assert.equal(messages.length, 6, "Stale ACK does not release credit");
   ack(1, messages[0].sequence);
   for (let n = 0; n < 4; n++) quantum(0.5);
-  assert.equal(messages.length, 5);
-  assert.equal(messages.at(-1).dropped, 7 * 512);
+  assert.equal(messages.length, 7);
+  assert.equal(messages.at(-1).dropped, 5 * 512);
   assert.ok(messages.at(-1).samples.every(x => x === 0.5), "No expired backlog after stall");
   state(2, false);
   for (let n = 0; n < 8; n++) quantum();
-  assert.equal(messages.length, 5);
+  assert.equal(messages.length, 7);
   state(3, true);
   for (let n = 0; n < 4; n++) quantum(0.75);
-  assert.equal(messages.length, 5, "Credit cap survives generation change");
+  assert.equal(messages.length, 7, "Credit cap survives generation change");
   ack(1, messages[1].sequence);
   for (let n = 0; n < 4; n++) quantum(0.75);
   assert.equal(messages.at(-1).generation, 3);
   assert.ok(messages.at(-1).samples.every(x => x === 0.75));
+
+  // Link actual render processor and actual viewer with a delayed
+  // MessagePort. Start a 136/152 ms stall with 24 ms already accumulated:
+  // five blocks fit and remain within the original freshness deadline.
+  for (const stallQuanta of [17, 19, 32]) {
+    const bridge = new Processor();
+    render.currentFrame = 0;
+    messages.length = 0;
+    const port = {connect() {}, disconnect() {}, port: {
+      postMessage: data => bridge.port.onmessage({data}), close() {}
+    }};
+    const live = fixture(16000, port);
+    live.viewer._micState = "pending";
+    live.viewer._micAwaitingReady = true;
+    live.viewer._audioStatus({mic: "ready", tx: true, binding: 7});
+    const renderQuantum = value => {
+      bridge.process([[new Float32Array(128).fill(value)]], []);
+      render.currentFrame += 128;
+    };
+    for (let n = 0; n < 3; n++) renderQuantum(0.1);
+    for (let n = 0; n < stallQuanta; n++) renderQuantum(0.1 + Math.floor((n + 3) / 4) * 0.05);
+    const total = 3 + stallQuanta;
+    live.context.currentTime = render.currentFrame / 16000;
+    live.jump(live.now() + total * 8);
+    const pending = messages.splice(0);
+    assert.equal(pending.length, Math.min(6, Math.floor(total / 4)));
+    for (const data of pending) port.port.onmessage({data});
+    live.advance(live.now() + 180);
+    if (stallQuanta < 32) {
+      assert.equal(live.viewer._stats.panelMicLateCallbacks, 0);
+      assert.equal(live.viewer._stats.panelMicWorkletDropped, 0);
+      assert.equal(live.frames.length, 8, "Five fresh 32ms blocks survive the stall");
+    } else {
+      assert.ok(live.viewer._stats.panelMicLateCallbacks > 0, "Expired blocks rejected");
+      assert.ok(live.frames.length < 8, "Never replay the full aged backlog");
+      assert.ok(pending.filter(data => (live.context.currentTime - data.startFrame / 16000) * 1000 >= 180).length > 0);
+    }
+    assert.equal(bridge.outstanding.size, 0);
+    live.viewer._stopMic();
+  }
 
   // The actual viewer must discard queued messages across mute, rebind and
   // teardown; only explicit server ready enables a render generation.
@@ -255,7 +295,7 @@ async function verifyPanelWorklet() {
   context.audioWorklet.addModule = async () => {throw Error("unsupported");};
   assert.equal(await test.viewer._preparePanelMicWorklet(context), null);
   assert.equal(await test.viewer._preparePanelMicWorklet({}), null);
-  console.log("PANEL_MIC_WORKLET=PASS credit=4, explicit ready, stale mute/rebind rejected, fallback");
+  console.log("PANEL_MIC_WORKLET=PASS credit=6, explicit ready, stale mute/rebind rejected, fallback");
 }
 
 async function verifyPanelMicPacing() {
