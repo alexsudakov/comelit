@@ -13,7 +13,7 @@ Category: Integration
 
 Release **1.9.1** adds incoming-call Answer, full-duplex audio with explicit microphone control, and confirmed call completion from the Telegram Mini App. See [release notes](docs/releases/1.9.1.md) for changes and validation limits.
 
-Prerelease **1.10.0b3** introduces a dedicated video-first PanelPRO call interface (right-hand call controls), automatic attached video on incoming Ring, and one explicit Answer gesture to start confirmed two-way audio. It retains the legacy H.264 decoder fix in 1.10.0b2. See [release notes](docs/releases/1.10.0b3.md) and [PanelPRO setup](docs/panelpro-setup.md). Physical PanelPRO acceptance is pending; **1.9.1** remains the stable rollback target.
+Prerelease **1.10.0b8** retains the dedicated video-first PanelPRO call interface, automatic attached video on incoming Ring, and confirmed speaker playback after Answer. The microphone remains off until a separate explicit gesture; no microphone permission or capture is requested by Answer. See [release notes](docs/releases/1.10.0b8.md) and [PanelPRO setup](docs/panelpro-setup.md). Physical PanelPRO acceptance is pending; **1.9.1** remains the stable rollback target.
 
 After updating Comelit and restarting Home Assistant, fully reload every open
 Home Assistant dashboard or app view and close and reopen any Telegram Mini App

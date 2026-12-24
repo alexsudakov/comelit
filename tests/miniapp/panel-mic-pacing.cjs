@@ -96,6 +96,17 @@ async function verifyPanelMicPacing() {
   assert.equal(f.viewer._stats.audioMicWsFrames, expected);
   assert.equal(f.viewer._stats.panelMicBlockMax, 4096);
   assert.equal(f.viewer._stats.panelMicSampleRate, 44100);
+  const stats = f.viewer._stats;
+  assert.ok(stats.panelMicLevelN > 0 && stats.panelMicPcmN > 0);
+  assert.ok(Math.abs(stats.panelMicPeak - 0.5) < 0.001);
+  assert.ok(Math.abs(stats.panelMicPcmPeak - 0.5) < 0.001);
+  assert.ok(Math.abs(Math.sqrt(stats.panelMicLevelSq / stats.panelMicLevelN) - Math.sqrt(stats.panelMicPcmSq / stats.panelMicPcmN)) < 0.01);
+  assert.equal(stats.panelMicClipped, 0);
+  assert.equal(stats.panelMicSettings, "-1,-1,-1,0,0");
+  assert.equal(stats.panelMicRawBoundaryN, 9);
+  assert.ok(stats.panelMicRawBoundarySq > 0);
+  assert.equal(stats.panelMicRawInteriorSq, 0, "Constant blocks differ only at callback boundary");
+  assert.equal(stats.panelMicPcmBoundaryN, 9);
 
   // Burst of small contiguous blocks reflecting delayed event-loop delivery.
   const batched = fixture();
