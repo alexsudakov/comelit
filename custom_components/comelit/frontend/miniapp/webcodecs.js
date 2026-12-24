@@ -20,13 +20,13 @@
   const AUDIO_RATE = 8000;
   const AUDIO_SAMPLES = 160;
   const PANEL_MIC_PERIOD_MS = 20;
-  const PANEL_MIC_QUEUE_LIMIT = 6;
-  const PANEL_MIC_MAX_AGE_MS = 140;
+  const PANEL_MIC_QUEUE_LIMIT = 8;
+  const PANEL_MIC_MAX_AGE_MS = 180;
   const PANEL_RX_QUEUE_LIMIT = 8;
-  const PANEL_RX_MAX_AGE_MS = 180;
-  const PANEL_RX_MAX_DELAY_MS = 230;
-  const PANEL_RX_LEAD_SECONDS = 0.12;
-  const PANEL_RX_START_SECONDS = 0.04;
+  const PANEL_RX_MAX_AGE_MS = 220;
+  const PANEL_RX_MAX_DELAY_MS = 300;
+  const PANEL_RX_LEAD_SECONDS = 0.20;
+  const PANEL_RX_START_SECONDS = 0.10;
 
   function safeEntityId(value) {
     const entityId = String(value || "");
@@ -668,12 +668,20 @@
       const clearQueue = () => {
         if (timer !== null) clearTimeout(timer);
         timer = null;
+        if (panel) this._stats.panelMicCleared += queue.length;
         queue.length = 0;
         nextSendAt = 0;
       };
-      const reset = () => {
+      const resetCapture = (gap = false) => {
+        if (panel) {
+          this._stats.panelMicPartialDiscarded += count;
+          if (gap) this._stats.panelMicCaptureResets += 1;
+        }
         used = 0; sum = 0; count = 0; lastCallback = 0;
         previousPlaybackTime = null; previousBlockSeconds = 0;
+      };
+      const reset = () => {
+        resetCapture();
         clearQueue();
       };
       this._resetMicFrame = reset;
@@ -751,15 +759,20 @@
           if (lastCallback) stats.panelMicMaxGapMs = Math.max(stats.panelMicMaxGapMs, now - lastCallback);
           if (lagMs >= PANEL_MIC_MAX_AGE_MS) {
             stats.panelMicLateCallbacks += 1;
-            reset();
+            // A capture discontinuity cannot invalidate completed fresh PCM
+            // from the same authorized stream. The queue expires separately.
+            resetCapture(true);
             return;
           }
-          // Playback time describes the audio clock, not the event loop.
-          // Preserve fractional resampling and partial frames across normal
-          // long callbacks; never splice them across a true discontinuity.
-          if ((lastCallback && now - lastCallback > Math.max(160, previousBlockSeconds * 1000 + 60)) ||
-              (previousPlaybackTime !== null && Math.abs(event.playbackTime -
-                previousPlaybackTime - previousBlockSeconds) > 0.06)) reset();
+          // Legacy WebView delivers 512-sample callbacks in bursts with up to
+          // 131ms event-loop gaps and jittery scheduled playbackTime. Allow
+          // that observation, while dropping incomplete samples on a real
+          // longer discontinuity. Never flush completed frames on a gap.
+          const clockGap = previousPlaybackTime === null ? 0 :
+            (event.playbackTime - previousPlaybackTime - previousBlockSeconds) * 1000;
+          stats.panelMicClockGapMaxMs = Math.max(stats.panelMicClockGapMaxMs, Math.abs(clockGap));
+          if ((lastCallback && now - lastCallback > Math.max(180, previousBlockSeconds * 1000 + 80)) ||
+              Math.abs(clockGap) > 180) resetCapture(true);
           previousPlaybackTime = event.playbackTime;
           previousBlockSeconds = samples.length / context.sampleRate;
         } else {
@@ -791,7 +804,15 @@
             this._stats.panelMicQueueMax = Math.max(this._stats.panelMicQueueMax, queue.length);
           } else if (!(socket.bufferedAmount > 0) && !send(packet)) return;
         }
-        if (panel) schedule();
+        if (panel) {
+          // A capture callback can run before an overdue timer when the main
+          // thread wakes. Service the same deadline once, never a burst.
+          if (queue.length && timer !== null && nextSendAt > 0 && performance.now() >= nextSendAt) {
+            clearTimeout(timer);
+            timer = null;
+            drain();
+          } else schedule();
+        }
       };
       source.connect(processor);
       processor.connect(context.destination);
@@ -827,14 +848,21 @@
       let state = this._panelRxState;
       if (!state || state.context !== context || state.socket !== socket) {
         this._clearPanelAudioQueue();
-        state = this._panelRxState = {context, socket, queue: [], timer: null};
+        state = this._panelRxState = {context, socket, queue: [], timer: null, lastArrival: null};
       }
       const queue = state.queue;
+      const arrivedAt = performance.now();
+      if (state.lastArrival !== null) {
+        const gap = arrivedAt - state.lastArrival;
+        this._stats.panelRxMaxGapMs = Math.max(this._stats.panelRxMaxGapMs, gap);
+        if (gap > 60) this._stats.panelRxLongGaps += 1;
+      }
+      state.lastArrival = arrivedAt;
       if (queue.length >= PANEL_RX_QUEUE_LIMIT) {
         queue.shift();
         this._stats.panelRxDropped += 1;
       }
-      queue.push({data, arrivedAt: performance.now()});
+      queue.push({data, arrivedAt});
       this._stats.panelRxQueueMax = Math.max(this._stats.panelRxQueueMax, queue.length);
       this._drainPanelAudio(state);
     }
@@ -1165,7 +1193,9 @@
         panelMicCallbacks: 0, panelMicSamples: 0, panelMicBlockMax: 0,
         panelMicSampleRate: 0, panelMicMaxGapMs: 0, panelMicLateCallbacks: 0,
         panelMicFramesMade: 0, panelMicDropped: 0, panelMicBackpressure: 0, panelMicQueueMax: 0,
+        panelMicCleared: 0, panelMicPartialDiscarded: 0, panelMicCaptureResets: 0, panelMicClockGapMaxMs: 0,
         panelRxScheduled: 0, panelRxDropped: 0, panelRxQueueMax: 0, panelRxUnderruns: 0,
+        panelRxMaxGapMs: 0, panelRxLongGaps: 0,
         unsupported: false,
         error: null,
       };
@@ -1912,7 +1942,9 @@
         ...(this.wallPanel ? [
           `P139_PANEL_MIC_CAPTURE=${s.panelMicSampleRate},${s.panelMicCallbacks},${s.panelMicSamples},${s.panelMicBlockMax},${Math.round(s.panelMicMaxGapMs)}`,
           `P139_PANEL_MIC_QUEUE=${s.panelMicFramesMade},${s.panelMicDropped},${s.panelMicBackpressure},${s.panelMicQueueMax},${s.panelMicLateCallbacks}`,
+          `P139_PANEL_MIC_RESET=${s.panelMicCleared},${s.panelMicPartialDiscarded},${s.panelMicCaptureResets},${Math.round(s.panelMicClockGapMaxMs)}`,
           `P139_PANEL_RX_QUEUE=${s.panelRxScheduled},${s.panelRxDropped},${s.panelRxQueueMax},${s.panelRxUnderruns}`,
+          `P139_PANEL_RX_TIMING=${Math.round(s.panelRxMaxGapMs)},${s.panelRxLongGaps}`,
         ] : []),
       ];
     }
