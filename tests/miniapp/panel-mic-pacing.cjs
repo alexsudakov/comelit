@@ -7,7 +7,7 @@ const vm = require("node:vm");
 // Exercise the exact production viewer with a deterministic clock and a
 // WebSocket that buffers synchronously, as Chromium does. No media device,
 // network, physical call, or actual audio playback is needed.
-function fixture(sampleRate = 44100) {
+function fixture(sampleRate = 44100, worklet = null) {
   let now = 100, next = 0, Viewer;
   const timers = new Map(), frames = [], commands = [];
   const document = {hidden: false};
@@ -61,7 +61,7 @@ function fixture(sampleRate = 44100) {
     _hass: {comelitStateFresh: true}, _micBinding: 7, _micState: "ready", _callPhase: "in_call",
     _audioListening: true, _audioRequest: 0, _audioSources: new Set(), _syncControls() {}});
   viewer._stats = viewer._newStats();
-  viewer._startMicCapture(context, stream, socket);
+  viewer._startMicCapture(context, stream, socket, worklet);
   let playbackTime = 0;
   const callback = (length = 4096, value = 0.1, lagMs = 0, clockJumpMs = 0) => {
     playbackTime += length / context.sampleRate + clockJumpMs / 1000;
@@ -75,7 +75,191 @@ function fixture(sampleRate = 44100) {
     }};
 }
 
+async function verifyPanelWorklet() {
+  // Execute the actual render-thread source against a controlled quantum and
+  // a port with no ACKs. Only synthetic constant samples, never a microphone.
+  let Processor;
+  const messages = [];
+  const render = {currentFrame: 0, Float32Array, AudioWorkletProcessor: class {
+    constructor() { this.port = {postMessage: (data) => messages.push(data)}; }
+  }, registerProcessor: (name, value) => { assert.equal(name, "comelit-panel-mic"); Processor = value; }};
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname,
+    "../../custom_components/comelit/frontend/miniapp/panel-mic-worklet.js"), "utf8"), render);
+  const processor = new Processor();
+  const state = (generation, enabled) => processor.port.onmessage({data: {type: "state", generation, enabled}});
+  const ack = (generation, sequence) => processor.port.onmessage({data: {type: "ack", generation, sequence}});
+  const quantum = (value = 0.25) => {
+    const output = new Float32Array(128).fill(1);
+    assert.equal(processor.process([[new Float32Array(128).fill(value)]], [[output]]), true);
+    assert.ok(output.every(x => x === 0), "Never play microphone input");
+    render.currentFrame += 128;
+  };
+  for (let n = 0; n < 8; n++) quantum();
+  assert.equal(messages.length, 0, "Disabled before explicit ready");
+  state(1, true);
+  for (let n = 0; n < 40; n++) quantum();
+  assert.equal(messages.length, 4, "Credit cap during stalled main thread");
+  assert.ok(messages.every(m => m.samples.length === 512 && m.quantum === 128 && m.generation === 1));
+  assert.equal(messages[1].boundaryN, 4);
+  assert.equal(messages[1].boundarySq, 0);
+  assert.equal(processor.outstanding.size, 4);
+  ack(0, messages[0].sequence);
+  for (let n = 0; n < 4; n++) quantum();
+  assert.equal(messages.length, 4, "Stale ACK does not release credit");
+  ack(1, messages[0].sequence);
+  for (let n = 0; n < 4; n++) quantum(0.5);
+  assert.equal(messages.length, 5);
+  assert.equal(messages.at(-1).dropped, 7 * 512);
+  assert.ok(messages.at(-1).samples.every(x => x === 0.5), "No expired backlog after stall");
+  state(2, false);
+  for (let n = 0; n < 8; n++) quantum();
+  assert.equal(messages.length, 5);
+  state(3, true);
+  for (let n = 0; n < 4; n++) quantum(0.75);
+  assert.equal(messages.length, 5, "Credit cap survives generation change");
+  ack(1, messages[1].sequence);
+  for (let n = 0; n < 4; n++) quantum(0.75);
+  assert.equal(messages.at(-1).generation, 3);
+  assert.ok(messages.at(-1).samples.every(x => x === 0.75));
+
+  // The actual viewer must discard queued messages across mute, rebind and
+  // teardown; only explicit server ready enables a render generation.
+  const posted = [];
+  const worklet = {connect() {}, disconnect() {}, port: {
+    postMessage: m => posted.push(m), close() {this.closed = true;}
+  }};
+  const f = fixture(16000, worklet);
+  f.viewer._micState = "pending";
+  f.viewer._audioStatus({mic: "ready", tx: true, binding: 7});
+  assert.equal(posted.length, 0, "Old ready before a claim cannot enable microphone");
+  assert.equal(f.viewer._micState, "pending");
+  f.viewer._micAwaitingReady = true;
+  f.viewer._audioStatus({mic: "ready", tx: true, binding: 7});
+  assert.equal(posted[0].enabled, true);
+  const generation = posted[0].generation;
+  const receive = (gen, value, startFrame = 0) => {
+    f.context.currentTime = (startFrame + 512) / 16000;
+    worklet.port.onmessage?.({data: {type: "block", generation: gen, sequence: startFrame + 1, startFrame,
+      samples: new Float32Array(512).fill(value), quantum: 128, dropped: 0,
+      boundaryN: 3, boundarySq: 0, interiorN: 64, interiorSq: 0}});
+  };
+  receive(generation, 0.25);
+  f.advance(f.now() + 40);
+  assert.equal(f.frames.length, 1);
+  assert.equal(f.viewer._stats.panelMicCaptureMode, "worklet");
+  assert.equal(f.viewer._stats.panelMicWorkletQuantum, 128);
+  assert.equal(posted.at(-1).type, "ack");
+  await f.viewer._toggleMic();
+  assert.equal(posted.at(-1).enabled, false);
+  receive(generation, 0.1, 512);
+  f.advance(f.now() + 40);
+  assert.equal(f.frames.length, 1, "Late block after mute");
+  await f.viewer._toggleMic();
+  receive(generation, 0.1, 1024);
+  f.viewer._audioStatus({mic: "ready", tx: true, binding: 7});
+  const fresh = posted.at(-1).generation;
+  assert.ok(fresh > generation);
+  receive(generation, 0.1, 1536);
+  receive(fresh, 0.75, 2048);
+  f.advance(f.now() + 40);
+  assert.equal(f.frames.length, 2);
+  assert.ok(new DataView(f.frames.at(-1).bytes.buffer).getInt16(1, true) >= 24000);
+  const staleHandler = worklet.port.onmessage;
+  f.viewer._audioStatus({mic: "off", tx: true, binding: 8});
+  assert.equal(worklet.port.closed, true);
+  assert.equal(worklet.port.onmessage, null);
+  staleHandler({data: {type: "block", generation: fresh}});
+  f.advance(f.now() + 250);
+  assert.equal(f.frames.length, 2, "Old worklet cannot send after rebind");
+  assert.equal(f.track.readyState, "ended");
+
+  // Delivery older than the 180ms deadline must not reach the socket;
+  // the next fresh block recovers without retaining the stale partial.
+  const delayedPort = {connect() {}, disconnect() {}, port: {
+    postMessage() {}, close() {}
+  }};
+  const delayed = fixture(16000, delayedPort);
+  delayed.viewer._micState = "pending";
+  delayed.viewer._micAwaitingReady = true;
+  delayed.viewer._audioStatus({mic: "ready", tx: true, binding: 7});
+  const block = (startFrame, currentTime, value) => {
+    delayed.context.currentTime = currentTime;
+    delayedPort.port.onmessage({data: {type: "block", generation: 1, sequence: startFrame + 1,
+      startFrame, samples: new Float32Array(512).fill(value), quantum: 128, dropped: 0,
+      boundaryN: 0, boundarySq: 0, interiorN: 0, interiorSq: 0}});
+  };
+  block(0, 0.2, 0.1);
+  delayed.advance(delayed.now() + 200);
+  assert.equal(delayed.frames.length, 0);
+  assert.equal(delayed.viewer._stats.panelMicLateCallbacks, 1);
+  block(3200, 0.232, 0.5);
+  delayed.advance(delayed.now() + 40);
+  assert.equal(delayed.frames.length, 1);
+  assert.ok(new DataView(delayed.frames[0].bytes.buffer).getInt16(1, true) >= 16000);
+  // A skipped block cannot combine partially filled PCM across the gap.
+  block(4224, 0.296, 0.75);
+  delayed.advance(delayed.now() + 40);
+  assert.equal(delayed.frames.length, 2);
+  assert.ok(new DataView(delayed.frames.at(-1).bytes.buffer).getInt16(1, true) >= 24000);
+  assert.equal(delayed.viewer._stats.panelMicCaptureResets, 2);
+
+  for (const cancelled of [false, true]) {
+    const test = fixture(16000);
+    test.viewer._audioStream = null;
+    test.viewer._micProcessor = test.viewer._micSource = test.viewer._resetMicFrame = null;
+    test.viewer._micState = "off";
+    test.track.addEventListener = () => {};
+    test.context.resume = async () => {};
+    test.browser.AudioContext = class {};
+    test.browser.navigator = {mediaDevices: {getUserMedia: async () => test.stream}};
+    let resolve, entered;
+    const preparing = new Promise(r => {entered = r;});
+    const pending = new Promise(r => {resolve = r;});
+    const states = [];
+    const node = {connect() {}, disconnect() {}, port: {
+      postMessage: m => states.push(m), close() {this.closed = true;}
+    }};
+    test.viewer._preparePanelMicWorklet = () => {entered(); return pending;};
+    const gesture = test.viewer._toggleMic();
+    await Promise.race([preparing, gesture.then(() => {throw Error("Gesture exited before module preparation");})]);
+    test.viewer._audioStatus({mic: "ready", tx: true, binding: 7});
+    assert.equal(test.viewer._micState, "pending");
+    assert.equal(test.commands.filter(m => m.action === "claim").length, 0);
+    if (cancelled) test.viewer._stopMic();
+    resolve(node);
+    await gesture;
+    if (cancelled) {
+      assert.equal(node.port.closed, true);
+      assert.equal(test.commands.filter(m => m.action === "claim").length, 0);
+      assert.equal(test.track.readyState, "ended");
+    } else {
+      assert.equal(test.commands.filter(m => m.action === "claim").length, 1);
+      assert.equal(test.viewer._micState, "pending");
+      test.viewer._audioStatus({mic: "ready", tx: true, binding: 7});
+      assert.equal(states[0].enabled, true);
+      test.viewer._stopMic();
+      assert.equal(node.port.closed, true);
+    }
+  }
+
+  // Module loading is same-origin and falls back without changing CSP.
+  const test = fixture();
+  const requests = [];
+  test.browser.URL = URL;
+  test.browser.location = {origin: "https://panel.example"};
+  test.document.querySelector = () => ({src: "https://panel.example/comelit/1.10.0b12/miniapp/webcodecs.js"});
+  test.browser.AudioWorkletNode = class {constructor(context, name, options) {this.name = name; this.options = options;}};
+  const context = {audioWorklet: {addModule: async url => requests.push(url)}};
+  assert.equal((await test.viewer._preparePanelMicWorklet(context)).name, "comelit-panel-mic");
+  assert.deepEqual(requests, ["https://panel.example/comelit/1.10.0b12/miniapp/panel-mic-worklet.js"]);
+  context.audioWorklet.addModule = async () => {throw Error("unsupported");};
+  assert.equal(await test.viewer._preparePanelMicWorklet(context), null);
+  assert.equal(await test.viewer._preparePanelMicWorklet({}), null);
+  console.log("PANEL_MIC_WORKLET=PASS credit=4, explicit ready, stale mute/rebind rejected, fallback");
+}
+
 async function verifyPanelMicPacing() {
+  await verifyPanelWorklet();
   // 10 normal 93 ms blocks, noninteger resampling; the original callback
   // drops all but one frame per block and resets the partial frame each time.
   const f = fixture();
