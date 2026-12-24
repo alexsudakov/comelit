@@ -127,6 +127,7 @@
       };
       this._audioPageHide = () => this._stopAudio();
       this._audioRequest = 0;
+      this._micAwaitingReady = false;
       this._playbackRequest = 0;
       this._audioSources = new Set();
       this._backlogSince = null;
@@ -555,6 +556,7 @@
       if (this._audioStream) {
         const mute = this._micState !== "muted";
         this._micState = mute ? "muted" : "pending";
+        this._micAwaitingReady = !mute;
         this._resetMicFrame?.();
         for (const track of this._audioStream.getAudioTracks()) track.enabled = !mute;
         if (!this._audioCommand(mute ? "mute" : "unmute", socket)) {
@@ -565,10 +567,11 @@
       }
       if (this._micState === "pending") return;
       const request = ++this._audioRequest;
+      this._micAwaitingReady = false;
       this._micState = "pending";
       this._micMessage = "Запрашиваем доступ к микрофону…";
       this._syncControls();
-      let stream;
+      let stream, worklet;
       try {
         const devices = navigator.mediaDevices;
         if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
@@ -602,27 +605,66 @@
           track.addEventListener("ended", lost, {once: true});
           track.addEventListener("mute", lost, {once: true});
         }
-        this._startMicCapture(context, stream, socket);
+        const binding = this._micBinding;
+        worklet = this.wallPanel ? await this._preparePanelMicWorklet(context) : null;
+        if (request !== this._audioRequest || stream !== this._audioStream ||
+            context !== this._audioContext || context.state !== "running" || !this._audioCurrent(socket) ||
+            !this._audioTx || binding !== this._micBinding ||
+            (this.wallPanel && !this._panelAudioAllowed())) {
+          worklet?.port.close();
+          if (stream === this._audioStream) this._stopMic();
+          else for (const track of stream.getTracks()) track.stop();
+          return;
+        }
+        this._startMicCapture(context, stream, socket, worklet);
         this._micMessage = "Проверяем доступ к разговору…";
+        this._micAwaitingReady = true;
         if (!this._audioCommand("claim", socket)) throw new Error("audio_transport");
         this._syncControls();
       } catch (_) {
+        if (worklet && this._micProcessor !== worklet) worklet.port.close();
         for (const track of stream?.getTracks() || []) track.stop();
         if (request === this._audioRequest) this._stopMic("Микрофон недоступен.");
       }
     }
 
-    _startMicCapture(context, stream, socket) {
+    async _preparePanelMicWorklet(context) {
+      if (!context.audioWorklet?.addModule || !globalThis.AudioWorkletNode) return null;
+      // The panel index serves a versioned same-origin module. Leave CSP and
+      // the HA/Telegram capture paths unchanged; unsupported browsers fall back.
+      const script = document.querySelector?.('script[src$="/miniapp/webcodecs.js"]');
+      if (!script?.src) return null;
+      let timer;
+      try {
+        const url = new URL("panel-mic-worklet.js", script.src);
+        if (url.origin !== location.origin) return null;
+        await Promise.race([
+          context.audioWorklet.addModule(url.href),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("worklet_timeout")), 3000); }),
+        ]);
+        return new AudioWorkletNode(context, "comelit-panel-mic", {
+          numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+          channelCount: 1, channelCountMode: "explicit",
+        });
+      } catch (_) {
+        return null;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+
+    _startMicCapture(context, stream, socket, worklet = null) {
       const source = context.createMediaStreamSource(stream);
       // A small native Web Audio buffer keeps capture on the existing viewer.
       // Only the input buffer is read. The output buffer stays silent.
-      const processor = context.createScriptProcessor(512, 1, 1);
+      const processor = worklet || context.createScriptProcessor(512, 1, 1);
       const packet = new Uint8Array(1 + 2 * AUDIO_SAMPLES);
       packet[0] = AUDIO_V1;
       const pcm = new DataView(packet.buffer);
       const ratio = context.sampleRate / AUDIO_RATE;
       const panel = this.wallPanel;
       if (panel) {
+        this._stats.panelMicCaptureMode = worklet ? "worklet" : "script";
         // Scalar-only effective settings. Never log device identifiers or PCM.
         try {
           const settings = stream.getAudioTracks()[0]?.getSettings?.() || {};
@@ -656,7 +698,16 @@
         previousRaw = previousPcm = null;
         pcmBoundary = false;
       };
+      let workletGeneration = 0;
+      let workletEnabled = false;
+      const setWorkletEnabled = enabled => {
+        if (!worklet || workletEnabled === enabled) return;
+        workletEnabled = enabled;
+        worklet.port.postMessage({type: "state", generation: ++workletGeneration, enabled});
+      };
+      this._panelMicWorkletSetEnabled = worklet ? setWorkletEnabled : null;
       const reset = () => {
+        setWorkletEnabled(false);
         resetCapture();
         clearQueue();
       };
@@ -724,7 +775,7 @@
         }
         schedule();
       };
-      processor.onaudioprocess = (event) => {
+      const processSamples = (samples, playbackTime) => {
         if (this._audioStream !== stream) return;
         if (!this._audioCurrent(socket)) {
           this._stopMic("Связь с микрофоном потеряна.");
@@ -736,8 +787,7 @@
           return;
         }
         const now = performance.now();
-        const samples = event.inputBuffer.getChannelData(0);
-        const lagMs = Math.max(0, (context.currentTime - event.playbackTime) * 1000);
+        const lagMs = Math.max(0, (context.currentTime - playbackTime) * 1000);
         if (panel) {
           const stats = this._stats;
           stats.panelMicCallbacks += 1;
@@ -767,11 +817,11 @@
           // that observation, while dropping incomplete samples on a real
           // longer discontinuity. Never flush completed frames on a gap.
           const clockGap = previousPlaybackTime === null ? 0 :
-            (event.playbackTime - previousPlaybackTime - previousBlockSeconds) * 1000;
+            (playbackTime - previousPlaybackTime - previousBlockSeconds) * 1000;
           stats.panelMicClockGapMaxMs = Math.max(stats.panelMicClockGapMaxMs, Math.abs(clockGap));
           if ((lastCallback && now - lastCallback > Math.max(180, previousBlockSeconds * 1000 + 80)) ||
-              Math.abs(clockGap) > 180) resetCapture(true);
-          previousPlaybackTime = event.playbackTime;
+              Math.abs(clockGap) > (worklet ? 1000 / context.sampleRate : 180)) resetCapture(true);
+          previousPlaybackTime = playbackTime;
           previousBlockSeconds = samples.length / context.sampleRate;
           // Adjacent-sample jump power across vs within the hardware callback
           // boundary. No sampled values survive outside this capture closure.
@@ -849,6 +899,42 @@
           } else schedule();
         }
       };
+      if (worklet) {
+        worklet.port.onmessage = ({data}) => {
+          if (data?.type !== "block" || this._micProcessor !== worklet) return;
+          // ACK stale generations too, but never handle their PCM. This keeps
+          // total in-flight blocks at four even during rapid mute/unmute.
+          if (data.generation !== workletGeneration || !workletEnabled) {
+            worklet.port.postMessage({type: "ack", generation: data.generation, sequence: data.sequence});
+            return;
+          }
+          if (!panelCurrent()) {
+            if (this._micProcessor === worklet) this._stopMic("Связь с микрофоном потеряна.");
+            return;
+          }
+          try {
+            const stats = this._stats;
+            stats.panelMicWorkletQuantum = Math.max(stats.panelMicWorkletQuantum, data.quantum);
+            stats.panelMicWorkletDropped += data.dropped;
+            stats.panelMicWorkletBoundaryN += data.boundaryN;
+            stats.panelMicWorkletBoundarySq += data.boundarySq;
+            stats.panelMicWorkletInteriorN += data.interiorN;
+            stats.panelMicWorkletInteriorSq += data.interiorSq;
+            processSamples(data.samples, data.startFrame / context.sampleRate);
+          } catch (_) {
+            this._stopMic("Микрофон недоступен.");
+          } finally {
+            if (workletEnabled && data.generation === workletGeneration) {
+              worklet.port.postMessage({type: "ack", generation: data.generation, sequence: data.sequence});
+            }
+          }
+        };
+        worklet.onprocessorerror = () => {
+          if (this._micProcessor === worklet) this._stopMic("Микрофон недоступен.");
+        };
+      } else {
+        processor.onaudioprocess = event => processSamples(event.inputBuffer.getChannelData(0), event.playbackTime);
+      }
       source.connect(processor);
       processor.connect(context.destination);
     }
@@ -996,6 +1082,7 @@
 
     _stopMic(message = "", release = true) {
       ++this._audioRequest;
+      this._micAwaitingReady = false;
       if (release && (this._audioStream || this._micState === "pending")) {
         this._audioCommand("release");
       }
@@ -1003,7 +1090,15 @@
       this._audioStream = null;
       for (const track of stream?.getTracks() || []) track.stop();
       this._resetMicFrame?.();
-      if (this._micProcessor) this._micProcessor.onaudioprocess = null;
+      if (this._micProcessor) {
+        this._micProcessor.onaudioprocess = null;
+        if (this._panelMicWorkletSetEnabled) {
+          this._micProcessor.onprocessorerror = null;
+          this._micProcessor.port.onmessage = null;
+          this._micProcessor.port.close();
+        }
+      }
+      this._panelMicWorkletSetEnabled = null;
       this._micSource?.disconnect();
       this._micProcessor?.disconnect();
       this._micSource = this._micProcessor = this._resetMicFrame = null;
@@ -1048,8 +1143,11 @@
                  ((!this._audioTx || bindingChanged) &&
                    (this._audioStream || this._micState === "pending"))) {
         this._stopMic("Передача звука недоступна.", false);
-      } else if (this._audioStream && message.mic === "ready" && this._micState === "pending") {
+      } else if (this._audioStream && message.mic === "ready" && this._micState === "pending" &&
+                 this._micAwaitingReady) {
+        this._micAwaitingReady = false;
         this._micState = "ready";
+        this._panelMicWorkletSetEnabled?.(true);
         this._micMessage = "Микрофон готов";
       } else if (this._audioStream && message.mic === "muted" && this._micState === "muted") {
         this._micMessage = "Микрофон выключен";
@@ -1222,6 +1320,9 @@
         panelAudioContext: "0,0,0",
         panelMicCallbacks: 0, panelMicSamples: 0, panelMicBlockMax: 0,
         panelMicSampleRate: 0, panelMicMaxGapMs: 0, panelMicLateCallbacks: 0,
+        panelMicCaptureMode: "none", panelMicWorkletQuantum: 0, panelMicWorkletDropped: 0,
+        panelMicWorkletBoundaryN: 0, panelMicWorkletBoundarySq: 0,
+        panelMicWorkletInteriorN: 0, panelMicWorkletInteriorSq: 0,
         panelMicFramesMade: 0, panelMicDropped: 0, panelMicBackpressure: 0, panelMicQueueMax: 0,
         panelMicCleared: 0, panelMicPartialDiscarded: 0, panelMicCaptureResets: 0, panelMicClockGapMaxMs: 0,
         panelMicSettings: "-1,-1,-1,0,0", panelMicLevelN: 0, panelMicLevelSq: 0, panelMicPeak: 0,
@@ -1979,6 +2080,7 @@
           `P139_PANEL_MIC_QUEUE=${s.panelMicFramesMade},${s.panelMicDropped},${s.panelMicBackpressure},${s.panelMicQueueMax},${s.panelMicLateCallbacks}`,
           `P139_PANEL_MIC_RESET=${s.panelMicCleared},${s.panelMicPartialDiscarded},${s.panelMicCaptureResets},${Math.round(s.panelMicClockGapMaxMs)}`,
           `P139_PANEL_MIC_SETTINGS=${s.panelMicSettings}`,
+          `P139_PANEL_MIC_WORKLET=${s.panelMicCaptureMode},${s.panelMicWorkletQuantum},${s.panelMicWorkletDropped},${s.panelMicWorkletBoundaryN},${Math.round(10000 * Math.sqrt(s.panelMicWorkletBoundarySq / Math.max(1, s.panelMicWorkletBoundaryN)))},${s.panelMicWorkletInteriorN},${Math.round(10000 * Math.sqrt(s.panelMicWorkletInteriorSq / Math.max(1, s.panelMicWorkletInteriorN)))}`,
           `P139_PANEL_MIC_SIGNAL=${s.panelMicLevelN},${Math.round(10000 * Math.sqrt(s.panelMicLevelSq / Math.max(1, s.panelMicLevelN)))},${Math.round(10000 * s.panelMicPeak)},${s.panelMicClipped},${s.panelMicQuiet},${s.panelMicPcmN},${Math.round(10000 * Math.sqrt(s.panelMicPcmSq / Math.max(1, s.panelMicPcmN)))},${Math.round(10000 * s.panelMicPcmPeak)}`,
           `P139_PANEL_MIC_BOUNDARY=${s.panelMicRawBoundaryN},${Math.round(10000 * Math.sqrt(s.panelMicRawBoundarySq / Math.max(1, s.panelMicRawBoundaryN)))},${s.panelMicRawInteriorN},${Math.round(10000 * Math.sqrt(s.panelMicRawInteriorSq / Math.max(1, s.panelMicRawInteriorN)))},${s.panelMicPcmBoundaryN},${Math.round(10000 * Math.sqrt(s.panelMicPcmBoundarySq / Math.max(1, s.panelMicPcmBoundaryN)))},${s.panelMicPcmInteriorN},${Math.round(10000 * Math.sqrt(s.panelMicPcmInteriorSq / Math.max(1, s.panelMicPcmInteriorN)))}`,
           `P139_PANEL_RX_QUEUE=${s.panelRxScheduled},${s.panelRxDropped},${s.panelRxQueueMax},${s.panelRxUnderruns}`,
