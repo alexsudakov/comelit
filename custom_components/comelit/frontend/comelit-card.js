@@ -71,12 +71,18 @@ class ComelitCard extends HTMLElement {
     this._entranceChecking = false;
     this._entranceNeedsRefresh = false;
     this._onEntranceVisibility = () => {
-      if (document.hidden) this._pauseEntrance();
-      else this._resumeEntrance();
+      if (document.hidden) {
+        this._pauseEntrance();
+        this._stopPanelSurveillance("Просмотр приостановлен. Выберите камеру.");
+      } else this._resumeEntrance();
     };
-    this._onEntrancePageHide = () => this._pauseEntrance();
+    this._onEntrancePageHide = () => {
+      this._pauseEntrance();
+      this._stopPanelSurveillance("Просмотр приостановлен. Выберите камеру.");
+    };
     this._onEntrancePageShow = () => this._resumeEntrance();
     this._onWallBlur = () => {
+      this._stopPanelSurveillance("Просмотр приостановлен. Выберите камеру.");
       if (this._wallLayout && ((this._entranceIntent && !this._entranceIntent.eventId) ||
           this._entranceChecking)) this._pauseEntrance();
     };
@@ -91,6 +97,7 @@ class ComelitCard extends HTMLElement {
     this._wallPreviewEpochUsed = null;
     this._wallPreviewTabRequested = false;
     this._wallPreviewAttempted = false;
+    this._wallSurveillanceArmed = false;
     this._wallRejoin = null;
     this._wallRejoinBudget = null;
   }
@@ -117,6 +124,7 @@ class ComelitCard extends HTMLElement {
     window.removeEventListener("pagehide", this._onEntrancePageHide);
     window.removeEventListener("pageshow", this._onEntrancePageShow);
     window.removeEventListener("blur", this._onWallBlur);
+    this._stopPanelSurveillance();
     this.endEntranceViewing();
     this._entranceParkUntil = 0;
   }
@@ -401,14 +409,17 @@ class ComelitCard extends HTMLElement {
     }
 
     const call = this._callPresentation();
+    const panelOtherCall = this._hass?.comelitWallPanelUI &&
+      this._activeTab === "surveillance" && ["answering", "in_call"].includes(call.state);
     if (
-      call.state !== "ringing" ||
+      (call.state !== "ringing" && !panelOtherCall) ||
       !call.eventId ||
-      call.eventId === this._focusedCallEventId
+      (call.eventId === this._focusedCallEventId && !panelOtherCall)
     ) {
       return false;
     }
 
+    this._stopPanelSurveillance();
     this._focusedCallEventId = call.eventId;
     this._wallPreviewEpochUsed = this._hass?.comelitPanelPreviewEpoch;
     this._wallPreviewTabRequested = false;
@@ -478,7 +489,8 @@ class ComelitCard extends HTMLElement {
     const nextWall = this._wallCallActive();
     if (this._wallLayout && !nextWall) this.endEntranceViewing();
     this._wallLayout = nextWall;
-    this._hass?.comelitWallLayout?.(nextWall);
+    const wallSurveillance = this._wallSurveillanceActive();
+    this._hass?.comelitWallLayout?.(nextWall || wallSurveillance);
     this._viewerGeneration += 1;
     this._viewerElement = undefined;
     this._webcodecsViewerElement = undefined;
@@ -490,11 +502,13 @@ class ComelitCard extends HTMLElement {
       this._selectedCamera = undefined;
     }
     if (!this._selectedCamera && cameras.length > 0) {
-      this._selectedCamera = cameras[0].entityId;
+      this._selectedCamera = (this._hass?.comelitWallPanelUI
+        ? cameras.find(camera => camera.available) || cameras[0] : cameras[0]).entityId;
     }
 
     const intercomContent = this._wallLayout ? this._renderWallCall() : this._renderIntercom();
-    const surveillanceContent = this._renderSurveillance(cameras);
+    const surveillanceContent = wallSurveillance
+      ? this._renderWallSurveillance(cameras) : this._renderSurveillance(cameras);
     const webcodecsEnabled = this._webcodecsEnabled();
     const webcodecsContent = webcodecsEnabled
       ? this._renderWebCodecs()
@@ -831,9 +845,9 @@ class ComelitCard extends HTMLElement {
             .action-message { margin-top: 0; font-size: 0.9rem; line-height: 1.25; }
           }
         }
-        ${this._wallLayout ? this._wallStyles() : ""}
+        ${this._wallLayout || wallSurveillance ? this._wallStyles() : ""}
       </style>
-      <ha-card${this._wallLayout ? ' class="wall-call"' : ""}>
+      <ha-card${this._wallLayout ? ' class="wall-call"' : wallSurveillance ? ' class="wall-call wall-surveillance"' : ""}>
         <div class="tabs">
           <button
             class="tab ${this._activeTab === "intercom" ? "active" : ""}"
@@ -887,7 +901,8 @@ class ComelitCard extends HTMLElement {
       this._mountIntercomViewer();
     }
 
-    if (this._activeTab === "surveillance" && this._selectedCamera) {
+    if (this._activeTab === "surveillance" && this._selectedCamera &&
+        (!wallSurveillance || this._wallSurveillanceArmed)) {
       this._mountViewer(this._selectedCamera);
     }
 
@@ -903,6 +918,13 @@ class ComelitCard extends HTMLElement {
       return;
     }
 
+    if (this._wallSurveillanceActive()) {
+      if (this._wallSurveillanceArmed && !this._wallSurveillanceCanOpen(this._selectedCamera)) {
+        this._stopPanelSurveillance(this._hass.comelitStateFresh !== true
+          ? "Связь с Home Assistant потеряна." : "Камера недоступна. Выберите камеру.");
+      }
+      this._updateWallSurveillanceControls();
+    }
     if (this._viewerElement) {
       this._viewerElement.hass = this._hass;
     }
@@ -1169,6 +1191,62 @@ class ComelitCard extends HTMLElement {
     `;
   }
 
+  _wallSurveillanceActive() {
+    return Boolean(this._hass?.comelitWallPanelUI && this._registryLoaded &&
+      this._activeTab === "surveillance");
+  }
+
+  _wallSurveillanceCanOpen(entityId) {
+    if (!this._wallSurveillanceActive() || !this.isConnected || document.hidden ||
+        !document.hasFocus() || this._hass.comelitStateFresh !== true ||
+        this._hass.comelitHostActive?.() === false) return false;
+    const call = this._callPresentation();
+    return call.state === "idle" && !call.eventId && !call.mediaAttached &&
+      this._surveillanceEntities().some(camera => camera.entityId === entityId && camera.available);
+  }
+
+  _stopPanelSurveillance(message = "") {
+    if (!this._hass?.comelitWallPanelUI || this._activeTab !== "surveillance") return;
+    this._wallSurveillanceArmed = false;
+    this._viewerGeneration += 1;
+    const viewer = this._viewerElement;
+    this._viewerElement = undefined;
+    viewer?.close?.();
+    const target = this.shadowRoot?.querySelector("#viewer");
+    if (target) {
+      target.replaceChildren();
+      if (message) target.textContent = message;
+    }
+  }
+
+  _renderWallSurveillance(cameras) {
+    const current = cameras.find(camera => camera.entityId === this._selectedCamera);
+    const choices = cameras.map(camera =>
+      `<button type="button" data-camera="${escapeHtml(camera.entityId)}"
+          aria-pressed="${camera.entityId === this._selectedCamera}" ${camera.available ? "" : "disabled"}>
+        <span data-camera-name>${escapeHtml(camera.name.replaceAll("_", " "))}</span>
+      </button>`).join("");
+    return `<div class="wall-surveillance-screen">
+      <header class="wall-header"><div><strong>Камеры</strong><span data-wall-camera-name>${escapeHtml(current?.name.replaceAll("_", " ") || "Видеонаблюдение")}</span></div>
+        <div class="wall-header-actions"><button type="button" data-wall-intercom>Домофон</button><button type="button" data-wall-home aria-label="В HomeHabit" title="В HomeHabit">${this._wallIcon("home")}</button></div>
+      </header>
+      <div id="viewer">${cameras.length ? "Выберите камеру" : "Нет разрешённых камер видеонаблюдения"}</div>
+      <div class="wall-camera-grid">${choices}</div>
+    </div>`;
+  }
+
+  _updateWallSurveillanceControls() {
+    const current = this._surveillanceEntities();
+    const selected = current.find(camera => camera.entityId === this._selectedCamera);
+    const label = this.shadowRoot?.querySelector("[data-wall-camera-name]");
+    if (label) label.textContent = selected?.name.replaceAll("_", " ") || "Видеонаблюдение";
+    for (const button of this.shadowRoot?.querySelectorAll(".wall-camera-grid [data-camera]") || []) {
+      const camera = current.find(item => item.entityId === button.dataset.camera);
+      button.disabled = !camera?.available || this._hass.comelitStateFresh !== true;
+      button.setAttribute("aria-pressed", String(Boolean(selected && camera?.entityId === selected.entityId)));
+    }
+  }
+
   _renderWebCodecs() {
     if (!customElements.get("miniapp-webcodecs-viewer")) {
       return `
@@ -1210,7 +1288,9 @@ class ComelitCard extends HTMLElement {
       ha-card.wall-call { display: block; box-sizing: border-box; height: min(100vh, 560px); max-width: 760px;
         margin: 0 auto; padding: 8px 12px 12px; background: #192330; color: #f0f5fb; border: 0; border-radius: 0; }
       .wall-call .tabs { display: none; }
-      .wall-call [data-tab-panel="intercom"]:not([hidden]) { display: block; width: 100%; padding: 0; height: 100%; }
+      .wall-call [data-tab-panel="intercom"]:not([hidden]), .wall-surveillance [data-tab-panel="surveillance"]:not([hidden]) {
+        display: block; width: 100%; padding: 0; height: 100%;
+      }
       .wall-call [hidden] { display: none !important; }
       .wall-screen { height: 100%; display: grid; grid-template-rows: 52px minmax(0, 1fr); gap: 4px; }
       .wall-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
@@ -1240,6 +1320,23 @@ class ComelitCard extends HTMLElement {
       .wall-call button:disabled { opacity: .48; cursor: default; }
       .wall-call button small { font-size: 12px; line-height: 1.1; font-weight: 400; }
       .wall-call button small:empty { display: none; }
+      .wall-surveillance-screen { display:grid; height:100%; min-height:0;
+        grid-template-rows:52px minmax(0,1fr) auto; gap:8px; }
+      .wall-surveillance .wall-header > div:first-child { min-width:0; }
+      .wall-surveillance [data-wall-camera-name] { max-width:100%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      .wall-surveillance button[data-wall-intercom] { min-width:94px; height:48px; }
+      .wall-surveillance #viewer { min-width:0; min-height:0; height:100%; width:100%;
+        display:grid; place-items:center; background:#080e16; border-radius:16px; overflow:hidden;
+        color:#b7c5d5; font-size:15px; text-align:center; }
+      .wall-surveillance #viewer > miniapp-webcodecs-viewer,
+      .wall-surveillance #viewer > miniapp-picture-entity { min-width:0; min-height:0; width:100%; height:100%; }
+      .wall-surveillance #viewer .notice { margin:8px; background:transparent; color:#b7c5d5; }
+      .wall-camera-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr));
+        grid-auto-rows:minmax(48px,auto); gap:6px; max-height:112px; overflow-y:auto; overscroll-behavior:contain; }
+      .wall-surveillance .wall-camera-grid button { min-width:0; min-height:48px; width:100%; gap:4px;
+        padding:4px 6px; font-size:14px; overflow-wrap:anywhere; }
+      .wall-surveillance .wall-camera-grid button[aria-pressed="true"] { background:#31536d; color:#e4f2ff; outline:1px solid #65baf1; outline-offset:-1px; }
+      .wall-surveillance .wall-camera-grid button:disabled { opacity:.5; }
       .wall-message { color: #b7c5d5; font-size: 13px; line-height: 1.15; min-height: 16px; overflow-wrap: anywhere; }
       .wall-message .error { color: #ffb8bf; }
       .wall-message [role="status"] { display: block; margin-top: 2px; }
@@ -1558,6 +1655,10 @@ class ComelitCard extends HTMLElement {
   }
 
   _bindHandlers() {
+    if (this._wallSurveillanceActive()) {
+      this.shadowRoot.querySelector("[data-wall-home]")?.addEventListener("click", () => this._hass?.comelitPanelHome?.());
+      this.shadowRoot.querySelector("[data-wall-intercom]")?.addEventListener("click", () => this._setActiveTab("intercom"));
+    }
     if (this._wallLayout) {
       this.shadowRoot.querySelector("[data-wall-home]")?.addEventListener("click", () => this._hass?.comelitPanelHome?.());
       this.shadowRoot.querySelector("[data-wall-cameras]")?.addEventListener("click", () => {
@@ -1581,8 +1682,13 @@ class ComelitCard extends HTMLElement {
     for (const button of this.shadowRoot.querySelectorAll("[data-camera]")) {
       button.addEventListener("click", () => {
         const entityId = button.dataset.camera;
-        if (!entityId || entityId === this._selectedCamera) {
-          return;
+        const wall = this._wallSurveillanceActive();
+        if (!entityId || (wall && (button.disabled || !this._wallSurveillanceCanOpen(entityId))) ||
+            (entityId === this._selectedCamera && (!wall ||
+              (this._wallSurveillanceArmed && this._viewerElement?.isConnected && !this._viewerElement._failed)))) return;
+        if (wall) {
+          this._stopPanelSurveillance();
+          this._wallSurveillanceArmed = true;
         }
 
         this._selectedCamera = entityId;
@@ -1603,6 +1709,7 @@ class ComelitCard extends HTMLElement {
         }
 
         if (this._activeTab === "surveillance") {
+          if (wall) this._updateWallSurveillanceControls();
           this._mountViewer(entityId);
         }
       });
@@ -1747,6 +1854,16 @@ class ComelitCard extends HTMLElement {
         this.endEntranceViewing();
         this._entranceParkUntil = 0;
         this._wallPreviewEpochUsed = this._hass.comelitPanelPreviewEpoch;
+      }
+      if (this._activeTab === "surveillance") this._stopPanelSurveillance();
+      if (nextTab === "surveillance") {
+        if (this._hass.comelitStateFresh !== true || document.hidden || !document.hasFocus()) return;
+        const cameras = this._surveillanceEntities();
+        if (!cameras.some(camera => camera.entityId === this._selectedCamera && camera.available))
+          this._selectedCamera = (cameras.find(camera => camera.available) || cameras[0])?.entityId;
+        this._wallSurveillanceArmed = Boolean(this._selectedCamera);
+        this._surveillanceViewerMode = "webcodecs";
+        this._surveillanceViewerFallbackReason = undefined;
       }
       this._wallPreviewTabRequested = nextTab === "intercom";
       this._wallPreviewAttempted = false;
@@ -2090,7 +2207,10 @@ class ComelitCard extends HTMLElement {
 
   async _mountViewer(entityId) {
     const target = this.shadowRoot?.querySelector("#viewer");
-    if (!target || !this._hass) {
+    if (!target || !this._hass) return;
+    const wall = this._wallSurveillanceActive();
+    if (wall && (!this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId))) {
+      this._stopPanelSurveillance("Камера недоступна. Выберите камеру.");
       return;
     }
 
@@ -2126,6 +2246,7 @@ class ComelitCard extends HTMLElement {
     }
 
     const viewer = document.createElement("miniapp-webcodecs-viewer");
+    viewer.panelSurveillance = this._wallSurveillanceActive();
     viewer.embedded = true;
     viewer.cameras = [{
       entityId: camera.entityId,
@@ -2139,7 +2260,8 @@ class ComelitCard extends HTMLElement {
       if (
         generation !== this._viewerGeneration ||
         this._selectedCamera !== entityId ||
-        this._activeTab !== "surveillance"
+        this._activeTab !== "surveillance" ||
+        (this._hass?.comelitWallPanelUI && (!this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId)))
       ) {
         return;
       }
@@ -2151,7 +2273,8 @@ class ComelitCard extends HTMLElement {
     if (
       generation !== this._viewerGeneration ||
       this._selectedCamera !== entityId ||
-      this._activeTab !== "surveillance"
+      this._activeTab !== "surveillance" ||
+      (this._hass?.comelitWallPanelUI && (!this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId)))
     ) {
       return;
     }
@@ -2164,7 +2287,8 @@ class ComelitCard extends HTMLElement {
     if (
       generation !== this._viewerGeneration ||
       this._selectedCamera !== entityId ||
-      this._activeTab !== "surveillance"
+      this._activeTab !== "surveillance" ||
+      (this._hass?.comelitWallPanelUI && (!this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId)))
     ) {
       return;
     }
@@ -2180,8 +2304,8 @@ class ComelitCard extends HTMLElement {
     this._viewerElement = undefined;
     currentTarget.innerHTML = `
       <div class="notice">
-        WebCodecs недоступен (${escapeHtml(reason)}).
-        Переключение на резервный MSE/WebRTC/HLS…
+        ${this._wallSurveillanceActive() ? "Подключаем резервный поток…" :
+          `WebCodecs недоступен (${escapeHtml(reason)}). Переключение на резервный MSE/WebRTC/HLS…`}
       </div>
     `;
 
@@ -2192,6 +2316,7 @@ class ComelitCard extends HTMLElement {
         generation !== this._viewerGeneration ||
         this._selectedCamera !== entityId ||
         this._activeTab !== "surveillance" ||
+        (this._hass?.comelitWallPanelUI && (!this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId))) ||
         this._surveillanceViewerMode !== "legacy"
       ) {
         return;
@@ -2208,18 +2333,23 @@ class ComelitCard extends HTMLElement {
       }
 
       const helpers = await window.loadCardHelpers();
+      if (this._hass?.comelitWallPanelUI && (generation !== this._viewerGeneration ||
+          !this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId))) return;
+      const wall = this._wallSurveillanceActive();
       const viewer = await helpers.createCardElement({
         type: "picture-entity",
         entity: entityId,
         camera_view: "live",
-        show_name: true,
+        show_name: !wall,
         show_state: false,
+        ...(wall ? {comelit_wall_surveillance: true} : {}),
       });
 
       if (
         generation !== this._viewerGeneration ||
         this._selectedCamera !== entityId ||
-        this._activeTab !== "surveillance"
+        this._activeTab !== "surveillance" ||
+        (this._hass?.comelitWallPanelUI && (!this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId)))
       ) {
         return;
       }
@@ -2232,9 +2362,9 @@ class ComelitCard extends HTMLElement {
       }
       currentTarget.replaceChildren(viewer);
     } catch (error) {
-      if (generation !== this._viewerGeneration) {
-        return;
-      }
+      if (generation !== this._viewerGeneration ||
+          (this._hass?.comelitWallPanelUI && (!this._wallSurveillanceArmed || !this._wallSurveillanceCanOpen(entityId)))) return;
+      if (this._wallSurveillanceActive()) this._wallSurveillanceArmed = false;
       const currentTarget = this.shadowRoot?.querySelector("#viewer");
       if (currentTarget) {
         currentTarget.innerHTML = `

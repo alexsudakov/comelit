@@ -1416,7 +1416,7 @@
         const name = this._cameraName(camera);
         return `<option value="${entityId}" ${entityId === this._selected ? "selected" : ""}>${name}</option>`;
       }).join("");
-      if (this._embedded && this.wallPanel) {
+      if (this._embedded && (this.wallPanel || this.panelSurveillance)) {
         this.shadowRoot.innerHTML = `<style>:host {display:block;position:relative;width:100%;height:100%;min-height:0} canvas {display:block;width:100%;height:100%;object-fit:contain;background:#080e16;border-radius:12px} [data-wall-video-status] {position:absolute;inset:0;display:grid;place-items:center;padding:12px;text-align:center;color:#b7c5d5;font-size:15px;pointer-events:none} [data-wall-video-status][hidden] {display:none}</style><canvas data-canvas width="1280" height="720"></canvas><span data-wall-video-status role="status">Подключение камеры…</span>`;
         this._rendered = true;
         this._syncControls();
@@ -2106,6 +2106,8 @@
       this._running = false;
       this._runGeneration += 1;
       this._stats.stopReason = reason;
+      if (this.panelSurveillance) console.info(
+        `COMELIT_PANEL_SURVEILLANCE=${safeEntityId(this._selected) || "n/a"},${this._stats.frames},${this._stats.gaps},${reason}`);
       if (this._timer) {
         clearTimeout(this._timer);
         this._timer = null;
