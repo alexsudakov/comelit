@@ -52,8 +52,50 @@ def test_reopen_waits_for_the_media_manager_to_confirm_the_release():
     assert "Освобождение канала…" in card
     assert '"Состояние канала неизвестно"' in card
 
-    # No fixed delay and no blind retry: re-arming comes from state updates.
-    assert "setTimeout" not in card
+    # Normal preview re-arming comes only from authoritative state updates,
+    # never a fixed delay or blind retry. The one timer is scoped to a
+    # positively identified PanelPRO Ring, not a normal preview reopen.
+    before, wall_retry = card.split("  _scheduleWallRejoin(eventId) {", 1)
+    retry, after = wall_retry.split("\n  }", 1)
+    assert "setTimeout" not in before + after
+    assert retry.count("setTimeout(") == 1
+
+
+def test_panel_rejoin_timer_is_bounded_and_only_opens_an_admitted_current_ring():
+    card = _card()
+    viewer = (ROOT / "custom_components/comelit/frontend/miniapp/webcodecs.js").read_text(encoding="utf-8")
+    guard = card.split("_wallRejoinCurrent(eventId) {", 1)[1].split("\n  }", 1)[0]
+    for condition in (
+        "this._wallLayout", "this.isConnected", "!document.hidden",
+        "comelitStateFresh === true", "comelitHostActive?.() !== false",
+        'this._activeTab === "intercom"', 'this._selectedIntercomPanel === "entrance"',
+        'call.state === "ringing"', 'call.panel === "entrance"',
+        "call.eventId === eventId", "!this._entranceIntent", "!this._intercomViewerElement",
+    ):
+        assert condition in guard
+    retry = card.split("_scheduleWallRejoin(eventId) {", 1)[1].split("\n  }", 1)[0]
+    assert "const waits = [1000, 2000, 4000, 8000];" in retry
+    assert "budget.attempts >= waits.length" in retry
+    assert "waits[budget.attempts++]" in retry
+    assert retry.count("this._wallRejoinCurrent(eventId)") == 2
+    assert "this._wallRejoin !== retry" in retry
+    assert "this._openWallAttached()" in retry
+    assert "_toggleEntrance" not in retry
+    opened = card.split("_openWallAttached() {", 1)[1].split("\n  }", 1)[0]
+    assert "!call.mediaAttached" in opened
+    assert 'camera.channelState !== "attached"' in opened
+    assert "!this._canOpenEntrance(model)" in opened
+    assert "this._cancelWallRejoin()" in opened
+
+    safety = viewer.split("get wallRejoinSafe() {", 1)[1].split("\n    }", 1)[0]
+    for condition in ("this.wallPanel", "this.eventId", 'this._callPhase === "ringing"',
+                      "!this._answerAttempted", "!this._hangupAttempted", "!this._appExitPromise"):
+        assert condition in safety
+    assert "viewer.wallRejoinSafe" in card
+    assert "if (rejoin) this._scheduleWallRejoin(intent.eventId);" in card
+    for method in ("endEntranceViewing(message)", "_pauseEntrance()"):
+        body = card.split(method + " {", 1)[1].split("\n  }", 1)[0]
+        assert "this._cancelWallRejoin();" in body
 
 
 _NODE_HARNESS = r"""

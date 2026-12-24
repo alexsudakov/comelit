@@ -84,6 +84,8 @@ class ComelitCard extends HTMLElement {
     this._forceFullRender = false;
     this._wallLayout = false;
     this._wallOpenedEvent = null;
+    this._wallRejoin = null;
+    this._wallRejoinBudget = null;
   }
 
   static getStubConfig() {
@@ -1260,10 +1262,12 @@ class ComelitCard extends HTMLElement {
     const call = this._callPresentation();
     const model = this._intercomModel();
     const camera = this._cameraPresentation(model);
-    if (!this._wallLayout || this._hass?.comelitStateFresh !== true || this._entranceIntent || this._intercomViewerElement ||
+    if (!this._wallLayout || this._hass?.comelitStateFresh !== true || document.hidden ||
+        this._hass?.comelitHostActive?.() === false || !this.isConnected || this._entranceIntent || this._intercomViewerElement ||
         !call.eventId || call.panel !== "entrance" || !call.mediaAttached ||
         (!["ringing", "answering", "in_call"].includes(call.state) && model.callState?.state?.attributes?.last_error !== "answer_unconfirmed") ||
         camera.channelState !== "attached" || !this._canOpenEntrance(model)) return false;
+    this._cancelWallRejoin();
     this._wallOpenedEvent = call.eventId;
     this._entranceIntent = {entityId: camera.entityId, eventId: call.eventId,
       callState: call.state, callEventId: call.eventId, generation: ++this._intercomViewerGeneration};
@@ -1272,8 +1276,44 @@ class ComelitCard extends HTMLElement {
     return true;
   }
 
+  _cancelWallRejoin() {
+    if (this._wallRejoin) clearTimeout(this._wallRejoin.timer);
+    this._wallRejoin = null;
+  }
+
+  _wallRejoinCurrent(eventId) {
+    const call = this._callPresentation();
+    return this._wallLayout && this.isConnected && !document.hidden &&
+      this._hass?.comelitStateFresh === true && this._hass?.comelitHostActive?.() !== false &&
+      this._activeTab === "intercom" && this._selectedIntercomPanel === "entrance" &&
+      call.state === "ringing" && call.panel === "entrance" && call.eventId === eventId &&
+      !this._entranceIntent && !this._intercomViewerElement;
+  }
+
+  _scheduleWallRejoin(eventId) {
+    if (!eventId || !this._wallRejoinCurrent(eventId) || this._wallRejoin) return;
+    if (this._wallRejoinBudget?.eventId !== eventId) this._wallRejoinBudget = {eventId, attempts: 0};
+    const budget = this._wallRejoinBudget;
+    // Previous attached owner cleanup can outlast six seconds.
+    const waits = [1000, 2000, 4000, 8000];
+    if (budget.attempts >= waits.length) return;
+    const retry = {eventId, timer: null};
+    this._wallRejoin = retry;
+    retry.timer = setTimeout(() => {
+      if (this._wallRejoin !== retry) return;
+      this._wallRejoin = null;
+      if (!this._wallRejoinCurrent(eventId)) return;
+      // Fresh state must still positively admit the attached owner; a waiting
+      // Ring never opens an idle preview. Count even a wait with no owner.
+      if (!this._openWallAttached()) this._scheduleWallRejoin(eventId);
+      this._updateWallControls();
+    }, waits[budget.attempts++]);
+  }
+
   _maybeOpenWallCall() {
     const call = this._callPresentation();
+    if (this._wallRejoin && !this._wallRejoinCurrent(this._wallRejoin.eventId)) this._cancelWallRejoin();
+    if (this._wallRejoinBudget?.eventId !== call.eventId) this._wallRejoinBudget = null;
     if (call.state === "ringing" && call.eventId !== this._wallOpenedEvent && !this._entranceIntent &&
         !this._intercomViewerElement && this.isConnected) this._openWallAttached();
   }
@@ -1319,7 +1359,11 @@ class ComelitCard extends HTMLElement {
     }
     set("mute-ring", ringing, !mute.disabled, mute.accepted ? "Запрос принят" : "Откл. звонок", "bell");
     const status = this.shadowRoot.querySelector("[data-wall-status]");
-    if (status) status.textContent = !fresh ? "Связь недоступна" : [state.message, ringing ? mute.message : ""].filter(Boolean).join(" · ");
+    if (status) status.textContent = !fresh ? "Связь недоступна" : [state.message,
+      ringing && !viewer ? (this._wallRejoin ? "Повторное подключение…" :
+        camera.channelState === "waiting" ? "Ожидаем медиасессию вызова" :
+        "Ответ недоступен: нет подключения") : "",
+      ringing ? mute.message : ""].filter(Boolean).join(" · ");
     const retry = this.shadowRoot.querySelector("[data-wall-retry]");
     if (retry) {
       const attempted = this._wallOpenedEvent === call.eventId;
@@ -1793,6 +1837,7 @@ class ComelitCard extends HTMLElement {
   }
 
   endEntranceViewing(message) {
+    this._cancelWallRejoin();
     this._intercomViewerGeneration += 1;
     this._entranceResumeGeneration += 1;
     this._entranceIntent = undefined;
@@ -1836,6 +1881,7 @@ class ComelitCard extends HTMLElement {
   }
 
   _pauseEntrance() {
+    this._cancelWallRejoin();
     this._entranceResumeGeneration += 1;
     this._entranceNeedsRefresh = Boolean(this._hass?.refreshComelitState);
     this._entranceChecking = false;
@@ -1940,6 +1986,9 @@ class ComelitCard extends HTMLElement {
         // A terminal for a viewer being parked still invalidates its reply.
         if (this._entranceIntent && intent !== this._entranceIntent) return;
         const reason = event.detail?.reason;
+        const rejoin = this._wallLayout && intent.eventId && viewer.wallRejoinSafe &&
+          ["attached_webcodecs_bootstrap_not_ready", "attached_webcodecs_decoder_init_failed",
+            "attached_webcodecs_transport_closed"].includes(reason);
         const messages = {
           call_handoff: "Просмотр завершён из-за входящего вызова.",
           call_hangup: "Вызов завершён.",
@@ -1951,6 +2000,7 @@ class ComelitCard extends HTMLElement {
           this._entranceNeedsRefresh = true;
           this._resumeEntrance();
         }
+        if (rejoin) this._scheduleWallRejoin(intent.eventId);
         this._updateDynamicState();
       });
       viewer.addEventListener("comelit-wall-controls", () => {

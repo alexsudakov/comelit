@@ -288,6 +288,12 @@
         this._callPhase === null || this._callPhase === "idle");
     }
 
+    get wallRejoinSafe() {
+      return Boolean(this.wallPanel && this.eventId &&
+        (this._callPhase === null || this._callPhase === undefined || this._callPhase === "ringing") &&
+        !this._answerAttempted && !this._hangupAttempted && !this._appExitPromise);
+    }
+
     wallControlState() {
       if (!this.wallPanel) return {};
       const current = this._audioCurrent(this.liveSocket);
