@@ -273,16 +273,180 @@
       return Boolean(this._running && (this._finishAppExit || (this._hangupAttempted && !this._hangupSettled)));
     }
 
+    wallControlState() {
+      if (!this.wallPanel) return {};
+      const current = this._audioCurrent(this.liveSocket);
+      const active = this._callPhase === "in_call";
+      const stage = this._panelAnswerAudio;
+      const rxRequested = Boolean(this._audioListening || (stage && !stage.rxDone));
+      const listening = Boolean(this._audioListenSocket && this._audioListenSocket === this.liveSocket &&
+        (this._wallRxConfirmed || this._audioRxMessage === "Звук включён"));
+      const micOn = Boolean(this._audioStream && ["ready", "active"].includes(this._micState));
+      return {phase: this._callPhase, answer: current && this._audioAvailable && this._callPhase === "ringing" && !this._answerAttempted,
+        hangup: current && this._hangupAvailable, listen: current && active && this._audioAvailable,
+        mic: current && active && ((this._audioTx && this._micBinding !== null) || (stage && !stage.micDone) || this._micState === "pending"),
+        listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: Boolean(this._micState === "pending" || (stage && !stage.micDone)),
+        message: [this._answerMessage, this._hangupMessage,
+          this._audioRxMessage && !["Звук включён", "Ожидаем аудио…"].includes(this._audioRxMessage) ? this._audioRxMessage : "",
+          this._micMessage && !["Микрофон готов", "Микрофон включён", "Микрофон выключен"].includes(this._micMessage) ? this._micMessage : ""
+        ].filter(Boolean).join(" · ")};
+    }
+
+    wallAction(action) {
+      const state = this.wallControlState();
+      if (!state[action]) return;
+      if (action === "answer") this._requestAnswer();
+      else if (action === "hangup") this._requestHangup();
+      else if (action === "listen") {
+        const stage = this._panelAnswerAudio;
+        if (stage && !stage.rxDone) {
+          stage.rxDone = true;
+          this._audioRxMessage = "";
+          this._commitPanelAnswerAudio();
+          this._syncControls();
+        } else this._listenAudio();
+      } else if (action === "mic") {
+        const stage = this._panelAnswerAudio;
+        if (stage && !stage.micDone) {
+          stage.micDone = true;
+          for (const track of stage.stream?.getTracks() || []) track.stop();
+          stage.stream = null;
+          this._micMessage = "Микрофон выключен";
+          this._commitPanelAnswerAudio();
+          this._syncControls();
+        } else if (this._micState === "pending") this._stopMic("Микрофон выключен");
+        else this._toggleMic();
+      }
+    }
+
+    // Only the explicit wall-panel Answer gesture prepares local audio.
+    // Browser permission and resume must begin synchronously in that gesture;
+    // the staged stream is not connected/claimed/transmitted before the
+    // server accepts the exact answer and confirms the in_call phase.
+    _preparePanelAnswerAudio(socket) {
+      this._cancelPanelAnswerAudio();
+      const stage = {socket, eventId: this.eventId, accepted: false, contextReady: false,
+        rxDone: false, micDone: false, stream: null, timer: null};
+      this._panelAnswerAudio = stage;
+      stage.timer = setTimeout(() => {
+        if (this._panelAnswerAudio === stage) {
+          if (!stage.rxDone) this._audioRxMessage = "Звук не подтверждён.";
+          if (!stage.micDone) this._micMessage = "Микрофон не подтверждён.";
+          this._cancelPanelAnswerAudio();
+          this._syncControls();
+        }
+      }, 15000);
+      try {
+        const context = this._audioContextForGesture();
+        stage.context = context;
+        context.resume().then(() => {
+          if (this._panelAnswerAudio !== stage) return;
+          if (context.state !== "running") throw new Error("audio_unavailable");
+          stage.contextReady = true;
+          this._commitPanelAnswerAudio();
+        }).catch(() => {
+          if (this._panelAnswerAudio !== stage) return;
+          this._audioRxMessage = "Не удалось включить звук.";
+          this._micMessage = "Микрофон недоступен.";
+          this._cancelPanelAnswerAudio();
+          this._syncControls();
+        });
+        const devices = navigator.mediaDevices;
+        if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
+        devices.getUserMedia({audio: {echoCancellation: true}}).then(stream => {
+          // No capture graph and no claim while the answer is pending.
+          for (const track of stream.getAudioTracks()) track.enabled = false;
+          if (this._panelAnswerAudio !== stage || stage.micDone || !this._audioCurrent(socket)) {
+            for (const track of stream.getTracks()) track.stop();
+            return;
+          }
+          stage.stream = stream;
+          this._commitPanelAnswerAudio();
+        }).catch(() => {
+          if (this._panelAnswerAudio !== stage || stage.micDone) return;
+          stage.micDone = true;
+          this._micMessage = "Микрофон недоступен.";
+          this._commitPanelAnswerAudio();
+          this._syncControls();
+        });
+      } catch (_) {
+        // Missing microphone or permission is not an answer failure. Keep
+        // the independently prepared speaker when available.
+        stage.micDone = true;
+        this._micMessage = "Микрофон недоступен.";
+        if (!stage.context) {
+          this._audioRxMessage = "Звук недоступен.";
+          this._cancelPanelAnswerAudio();
+        }
+      }
+    }
+
+    _cancelPanelAnswerAudio() {
+      const stage = this._panelAnswerAudio;
+      if (!stage) return;
+      this._panelAnswerAudio = null;
+      clearTimeout(stage.timer);
+      for (const track of stage.stream?.getTracks() || []) track.stop();
+      if (!this._audioListening && !this._audioStream && this._micState !== "pending" && this._audioContext === stage.context) this._closeAudioContext();
+    }
+
+    _commitPanelAnswerAudio() {
+      const stage = this._panelAnswerAudio;
+      if (!stage) return;
+      if (stage.rxDone && stage.micDone) { this._cancelPanelAnswerAudio(); this._syncControls(); return; }
+      if (!stage.accepted || this._callPhase !== "in_call" || !stage.contextReady) return;
+      const socket = stage.socket;
+      if (stage.eventId !== this.eventId || !this._audioCurrent(socket) || stage.context !== this._audioContext) {
+        this._cancelPanelAnswerAudio();
+        return;
+      }
+      if (!stage.rxDone) {
+        stage.rxDone = true;
+        this._wallRxConfirmed = false;
+        if (this._audioAvailable && this._audioCommand("listen", socket)) {
+          this._audioListening = true;
+          this._audioListenSocket = socket;
+          this._audioRxMessage = "Ожидаем аудио…";
+        } else this._audioRxMessage = "Звук недоступен.";
+      }
+      if (!stage.micDone && stage.stream && this._audioTx && this._micBinding !== null) {
+        const stream = stage.stream;
+        stage.stream = null;
+        stage.micDone = true;
+        try {
+          if (!stream.getAudioTracks().some(track => track.readyState === "live" && !track.muted)) throw new Error("microphone_unavailable");
+          this._audioStream = stream;
+          this._micState = "pending";
+          for (const track of stream.getAudioTracks()) {
+            const lost = () => { if (this._audioStream === stream) this._stopMic("Доступ к микрофону потерян."); };
+            track.addEventListener("ended", lost, {once: true});
+            track.addEventListener("mute", lost, {once: true});
+            track.enabled = true;
+          }
+          this._startMicCapture(stage.context, stream, socket);
+          this._micMessage = "Подключение микрофона…";
+          if (!this._audioCommand("claim", socket)) throw new Error("audio_transport");
+        } catch (_) {
+          for (const track of stream.getTracks()) track.stop();
+          this._stopMic("Микрофон недоступен.");
+        }
+      }
+      if (stage.rxDone && stage.micDone) this._cancelPanelAnswerAudio();
+      this._syncControls();
+    }
+
     _requestAnswer() {
       const socket = this.liveSocket;
       if (!socket || this._callPhase !== "ringing" || this._answerAttempted ||
           this._hangupAttempted || this._presentationBlocked || document.hidden) return;
       this._answerAttempted = true;
       this._answerMessage = "Запрос ответа…";
+      if (this.wallPanel) this._preparePanelAnswerAudio(socket);
       try {
         socket.send(JSON.stringify({type: "answer"}));
       } catch (_) {
         this._answerMessage = "Ответ на вызов не подтверждён.";
+        this._cancelPanelAnswerAudio();
       }
       this._syncControls();
     }
@@ -292,6 +456,7 @@
       if (phase === "answering") this._answerMessage = "Подключение разговора…";
       if (phase === "in_call" || phase === "ending") this._answerMessage = "";
       if (phase === "error") this._answerMessage = "Ответ на вызов не подтверждён.";
+      if (this.wallPanel && ["ending", "idle", "error"].includes(phase)) this._stopAudio();
     }
 
     _requestHangup() {
@@ -351,7 +516,7 @@
     _audioCurrent(socket) {
       return Boolean(socket && socket === this.liveSocket && this._running &&
         this.isConnected && !this._presentationBlocked && !this._hangupAttempted && !document.hidden &&
-        this._hass?.comelitHostActive?.() !== false);
+        this._hass?.comelitHostActive?.() !== false && (!this.wallPanel || this._hass?.comelitStateFresh === true));
     }
 
     _audioCommand(action, socket = this.liveSocket) {
@@ -390,6 +555,7 @@
       }
       const request = ++this._playbackRequest;
       this._audioListening = true;
+      this._wallRxConfirmed = false;
       this._audioRxMessage = "Ожидаем аудио…";
       this._syncControls();
       try {
@@ -573,6 +739,7 @@
         this._audioListenSocket = null;
       }
       this._audioListening = false;
+      this._wallRxConfirmed = false;
       this._audioRxMessage = message;
       this._audioPlayAt = 0;
       for (const source of this._audioSources) {
@@ -585,7 +752,7 @@
         }
       }
       this._audioSources.clear();
-      if (!this._audioStream && this._micState !== "pending") this._closeAudioContext();
+      if (!this._audioStream && this._micState !== "pending" && !this._panelAnswerAudio) this._closeAudioContext();
       this._syncControls();
     }
 
@@ -603,7 +770,7 @@
       this._micSource = this._micProcessor = this._resetMicFrame = null;
       this._micState = "off";
       this._micMessage = message;
-      if (!this._audioListening) this._closeAudioContext();
+      if (!this._audioListening && !this._panelAnswerAudio) this._closeAudioContext();
       this._syncControls();
     }
 
@@ -615,6 +782,7 @@
     }
 
     _stopAudio(message = "", notify = true) {
+      this._cancelPanelAnswerAudio();
       if (notify && (this._audioListenSocket || this._audioStream || this._micState === "pending")) {
         this._audioCommand("off");
       }
@@ -629,6 +797,15 @@
       const bindingChanged = binding !== this._micBinding;
       this._micBinding = binding;
       this._audioTx = message.tx === true && binding !== null;
+      if (this.wallPanel && this._audioListenSocket && this._audioListening && message.subscribed !== undefined) {
+        this._wallRxConfirmed = message.subscribed === true && message.rx === "ready";
+      }
+      const stage = this._panelAnswerAudio;
+      if (stage && this._callPhase === "in_call" && ["busy", "unavailable"].includes(message.mic)) {
+        stage.micDone = true;
+        for (const track of stage.stream?.getTracks() || []) track.stop();
+        stage.stream = null;
+      }
       if (this._audioListenSocket && this._audioListening && message.rx === "unavailable") {
         this._stopPlayback("Звук недоступен.");
       }
@@ -644,10 +821,13 @@
       } else if (this._audioStream && message.mic === "muted" && this._micState === "muted") {
         this._micMessage = "Микрофон выключен";
       }
+      this._commitPanelAnswerAudio();
       this._syncControls();
     }
 
     _clearCanvas() {
+      const status = this.shadowRoot?.querySelector("[data-wall-video-status]");
+      if (status) { status.hidden = false; status.textContent = "Видео приостановлено"; }
       const canvas = this.shadowRoot?.querySelector("[data-canvas]");
       canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
     }
@@ -820,6 +1000,12 @@
         const name = this._cameraName(camera);
         return `<option value="${entityId}" ${entityId === this._selected ? "selected" : ""}>${name}</option>`;
       }).join("");
+      if (this._embedded && this.wallPanel) {
+        this.shadowRoot.innerHTML = `<style>:host {display:block;position:relative;width:100%;height:100%;min-height:0} canvas {display:block;width:100%;height:100%;object-fit:contain;background:#080e16;border-radius:12px} [data-wall-video-status] {position:absolute;inset:0;display:grid;place-items:center;padding:12px;text-align:center;color:#b7c5d5;font-size:15px;pointer-events:none} [data-wall-video-status][hidden] {display:none}</style><canvas data-canvas width="1280" height="720"></canvas><span data-wall-video-status role="status">Подключение камеры…</span>`;
+        this._rendered = true;
+        this._syncControls();
+        return;
+      }
       if (this._embedded) {
         this.shadowRoot.innerHTML = `
           <style>
@@ -945,6 +1131,7 @@
     }
 
     _syncControls() {
+      if (this.wallPanel) this.dispatchEvent(new CustomEvent("comelit-wall-controls"));
       const audio = this.shadowRoot?.querySelector("[data-audio-controls]");
       if (audio) {
         audio.hidden = !this._running || !this._audioAvailable;
@@ -1166,6 +1353,16 @@
         return;
       }
       if (message.type === "answer_result" && this._answerAttempted) {
+        if (this.wallPanel && this._panelAnswerAudio) {
+          if (message.accepted === true) {
+            this._panelAnswerAudio.accepted = true;
+            this._commitPanelAnswerAudio();
+          } else {
+            this._cancelPanelAnswerAudio();
+            this._answerMessage = "Ответ на этой панели не подтверждён.";
+          }
+          this._syncControls();
+        }
         if (message.accepted !== true && this._callPhase === "ringing") {
           this._answerMessage = "Ответ на вызов не подтверждён.";
           this._syncControls();
@@ -1289,6 +1486,7 @@
         this._hangupAvailable = this._embedded &&
           (!this._hass?.comelitMiniApp || this._hass.comelitPanel) &&
           this._selectedCamera()?.kind === "intercom_entrance" && message.hangup === true;
+        this._commitPanelAnswerAudio();
         this._syncControls();
         if (message.viewer_activity === true) {
           this._startViewerActivity(socket);
@@ -1456,6 +1654,8 @@
           canvas.height = height;
         }
         context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        const status = this.shadowRoot?.querySelector("[data-wall-video-status]");
+        if (status) status.hidden = true;
       }
       this._stats.frames += 1;
       this._stats.codedSize = `${frame.codedWidth || "n/a"}x${frame.codedHeight || "n/a"}`;
