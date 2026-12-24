@@ -1297,7 +1297,7 @@ class ComelitCard extends HTMLElement {
     set("answer", ringing, state.answer, "Ответить", "phone");
     set("listen", inCall, state.listen, state.listening ? "Звук вкл." : state.rxPending ? "Звук …" : "Звук выкл.", state.rxRequested ? "volume" : "volumeOff", Boolean(state.rxRequested));
     set("mic", inCall, state.mic, state.micOn ? "Микр. вкл." : state.micPending ? "Микр. …" : "Микр. выкл.", state.micOn ? "mic" : "micOff", Boolean(state.micOn || state.micPending));
-    set("hangup", true, state.hangup, ringing ? "Отклонить" : "Завершить", "end");
+    set("hangup", true, state.hangup, ringing ? "Отклонить" : "Отбой", "end");
     set("mute-ring", ringing, !mute.disabled, mute.accepted ? "Запрос принят" : "Откл. звонок", "bell");
     const status = this.shadowRoot.querySelector("[data-wall-status]");
     if (status) status.textContent = !fresh ? "Связь недоступна" : [state.message, mute.message].filter(Boolean).join(" · ");
