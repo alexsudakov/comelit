@@ -2058,6 +2058,7 @@ async function main() {
         }
         close() { this.readyState = WebSocket.CLOSED; }
         emit(payload) { this.onmessage?.({data: JSON.stringify(payload)}); }
+        emitBinary(data) { this.onmessage?.({data}); }
       };
       window.AudioContext = class {
         constructor() { window.__panel.contexts = (window.__panel.contexts || 0) + 1; this.destination = {}; this.sampleRate = 44100; this.currentTime = 0; }
@@ -2065,6 +2066,13 @@ async function main() {
         async close() { this.state = "closed"; }
         createMediaStreamSource() { return {connect() {}, disconnect() {}}; }
         createScriptProcessor() { return {connect() {}, disconnect() {}}; }
+        createBuffer(channels, size, rate) { return {duration: size / rate, getChannelData: () => new Float32Array(size)}; }
+        createBufferSource() {
+          const context = this;
+          return {connect() {}, disconnect() {}, start(at) {
+            this.timer = setTimeout(() => this.onended?.(), Math.max(0, (at + this.buffer.duration - context.currentTime) * 1000));
+          }, stop() { clearTimeout(this.timer); }};
+        }
       };
       window.VideoDecoder = class {};
       window.EncodedVideoChunk = class {};
@@ -2097,13 +2105,18 @@ async function main() {
       window.dispatchEvent(new Event("focus"));
     });
     await panelPage.locator("#startupStatus.ready").waitFor({state: "attached"});
-    await panelCard.locator("[data-call-state]").waitFor();
+    await panelCard.locator("[data-wall-home]").waitFor();
     assert.match(await panelCard.locator("[data-call-state]").textContent(), /Нет активного вызова/);
+    assert.equal(await panelExit.isHidden(), true);
+    assert.equal(await panelCard.locator("[data-wall-preview]").isEnabled(), true);
+    assert.equal(await panelCard.locator("[data-mic]").isDisabled(), true);
+    assert.equal(await panelCard.locator("[data-listen]").isDisabled(), true);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 0);
     for (const [width, height] of panelViewports) {
       await panelPage.setViewportSize({width, height});
       await checkLayout(panelPage, `idle ${width}×${height}`, true);
     }
-    await panelExit.click();
+    await panelCard.locator("[data-wall-home]").click();
     await panelPage.evaluate(() => {
       Object.defineProperty(document, "hidden", {configurable: true, value: true});
       document.dispatchEvent(new Event("visibilitychange"));
@@ -2377,10 +2390,40 @@ async function main() {
     await hangup.click();
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets[7].sent.filter(x => ["answer","hangup","audio"].includes(x.type))), [{type:"hangup"}]);
     await panelPage.evaluate(() => window.__panel.sockets[7].emit({type: "hangup_result", released: true}));
-    const panelCamera = panelCard.locator("[data-intercom-camera-toggle]");
+    const panelCamera = panelCard.locator("[data-wall-preview]");
     await setPanelCall("idle", {media_attached: false});
     await panelCamera.click();
     await openPanelViewer(8);
+    assert.equal(await answer.isHidden(), true);
+    assert.equal(await hangup.isHidden(), true);
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer.wallPanel && !window.__panel.viewer.eventId), true);
+    await panelPage.evaluate(() => window.__panel.sockets[8].emit({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true, binding: 12}));
+    assert.equal(await listen.isEnabled(), true);
+    assert.equal(await mic.isEnabled(), true);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets[8].sent.filter(x => x.type === "audio")), []);
+    await mic.click();
+    await panelPage.evaluate(() => window.__panel.resolveMic());
+    await panelPage.waitForFunction(() => window.__panel.sockets[8].sent.some(x => x.action === "claim"));
+    await panelPage.evaluate(() => {
+      const {viewer, sockets} = window.__panel;
+      sockets[8].emit({type: "audio", v: 1, tx: true, binding: 12, mic: "ready", rx: "off"});
+      const ctx = viewer._audioContext;
+      ctx.currentTime = 4096 / 44100;
+      viewer._micProcessor.onaudioprocess({playbackTime: ctx.currentTime, inputBuffer: {getChannelData: () => new Float32Array(4096).fill(0.25)}});
+    });
+    await panelPage.waitForFunction(() => window.__panel.sockets[8].binary?.length === 4);
+    await listen.click();
+    await panelPage.waitForFunction(() => window.__panel.sockets[8].sent.some(x => x.action === "listen"));
+    await panelPage.evaluate(() => {
+      const {viewer, sockets} = window.__panel;
+      const socket = sockets[8];
+      socket.emit({type: "audio", v: 1, tx: true, binding: 12, mic: "ready", rx: "ready", subscribed: true});
+      viewer._audioContext.currentTime = 1;
+      for (let i=0;i<5;i++) {const p = new Uint8Array(321); p[0] = 0xa1; socket.emitBinary(p.buffer);}
+    });
+    await panelPage.waitForFunction(() => window.__panel.viewer._stats.audioPlaybackCompleted === 5);
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer._stats.panelRxDropped), 0);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[8].sent.some(x => ["answer","hangup"].includes(x.type))), false);
     for (const [width, height] of panelViewports) {
       await panelPage.setViewportSize({width, height});
       await checkLayout(panelPage, `preview ${width}×${height}`, true);
@@ -2390,7 +2433,7 @@ async function main() {
       await document.querySelector("#comelitCard")._hass.refreshComelitState();
     });
     assert.equal(await panelCamera.isDisabled(), true);
-    assert.match(await panelCamera.textContent(), /Камера недоступна/);
+    assert.match(await panelCamera.textContent(), /Нет видео/);
     assert.equal(await panelCard.locator("[data-canvas]").count(), 0);
     for (const [width, height] of panelViewports) {
       await panelPage.setViewportSize({width, height});
@@ -2399,7 +2442,7 @@ async function main() {
 
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets.map(s => s.readyState)), [3, 3, 3, 3, 3, 3, 3, 3, 3],
       "Both previous intercom mock sockets must be closed before surveillance");
-    await panelCard.locator('[data-tab="surveillance"]').click();
+    await panelCard.locator('[data-wall-cameras]').click();
     await openPanelViewer(9, true);
     for (const [width, height] of panelViewports) {
       await panelPage.setViewportSize({width, height});
@@ -2407,6 +2450,33 @@ async function main() {
     }
     await panelCard.locator('[data-tab="intercom"]').click();
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[9].readyState), 3);
+    // Real preview-to-Ring handoff while permission is pending: none of the
+    // preview socket, permission promise, or audio authority may carry over.
+    await panelPage.evaluate(async () => {
+      const {fixture} = window.__panel;
+      fixture.states["camera.comelit_entrance"].state = "idle";
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    });
+    await panelCamera.click();
+    await openPanelViewer(10);
+    await panelPage.evaluate(() => {
+      window.__panel.resolveMic = null;
+      window.__panel.sockets[10].emit({type: "intercom_media_ready", audio: 1, talk: true, audio_tx: true, binding: 13});
+    });
+    await mic.click();
+    await panelPage.waitForFunction(() => window.__panel.resolveMic);
+    await panelPage.evaluate(() => {window.__panel.previewMicResolve = window.__panel.resolveMic;});
+    await setPanelCall("ringing", {...attachedCall, event_id: "preview-to-ring"});
+    await openPanelViewer(11);
+    await panelPage.evaluate(() => window.__panel.previewMicResolve());
+    await panelPage.waitForFunction(() => window.__panel.tracks.at(-1)?.stopped);
+    assert.deepEqual(await panelPage.evaluate(() => ({oldClosed: window.__panel.sockets[10].readyState === 3,
+      oldClaim: window.__panel.sockets[10].sent.some(x => x.action === "claim"),
+      newAudio: window.__panel.sockets[11].sent.filter(x => x.type === "audio").length,
+      newAnswer: window.__panel.sockets[11].sent.some(x => x.type === "answer")})),
+      {oldClosed: true, oldClaim: false, newAudio: 0, newAnswer: false});
+    await setPanelCall("idle", {media_attached: false});
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[11].readyState), 3);
 
     // A Door response accepted before revocation must not overwrite the next pairing's nonce.
     const panelDoor = panelCard.locator('[data-door-action="entrance"]');

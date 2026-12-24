@@ -22,6 +22,11 @@
   const PANEL_MIC_PERIOD_MS = 20;
   const PANEL_MIC_QUEUE_LIMIT = 6;
   const PANEL_MIC_MAX_AGE_MS = 140;
+  const PANEL_RX_QUEUE_LIMIT = 8;
+  const PANEL_RX_MAX_AGE_MS = 180;
+  const PANEL_RX_MAX_DELAY_MS = 230;
+  const PANEL_RX_LEAD_SECONDS = 0.12;
+  const PANEL_RX_START_SECONDS = 0.04;
 
   function safeEntityId(value) {
     const entityId = String(value || "");
@@ -276,17 +281,24 @@
       return Boolean(this._running && (this._finishAppExit || (this._hangupAttempted && !this._hangupSettled)));
     }
 
+    _panelAudioAllowed() {
+      // A manual preview has its own existing native binding and no Ring ID.
+      // Never interpret idle as permission on a viewer attached to a call.
+      return this.wallPanel && (this.eventId ? this._callPhase === "in_call" :
+        this._callPhase === null || this._callPhase === "idle");
+    }
+
     wallControlState() {
       if (!this.wallPanel) return {};
       const current = this._audioCurrent(this.liveSocket);
-      const active = this._callPhase === "in_call";
+      const active = this._panelAudioAllowed();
       const stage = this._panelAnswerAudio;
       const rxRequested = Boolean(this._audioListening || (stage && !stage.rxDone));
       const listening = Boolean(this._audioListenSocket && this._audioListenSocket === this.liveSocket &&
         (this._wallRxConfirmed || this._audioRxMessage === "Звук включён"));
       const micOn = Boolean(this._audioStream && ["ready", "active"].includes(this._micState));
-      return {phase: this._callPhase, answer: current && this._audioAvailable && this._callPhase === "ringing" && !this._answerAttempted,
-        hangup: current && this._hangupAvailable, listen: current && active && this._audioAvailable,
+      return {phase: this._callPhase, answer: Boolean(this.eventId) && current && this._audioAvailable && this._callPhase === "ringing" && !this._answerAttempted,
+        hangup: Boolean(this.eventId) && current && this._hangupAvailable, listen: current && active && this._audioAvailable,
         mic: current && active && ((this._audioTx && this._micBinding !== null) || (stage && !stage.micDone) || this._micState === "pending"),
         listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: Boolean(this._micState === "pending" || (stage && !stage.micDone)),
         message: [this._answerMessage, this._hangupMessage,
@@ -459,7 +471,7 @@
       if (phase === "answering") this._answerMessage = "Подключение разговора…";
       if (phase === "in_call" || phase === "ending") this._answerMessage = "";
       if (phase === "error") this._answerMessage = "Ответ на вызов не подтверждён.";
-      if (this.wallPanel && ["ending", "idle", "error"].includes(phase)) this._stopAudio();
+      if (this.wallPanel && (this.eventId ? ["ending", "idle", "error"].includes(phase) : phase !== "idle")) this._stopAudio();
     }
 
     _requestHangup() {
@@ -551,7 +563,7 @@
 
     async _listenAudio() {
       const socket = this.liveSocket;
-      if (!this._audioAvailable || !this._audioCurrent(socket)) return;
+      if (!this._audioAvailable || !this._audioCurrent(socket) || (this.wallPanel && !this._panelAudioAllowed())) return;
       if (this._audioListening) {
         this._stopPlayback();
         return;
@@ -581,7 +593,8 @@
 
     async _toggleMic() {
       const socket = this.liveSocket;
-      if (!this._audioCurrent(socket) || !this._audioTx || this._micBinding === null) return;
+      if (!this._audioCurrent(socket) || !this._audioTx || this._micBinding === null ||
+          (this.wallPanel && !this._panelAudioAllowed())) return;
       if (this._audioStream) {
         const mute = this._micState !== "muted";
         this._micState = mute ? "muted" : "pending";
@@ -687,7 +700,7 @@
       // queue and pace the unsent frames instead. Native still owns RTP pacing.
       const panelCurrent = () => this._audioStream === stream &&
         this._micProcessor === processor && this._audioContext === context &&
-        context.state === "running" && this._callPhase === "in_call" &&
+        context.state === "running" && this._panelAudioAllowed() &&
         this._audioTx && this._micBinding === binding && binding !== null &&
         this._audioCurrent(socket) && ["ready", "active"].includes(this._micState);
       const schedule = () => {
@@ -791,10 +804,81 @@
       this._stats.audioWsRxFrames += 1;
       if (!this._audioListening || context?.state !== "running" ||
           this._audioListenSocket !== socket || !this._audioCurrent(socket)) return;
+      if (this.wallPanel) {
+        if (this._panelAudioAllowed()) this._queuePanelAudio(data, context, socket);
+        return;
+      }
       const now = context.currentTime;
       const next = this._audioPlayAt || 0;
       if (next - now > 0.08) return;
       const start = next < now ? now + 0.025 : next;
+      this._scheduleAudioFrame(data, context, socket, start);
+    }
+
+    _clearPanelAudioQueue() {
+      const state = this._panelRxState;
+      this._panelRxState = null;
+      if (!state) return;
+      if (state.timer !== null) clearTimeout(state.timer);
+      state.queue.length = 0;
+    }
+
+    _queuePanelAudio(data, context, socket) {
+      let state = this._panelRxState;
+      if (!state || state.context !== context || state.socket !== socket) {
+        this._clearPanelAudioQueue();
+        state = this._panelRxState = {context, socket, queue: [], timer: null};
+      }
+      const queue = state.queue;
+      if (queue.length >= PANEL_RX_QUEUE_LIMIT) {
+        queue.shift();
+        this._stats.panelRxDropped += 1;
+      }
+      queue.push({data, arrivedAt: performance.now()});
+      this._stats.panelRxQueueMax = Math.max(this._stats.panelRxQueueMax, queue.length);
+      this._drainPanelAudio(state);
+    }
+
+    _drainPanelAudio(state) {
+      if (this._panelRxState !== state) return;
+      if (state.timer !== null) clearTimeout(state.timer);
+      state.timer = null;
+      const {context, socket, queue} = state;
+      if (this._audioContext !== context || this._audioListenSocket !== socket ||
+          context.state !== "running" || !this._audioListening ||
+          !this._audioCurrent(socket) || !this._panelAudioAllowed()) {
+        this._stopPlayback();
+        return;
+      }
+      const now = context.currentTime;
+      const clock = performance.now();
+      let next = this._audioPlayAt || 0;
+      if (next <= now) {
+        if (next > 0 && queue.length) this._stats.panelRxUnderruns += 1;
+        next = now + PANEL_RX_START_SECONDS;
+      }
+      // Schedule on the audio clock, not the WebView event loop. A bounded
+      // FIFO survives callback bursts while scheduled audio keeps playing.
+      // Keep at most a short lead and drop stale input rather than catch up.
+      while (queue.length) {
+        const age = clock - queue[0].arrivedAt;
+        if (age >= PANEL_RX_MAX_AGE_MS || age + (next - now) * 1000 > PANEL_RX_MAX_DELAY_MS) {
+          queue.shift();
+          this._stats.panelRxDropped += 1;
+          continue;
+        }
+        if (next - now > PANEL_RX_LEAD_SECONDS + 1e-6) break;
+        if (!this._scheduleAudioFrame(queue.shift().data, context, socket, next)) return;
+        this._stats.panelRxScheduled += 1;
+        next = this._audioPlayAt;
+      }
+      if (queue.length) {
+        state.timer = setTimeout(() => this._drainPanelAudio(state),
+          Math.max(5, (next - now - PANEL_RX_LEAD_SECONDS) * 1000));
+      }
+    }
+
+    _scheduleAudioFrame(data, context, socket, start) {
       try {
         const pcm = new DataView(data, 1);
         const buffer = context.createBuffer(1, AUDIO_SAMPLES, AUDIO_RATE);
@@ -815,13 +899,16 @@
         };
         source.start(start);
         this._audioPlayAt = start + buffer.duration;
+        return true;
       } catch (_) {
         this._stopPlayback("Ошибка воспроизведения звука.");
+        return false;
       }
     }
 
     _stopPlayback(message = "") {
       ++this._playbackRequest;
+      this._clearPanelAudioQueue();
       if (this._audioListenSocket) {
         this._audioCommand("unlisten", this._audioListenSocket);
         this._audioListenSocket = null;
@@ -1078,6 +1165,7 @@
         panelMicCallbacks: 0, panelMicSamples: 0, panelMicBlockMax: 0,
         panelMicSampleRate: 0, panelMicMaxGapMs: 0, panelMicLateCallbacks: 0,
         panelMicFramesMade: 0, panelMicDropped: 0, panelMicBackpressure: 0, panelMicQueueMax: 0,
+        panelRxScheduled: 0, panelRxDropped: 0, panelRxQueueMax: 0, panelRxUnderruns: 0,
         unsupported: false,
         error: null,
       };
@@ -1824,6 +1912,7 @@
         ...(this.wallPanel ? [
           `P139_PANEL_MIC_CAPTURE=${s.panelMicSampleRate},${s.panelMicCallbacks},${s.panelMicSamples},${s.panelMicBlockMax},${Math.round(s.panelMicMaxGapMs)}`,
           `P139_PANEL_MIC_QUEUE=${s.panelMicFramesMade},${s.panelMicDropped},${s.panelMicBackpressure},${s.panelMicQueueMax},${s.panelMicLateCallbacks}`,
+          `P139_PANEL_RX_QUEUE=${s.panelRxScheduled},${s.panelRxDropped},${s.panelRxQueueMax},${s.panelRxUnderruns}`,
         ] : []),
       ];
     }

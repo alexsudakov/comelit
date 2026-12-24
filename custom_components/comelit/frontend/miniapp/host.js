@@ -1756,6 +1756,10 @@
   }
 
   const panelMode = document.documentElement.dataset.host === "panel";
+  if (panelMode) {
+    const version = document.currentScript?.src.match(/\/frontend\/([0-9][0-9A-Za-z.\-]*)\/miniapp\/host\.js(?:$|[?#])/);
+    if (version) console.info(`COMELIT_PANEL_FRONTEND=${version[1]}`);
+  }
   const panelPair = document.getElementById("panelPair");
   const panelExit = document.getElementById("panelExit");
   const panelMute = document.getElementById("panelMute");
@@ -1942,6 +1946,7 @@
       comelitMiniApp: true,
       comelitPanel: panelMode,
       comelitWallPanelUI: panelMode,
+      comelitWallLayout: panelMode ? active => document.documentElement.classList.toggle("wall-call-active", active) : undefined,
       comelitPanelHome: panelMode ? closePanel : undefined,
       comelitPanelMute: panelMode ? mutePanelRing : undefined,
       comelitPanelMuteState: panelMode ? () => ({
@@ -2015,9 +2020,6 @@
       hass.comelitStateFresh = true;
       if (panelMode) {
         const call = panelCall();
-        document.documentElement.classList.toggle("wall-call-active", Boolean(call?.attributes?.event_id &&
-          (["ringing", "answering", "in_call", "ending"].includes(call.state) ||
-           (call.state === "error" && call.attributes.media_attached === true))));
         const eventId = call?.attributes?.event_id || "";
         panelMute.hidden = call?.state !== "ringing";
         if (panelMute.hidden || panelMute.dataset.event !== eventId) {
