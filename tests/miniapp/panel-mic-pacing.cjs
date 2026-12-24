@@ -251,7 +251,12 @@ async function verifyPanelWorklet() {
     test.track.addEventListener = () => {};
     test.context.resume = async () => {};
     test.browser.AudioContext = class {};
-    test.browser.navigator = {mediaDevices: {getUserMedia: async () => test.stream}};
+    test.browser.navigator = {mediaDevices: {getUserMedia: async options => {
+      assert.equal(JSON.stringify(options), JSON.stringify({audio: {
+        echoCancellation: false, noiseSuppression: false, autoGainControl: false
+      }}));
+      return test.stream;
+    }}};
     let resolve, entered;
     const preparing = new Promise(r => {entered = r;});
     const pending = new Promise(r => {resolve = r;});
@@ -287,14 +292,29 @@ async function verifyPanelWorklet() {
   const requests = [];
   test.browser.URL = URL;
   test.browser.location = {origin: "https://panel.example"};
-  test.document.querySelector = () => ({src: "https://panel.example/comelit/1.10.0b12/miniapp/webcodecs.js"});
+  test.document.querySelector = selector => {
+    assert.ok(selector.includes('script[src="miniapp/webcodecs.js"]'));
+    return {src: "https://panel.example/comelit/1.10.0b19/miniapp/webcodecs.js"};
+  };
   test.browser.AudioWorkletNode = class {constructor(context, name, options) {this.name = name; this.options = options;}};
   const context = {audioWorklet: {addModule: async url => requests.push(url)}};
   assert.equal((await test.viewer._preparePanelMicWorklet(context)).name, "comelit-panel-mic");
-  assert.deepEqual(requests, ["https://panel.example/comelit/1.10.0b12/miniapp/panel-mic-worklet.js"]);
-  context.audioWorklet.addModule = async () => {throw Error("unsupported");};
+  assert.deepEqual(requests, ["https://panel.example/comelit/1.10.0b19/miniapp/panel-mic-worklet.js"]);
+  const warnings = [];
+  test.browser.console = {...console, warn: message => warnings.push(message)};
+  context.audioWorklet.addModule = async () => {throw Error("old asset");};
   assert.equal(await test.viewer._preparePanelMicWorklet(context), null);
   assert.equal(await test.viewer._preparePanelMicWorklet({}), null);
+  test.document.querySelector = () => null;
+  assert.equal(await test.viewer._preparePanelMicWorklet(context), null);
+  test.document.querySelector = () => ({src: "https://external.example/miniapp/webcodecs.js"});
+  assert.equal(await test.viewer._preparePanelMicWorklet(context), null);
+  assert.deepEqual(warnings, [
+    "P139_PANEL_MIC_WORKLET_FALLBACK=module_or_node_failed",
+    "P139_PANEL_MIC_WORKLET_FALLBACK=unsupported",
+    "P139_PANEL_MIC_WORKLET_FALLBACK=script_missing",
+    "P139_PANEL_MIC_WORKLET_FALLBACK=origin_mismatch",
+  ]);
   console.log("PANEL_MIC_WORKLET=PASS credit=6, explicit ready, stale mute/rebind rejected, fallback");
 }
 
@@ -313,7 +333,10 @@ async function verifyPanelAnswerAndPreview() {
       this.readyState = "ended"; this.enabled = false;
     }, addEventListener() {}, getSettings() { return {sampleRate: 16000, channelCount: 1}; }};
     const stream = {getTracks: () => [track], getAudioTracks: () => [track]};
-    f.browser.navigator = {mediaDevices: {getUserMedia() {
+    f.browser.navigator = {mediaDevices: {getUserMedia(options) {
+      assert.equal(JSON.stringify(options), JSON.stringify({audio: {
+        echoCancellation: false, noiseSuppression: false, autoGainControl: false
+      }}));
       prompts++;
       return new Promise((ok, no) => {resolve = ok; reject = no;});
     }}};
