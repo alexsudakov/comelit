@@ -615,6 +615,8 @@
       let timer = null, nextSendAt = 0;
       let used = 0, sum = 0, count = 0, lastCallback = 0;
       let previousPlaybackTime = null, previousBlockSeconds = 0;
+      let previousRaw = null, previousPcm = null;
+      let pcmBoundary = false;
       const clearQueue = () => {
         if (timer !== null) clearTimeout(timer);
         timer = null;
@@ -629,6 +631,8 @@
         }
         used = 0; sum = 0; count = 0; lastCallback = 0;
         previousPlaybackTime = null; previousBlockSeconds = 0;
+        previousRaw = previousPcm = null;
+        pcmBoundary = false;
       };
       const reset = () => {
         resetCapture();
@@ -747,6 +751,23 @@
               Math.abs(clockGap) > 180) resetCapture(true);
           previousPlaybackTime = event.playbackTime;
           previousBlockSeconds = samples.length / context.sampleRate;
+          // Adjacent-sample jump power across vs within the hardware callback
+          // boundary. No sampled values survive outside this capture closure.
+          if (samples.length) {
+            if (previousRaw !== null && Number.isFinite(samples[0])) {
+              const delta = samples[0] - previousRaw;
+              stats.panelMicRawBoundaryN += 1;
+              stats.panelMicRawBoundarySq += delta * delta;
+            }
+            for (let i = 1; i < samples.length; i += 8) {
+              const delta = samples[i] - samples[i - 1];
+              if (!Number.isFinite(delta)) continue;
+              stats.panelMicRawInteriorN += 1;
+              stats.panelMicRawInteriorSq += delta * delta;
+            }
+            previousRaw = Number.isFinite(samples[samples.length - 1]) ? samples[samples.length - 1] : null;
+            pcmBoundary = true;
+          }
         } else {
           if (lagMs > 60) { reset(); return; }
           if (lastCallback && now - lastCallback > 60) reset();
@@ -759,6 +780,21 @@
           used += weight;
           if (used < ratio) continue;
           const averaged = Math.max(-1, Math.min(1, sum / ratio));
+          if (panel && Number.isFinite(averaged)) {
+            const stats = this._stats;
+            if (previousPcm !== null) {
+              const delta = averaged - previousPcm;
+              if (pcmBoundary) {
+                stats.panelMicPcmBoundaryN += 1;
+                stats.panelMicPcmBoundarySq += delta * delta;
+              } else if (count % 8 === 0) {
+                stats.panelMicPcmInteriorN += 1;
+                stats.panelMicPcmInteriorSq += delta * delta;
+              }
+            }
+            previousPcm = averaged;
+            pcmBoundary = false;
+          }
           if (panel && count % 8 === 0 && Number.isFinite(averaged)) {
             const magnitude = Math.abs(averaged);
             this._stats.panelMicPcmN += 1;
@@ -1167,6 +1203,8 @@
         panelMicCleared: 0, panelMicPartialDiscarded: 0, panelMicCaptureResets: 0, panelMicClockGapMaxMs: 0,
         panelMicSettings: "-1,-1,-1,0,0", panelMicLevelN: 0, panelMicLevelSq: 0, panelMicPeak: 0,
         panelMicClipped: 0, panelMicQuiet: 0, panelMicPcmN: 0, panelMicPcmSq: 0, panelMicPcmPeak: 0,
+        panelMicRawBoundaryN: 0, panelMicRawBoundarySq: 0, panelMicRawInteriorN: 0, panelMicRawInteriorSq: 0,
+        panelMicPcmBoundaryN: 0, panelMicPcmBoundarySq: 0, panelMicPcmInteriorN: 0, panelMicPcmInteriorSq: 0,
         panelRxScheduled: 0, panelRxDropped: 0, panelRxQueueMax: 0, panelRxUnderruns: 0,
         panelRxMaxGapMs: 0, panelRxLongGaps: 0,
         unsupported: false,
@@ -1918,6 +1956,7 @@
           `P139_PANEL_MIC_RESET=${s.panelMicCleared},${s.panelMicPartialDiscarded},${s.panelMicCaptureResets},${Math.round(s.panelMicClockGapMaxMs)}`,
           `P139_PANEL_MIC_SETTINGS=${s.panelMicSettings}`,
           `P139_PANEL_MIC_SIGNAL=${s.panelMicLevelN},${Math.round(10000 * Math.sqrt(s.panelMicLevelSq / Math.max(1, s.panelMicLevelN)))},${Math.round(10000 * s.panelMicPeak)},${s.panelMicClipped},${s.panelMicQuiet},${s.panelMicPcmN},${Math.round(10000 * Math.sqrt(s.panelMicPcmSq / Math.max(1, s.panelMicPcmN)))},${Math.round(10000 * s.panelMicPcmPeak)}`,
+          `P139_PANEL_MIC_BOUNDARY=${s.panelMicRawBoundaryN},${Math.round(10000 * Math.sqrt(s.panelMicRawBoundarySq / Math.max(1, s.panelMicRawBoundaryN)))},${s.panelMicRawInteriorN},${Math.round(10000 * Math.sqrt(s.panelMicRawInteriorSq / Math.max(1, s.panelMicRawInteriorN)))},${s.panelMicPcmBoundaryN},${Math.round(10000 * Math.sqrt(s.panelMicPcmBoundarySq / Math.max(1, s.panelMicPcmBoundaryN)))},${s.panelMicPcmInteriorN},${Math.round(10000 * Math.sqrt(s.panelMicPcmInteriorSq / Math.max(1, s.panelMicPcmInteriorN)))}`,
           `P139_PANEL_RX_QUEUE=${s.panelRxScheduled},${s.panelRxDropped},${s.panelRxQueueMax},${s.panelRxUnderruns}`,
           `P139_PANEL_RX_TIMING=${Math.round(s.panelRxMaxGapMs)},${s.panelRxLongGaps}`,
         ] : []),
