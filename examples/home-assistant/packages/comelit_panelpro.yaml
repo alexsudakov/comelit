@@ -48,15 +48,45 @@ automation:
       - trigger: event
         event_type: comelit_panel_mute
         id: mute
+      - trigger: event
+        event_type: comelit_panel_home
+        id: home
     actions:
       - variables:
           panel_page: !secret comelit_panel_page
           event_id: >-
             {{ trigger.event.data.get('event_id', '') if trigger.id in ['ring', 'mute']
-               else (trigger.from_state.attributes.get('event_id') if trigger.from_state else '') }}
+               else ('manual-home' if trigger.id == 'home'
+                     else (trigger.from_state.attributes.get('event_id') if trigger.from_state else '')) }}
       - condition: template
         value_template: "{{ event_id is string and event_id | length in range(1, 65) }}"
       - choose:
+          - conditions:
+              - condition: trigger
+                id: home
+              - condition: template
+                value_template: >-
+                  {{ is_state('sensor.comelit_call_state', 'idle')
+                     and state_attr('sensor.comelit_call_state', 'event_id') == none
+                     and trigger.event.data.get('idle_since') == states.sensor.comelit_call_state.last_changed.isoformat()
+                     and 0 <= as_timestamp(now()) - as_timestamp(trigger.event.time_fired) < 8 }}
+            sequence:
+              - action: rest_command.comelit_panel_inspect
+                response_variable: manual_device
+                continue_on_error: true
+              - condition: template
+                value_template: >-
+                  {% set content = (manual_device | default({})).get('content') %}
+                  {% set body = content | from_json({}) if content is string else content %}
+                  {% set page = body.get('currentPage') if body is mapping else none %}
+                  {{ (manual_device | default({})).get('status') == 200
+                     and page is string and (page == panel_page or page.startswith(panel_page ~ '&'))
+                     and is_state('sensor.comelit_call_state', 'idle')
+                     and state_attr('sensor.comelit_call_state', 'event_id') == none
+                     and trigger.event.data.get('idle_since') == states.sensor.comelit_call_state.last_changed.isoformat()
+                     and 0 <= as_timestamp(now()) - as_timestamp(trigger.event.time_fired) < 8 }}
+              - action: rest_command.comelit_panel_home
+                continue_on_error: true
           - conditions:
               - condition: trigger
                 id: ring

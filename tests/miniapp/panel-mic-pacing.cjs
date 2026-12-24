@@ -35,7 +35,19 @@ function fixture() {
   const socket = {readyState: 1, bufferedAmount: 0, congested: false, send(frame) {
     if (typeof frame === "string") { commands.push(JSON.parse(frame)); return; }
     assert.equal(this.bufferedAmount, 0, "Never append to an already buffered WebSocket");
-    frames.push({time: now, bytes: Uint8Array.from(frame)});
+    assert.equal(frame[0], 0xa2);
+    assert.equal((frame.byteLength - 5) % 322, 0);
+    assert.ok(frame.byteLength <= 5 + 8 * 322);
+    const header = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+    assert.equal(header.getUint32(1), viewer._micBinding);
+    for (let pos = 5; pos < frame.byteLength; pos += 322) {
+      const remaining = header.getUint16(pos);
+      assert.ok(remaining > 0 && remaining <= 180);
+      const pcm = new Uint8Array(321);
+      pcm[0] = 0xa1;
+      pcm.set(frame.subarray(pos + 2, pos + 322), 1);
+      frames.push({time: now, bytes: pcm});
+    }
     this.bufferedAmount += frame.byteLength;
     setTimeout(() => { if (!this.congested) this.bufferedAmount = 0; }, 1);
   }};
@@ -77,8 +89,7 @@ async function verifyPanelMicPacing() {
   assert.equal(f.viewer._stats.panelMicFramesMade, expected);
   assert.equal(f.viewer._stats.panelMicDropped, 0);
   assert.ok(f.viewer._stats.panelMicQueueMax <= 8);
-  assert.ok(f.frames.every((frame, i) => frame.bytes.length === 321 && frame.bytes[0] === 0xa1 &&
-    (i === 0 || frame.time - f.frames[i - 1].time >= 14.99)), "No catch-up burst, correct 20 ms PCM frames");
+  assert.ok(f.frames.every(frame => frame.bytes.length === 321 && frame.bytes[0] === 0xa1), "Correct 20ms PCM frames");
   const values = f.frames.map(frame => new DataView(frame.bytes.buffer).getInt16(1, true));
   assert.ok(values.every((v, i) => i === 0 || v >= values[i - 1]), "FIFO order and independent packet copies");
   assert.ok(new Set(values).size >= 10, "Samples are not overwritten or duplicated");
@@ -117,19 +128,16 @@ async function verifyPanelMicPacing() {
   assert.equal(gap.viewer._stats.panelMicCaptureResets, 1);
   assert.equal(gap.viewer._stats.panelMicCleared, 0);
   assert.ok(gap.viewer._stats.panelMicPartialDiscarded > 0);
-  // When a callback arrives before the overdue timer, service one deadline
-  // once and resume normal pacing without a same-tick burst.
+  // Multiple 133ms main-thread stalls must not reduce the long-term rate.
   const overdue = fixture();
-  overdue.callback(4096);
-  overdue.advance(overdue.now());
-  overdue.jump(overdue.now() + 80);
-  overdue.socket.bufferedAmount = 0; // network drained independently of the stalled JS timer
-  overdue.callback(512);
-  assert.equal(overdue.frames.length, 2);
-  overdue.advance(overdue.now());
-  assert.equal(overdue.frames.length, 2);
-  overdue.advance(overdue.now() + 130);
-  assert.ok(overdue.frames.every((row, i, all) => i === 0 || row.time - all[i-1].time >= 14.99));
+  for (let i = 0; i < 10; i++) {
+    if (i) { overdue.jump(overdue.now() + 133); overdue.socket.bufferedAmount = 0; }
+    for (let j = 0; j < 11; j++) overdue.callback(512, 0.3);
+    overdue.advance(overdue.now() + 1);
+  }
+  overdue.advance(overdue.now() + 120);
+  assert.equal(overdue.frames.length, Math.floor(110 * 512 * 8000 / 44100 / 160));
+  assert.equal(overdue.viewer._stats.panelMicDropped, 0);
   // No resend of expired queued content on congestion recovery.
   const congested = fixture();
   congested.socket.bufferedAmount = 321;
