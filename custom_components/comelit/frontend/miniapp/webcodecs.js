@@ -776,7 +776,7 @@
             // mutate queued frames. Expiry accounts for callback lateness.
             queue.push({frame: packet.slice(), expires: now + PANEL_MIC_MAX_AGE_MS - lagMs});
             this._stats.panelMicQueueMax = Math.max(this._stats.panelMicQueueMax, queue.length);
-          } else if (socket.bufferedAmount === 0 && !send(packet)) return;
+          } else if (!(socket.bufferedAmount > 0) && !send(packet)) return;
         }
         if (panel) schedule();
       };
