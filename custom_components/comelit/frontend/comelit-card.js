@@ -1212,6 +1212,7 @@ class ComelitCard extends HTMLElement {
         font-size: 15px; font-weight: 600; min-width: 48px; min-height: 48px; padding: 6px; display: flex;
         flex-direction: column; align-items: center; justify-content: center; gap: 8px; cursor: pointer; text-align: center; }
       .wall-call button svg { width: 27px; height: 27px; flex: none; }
+      .wall-call button [data-wall-label], .wall-call button small { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
       .wall-call button[data-wall-home] { width: 50px; height: 48px; flex: none; }
       .wall-call button[data-answer] { background: #116b47; }
       .wall-call button[data-hangup] { background: #b6323d; }
@@ -1297,7 +1298,7 @@ class ComelitCard extends HTMLElement {
     set("listen", inCall, state.listen, state.listening ? "Звук вкл." : state.rxPending ? "Звук …" : "Звук выкл.", state.rxRequested ? "volume" : "volumeOff", Boolean(state.rxRequested));
     set("mic", inCall, state.mic, state.micOn ? "Микр. вкл." : state.micPending ? "Микр. …" : "Микр. выкл.", state.micOn ? "mic" : "micOff", Boolean(state.micOn || state.micPending));
     set("hangup", true, state.hangup, ringing ? "Отклонить" : "Завершить", "end");
-    set("mute-ring", ringing, !mute.disabled, mute.accepted ? "Звонок отключается" : "Откл. звонок", "bell");
+    set("mute-ring", ringing, !mute.disabled, mute.accepted ? "Запрос принят" : "Откл. звонок", "bell");
     const status = this.shadowRoot.querySelector("[data-wall-status]");
     if (status) status.textContent = !fresh ? "Связь недоступна" : [state.message, mute.message].filter(Boolean).join(" · ");
     const retry = this.shadowRoot.querySelector("[data-wall-retry]");

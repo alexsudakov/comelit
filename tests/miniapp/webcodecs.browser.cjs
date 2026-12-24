@@ -2154,7 +2154,7 @@ async function main() {
     await panelPage.waitForFunction(() => window.__panel.failMute === false && !document.getElementById("panelMute").disabled);
     assert.match(await panelCard.locator("[data-wall-status]").textContent(), /не подтверждена/);
     await wallMute.click();
-    await panelPage.getByRole("button", {name: "Звонок отключается"}).waitFor();
+    await panelPage.getByRole("button", {name: "Запрос принят"}).waitFor();
     assert.equal(await wallMute.isDisabled(), true);
     const setPanelCall = (state, attributes) => panelPage.evaluate(async ({state, attributes}) => {
       const {fixture, callId} = window.__panel;
