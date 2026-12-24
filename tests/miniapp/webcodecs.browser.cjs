@@ -1305,7 +1305,7 @@ async function main() {
         const mediaDescriptor = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
         const hiddenDescriptor = Object.getOwnPropertyDescriptor(document, "hidden");
         let track;
-        let requests = 0, played = 0, echoCancellation;
+        let requests = 0, played = 0, echoCancellation, captureOptions;
         const node = () => ({connect() {}, disconnect() {}});
         window.AudioContext = class {
           state = "suspended";
@@ -1327,6 +1327,7 @@ async function main() {
         };
         const devices = {async getUserMedia(options) {
           echoCancellation = options.audio.echoCancellation;
+          captureOptions = options;
           if (++requests === 1) throw new DOMException("Permission denied", "NotAllowedError");
           const current = new EventTarget();
           Object.assign(current, {readyState: "live", enabled: true, stopped: false,
@@ -1456,7 +1457,7 @@ async function main() {
           lateMessage({data: packet.buffer});
           return {initiallySilent, listenRequest, speakerOff, speakerOn, playbackError, scopedAudioCounters,
             frameCallbacks, beforeMute, played, muted, denied, missing,
-            echoCancellation, permissionRevoked, noAutoResume, noStaleClaim, stopped: track.stopped,
+            echoCancellation, captureOptions, permissionRevoked, noAutoResume, noStaleClaim, stopped: track.stopped,
             afterHide: frames(), videoOpen, socketClosed: socket.readyState === WebSocket.CLOSED};
         } finally {
           viewer.remove();
@@ -1476,7 +1477,7 @@ async function main() {
         initiallySilent: true, listenRequest: true, speakerOff: true, speakerOn: true,
         playbackError: true, scopedAudioCounters: true,
         frameCallbacks: expectedCallbacks, beforeMute: expectedFrames, played: 2, muted: true,
-        denied: "Звук включён · Микрофон недоступен.", echoCancellation: true,
+        denied: "Звук включён · Микрофон недоступен.", echoCancellation: true, captureOptions: {audio: {echoCancellation: true}},
         missing: "Звук включён · Микрофон недоступен.", permissionRevoked: true,
         noAutoResume: true, noStaleClaim: true,
         stopped: true, afterHide: expectedFrames, videoOpen: true, socketClosed: true,
@@ -2086,14 +2087,17 @@ async function main() {
       window.VideoDecoder = class {};
       window.EncodedVideoChunk = class {};
       Object.defineProperty(navigator, "mediaDevices", {value: {
-        getUserMedia() {
+        getUserMedia(options) {
+          (window.__panel.captureOptions ||= []).push(options);
           window.__panel.requests.push(["getUserMedia", null]);
           (window.__panel.gestures ||= []).push(["getUserMedia", navigator.userActivation.isActive]);
           return new Promise((resolve, reject) => {
             window.__panel.rejectMic = reject;
             window.__panel.resolveMic = () => {
               const track = {enabled: true, readyState: "live", muted: false, stopped: false,
-                stop() { this.stopped = true; this.readyState = "ended"; }, addEventListener() {}};
+                stop() { this.stopped = true; this.readyState = "ended"; }, addEventListener() {},
+                getSettings() { return {echoCancellation: true, noiseSuppression: false, autoGainControl: false,
+                  sampleRate: 16000, channelCount: 1}; }};
               (window.__panel.tracks ||= []).push(track);
               resolve({getTracks: () => [track], getAudioTracks: () => [track]});
             };
@@ -2259,6 +2263,8 @@ async function main() {
     assert.deepEqual(await audioCommands(), ["listen", "claim"]);
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].sent.find(x => x.action === "claim").binding), 4);
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.gestures), [["resume", true], ["resume", true], ["getUserMedia", true]]);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.captureOptions),
+      [{audio: {echoCancellation: true, noiseSuppression: false, autoGainControl: false}}]);
     await panelPage.evaluate(() => {
       window.__panel.sockets[1].emit({type: "audio", v: 1, tx: true, binding: 4, mic: "ready", rx: "ready", subscribed: true, call_phase: "in_call"});
       window.__panel.audio = window.__panel.viewer._audioContext;
@@ -2292,6 +2298,7 @@ async function main() {
       row.frame.length === 5 + 4 * 322 && row.frame[0] === 0xa2 && new DataView(row.frame.buffer).getUint32(1) === 4)), true);
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer._audioContext.sampleRate), 16000);
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer._stats.panelAudioContext), "16000,16000,0");
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer._stats.panelMicSettings), "1,0,0,16000,1");
     assert.equal(await hangup.textContent().then(x => x.trim()), "Отбой");
     // Independent toggles. Muting the microphone must not stop RX.
     await mic.click();
