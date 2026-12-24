@@ -6656,3 +6656,39 @@ def test_panel_decoder_seed_compatibility_rejects_mixed_intra_and_delta_slices()
     assert webcodecs_mod.compatible_decoder_seed(seed, recovery) == seed
     assert webcodecs_mod.compatible_decoder_seed(seed, recovery+start+b"\x41\xc0") is None
     assert webcodecs_mod.compatible_decoder_seed(seed, recovery.replace(b"\x68\xee", b"\x68\xef")) is None
+
+
+def test_panel_home_requires_paired_same_origin_idle_epoch():
+    async def scenario():
+        from datetime import datetime, timezone
+        controller, hass = _controller()
+        entry = _ConfigEntry(options={"panel_enabled": True, "miniapp_enabled": True,
+            "miniapp_bot_id": "12345678", "miniapp_allowed_user_ids": "424242"})
+        controller.set_entry(entry)
+        store = _PanelStore()
+        scope = controller.panel_scope
+        credential = await controller.panel.pair(store, scope, controller.panel.issue(scope))
+        verifier = await controller.panel.authenticate(store, scope, credential)
+        token, _ = controller.sessions.panel_session(verifier)
+        telegram, _ = controller.sessions.create(424242, 12345678)
+        events = []
+        hass.bus.async_fire = lambda kind, data: events.append((kind, data))
+        idle = FakeState('idle', {})
+        idle.last_changed = datetime.now(timezone.utc)
+        hass.states._values['sensor.comelit_call_state'] = idle
+        view = views_mod.MiniAppPanelHomeView(controller)
+        for request in [_FakeRequest({}, token=telegram), _FakeRequest({}, token=token, marker=False)]:
+            with pytest.raises(views_mod.web.HTTPForbidden):
+                await view.post(request)
+        with pytest.raises(views_mod.web.HTTPBadRequest):
+            await view.post(_FakeRequest({'package': 'arbitrary'}, token=token))
+        assert (await view.post(_FakeRequest({}, token=token))).data == {'accepted': True}
+        assert events == [('comelit_panel_home', {'idle_since': idle.last_changed.isoformat()})]
+        hass.states._values['sensor.comelit_call_state'] = FakeState('ringing', {'event_id': 'new'})
+        with pytest.raises(views_mod.web.HTTPConflict):
+            await view.post(_FakeRequest({}, token=token))
+        entry.options = {**entry.options, 'panel_generation': 1}
+        with pytest.raises(views_mod.web.HTTPForbidden):
+            await view.post(_FakeRequest({}, token=token))
+        assert len(events) == 1 and not hass.services.calls
+    asyncio.run(scenario())

@@ -19,7 +19,7 @@
   const AUDIO_V1 = 0xa1;
   const AUDIO_RATE = 8000;
   const AUDIO_SAMPLES = 160;
-  const PANEL_MIC_PERIOD_MS = 20;
+  const PANEL_MIC_PERIOD_MS = 10;
   const PANEL_MIC_QUEUE_LIMIT = 8;
   const PANEL_MIC_MAX_AGE_MS = 180;
   const PANEL_RX_QUEUE_LIMIT = 8;
@@ -687,10 +687,10 @@
       this._resetMicFrame = reset;
       this._micSource = source;
       this._micProcessor = processor;
-      const send = (frame) => {
+      const send = (frame, frames = 1) => {
         try {
           socket.send(frame);
-          this._stats.audioMicWsFrames += 1;
+          this._stats.audioMicWsFrames += frames;
         } catch (_) {
           this._stopMic("Связь с микрофоном потеряна.");
           return false;
@@ -721,16 +721,28 @@
         if (!panelCurrent()) { reset(); return; }
         const now = performance.now();
         if (now < nextSendAt) { schedule(); return; }
-        while (queue.length && queue[0].expires <= now) {
-          queue.shift();
-          this._stats.panelMicDropped += 1;
+        for (let i = queue.length - 1; i >= 0; i--) {
+          if (queue[i].expires <= now) {
+            queue.splice(i, 1);
+            this._stats.panelMicDropped += 1;
+          }
         }
         if (!queue.length) return;
-        // Never catch up by emitting a burst after event-loop delay. Small
-        // phase correction prevents cumulative timer jitter at steady 50 Hz.
-        nextSendAt = Math.max(now + 15, (nextSendAt || now) + PANEL_MIC_PERIOD_MS);
+        // A single bounded message transports the fresh contiguous frames.
+        // HA owns 20ms pacing; no burst is passed to the native FIFO.
+        nextSendAt = now + PANEL_MIC_PERIOD_MS;
         if (socket.bufferedAmount === 0) {
-          if (!send(queue.shift().frame)) return;
+          const count = queue.length;
+          const batch = new Uint8Array(5 + count * 322);
+          const header = new DataView(batch.buffer);
+          batch[0] = 0xa2;
+          header.setUint32(1, binding);
+          for (let i = 0; i < count; i++) {
+            const item = queue.shift();
+            header.setUint16(5 + i * 322, Math.max(1, Math.min(180, Math.floor(item.expires - now))));
+            batch.set(item.frame.subarray(1), 7 + i * 322);
+          }
+          if (!send(batch, count)) return;
         } else {
           this._stats.panelMicBackpressure += 1;
         }
@@ -805,8 +817,7 @@
           } else if (!(socket.bufferedAmount > 0) && !send(packet)) return;
         }
         if (panel) {
-          // A capture callback can run before an overdue timer when the main
-          // thread wakes. Service the same deadline once, never a burst.
+          // Service an overdue transport deadline once. HA paces decoded frames.
           if (queue.length && timer !== null && nextSendAt > 0 && performance.now() >= nextSendAt) {
             clearTimeout(timer);
             timer = null;

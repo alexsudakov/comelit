@@ -2011,6 +2011,14 @@ async function main() {
           if (window.__panel.revoked) return forbidden;
           return ok({});
         }
+        if (url.endsWith("/panel/home")) {
+          if (window.__panel.raceHome) {
+            window.__panel.fixture.states[callId] = {state: "ringing", attributes: window.__panel.raceHome};
+            window.__panel.raceHome = null;
+            return {ok: false, status: 409, json: async () => ({})};
+          }
+          return ok({accepted: true});
+        }
         if (url.endsWith("/panel/mute")) {
           if (window.__panel.failMute) {
             window.__panel.failMute = false;
@@ -2122,13 +2130,12 @@ async function main() {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     await panelCard.waitFor({state: "detached"});
-    assert.deepEqual(await panelPage.evaluate(() => window.__panel.homeIntents), [
-      "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end",
-    ]);
+    await panelPage.waitForFunction(() => document.getElementById("startupStatus").textContent.includes("Запрос возврата отправлен"));
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.homeIntents), []);
     assert.match(await panelPage.locator("#startupStatus").textContent(), /HomeHabit/);
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
       ([endpoint]) => endpoint !== "state")), [
-      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null],
+      ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null], ["panel/home", "{}"],
     ]);
 
     // The local Android intent is not available in desktop Chromium.
@@ -2167,7 +2174,7 @@ async function main() {
     });
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 1,
       "automatic attached view is opened once for the current ring");
-    assert.equal(await panelPage.evaluate(() => window.__panel.homeIntents.length), 1);
+    assert.equal(await panelPage.evaluate(() => window.__panel.homeIntents.length), 0);
     for (const [width, height] of panelViewports) {
       await panelPage.setViewportSize({width, height});
       await checkLayout(panelPage, `automatic ringing connecting ${width}×${height}`, true);
@@ -2271,9 +2278,9 @@ async function main() {
         getChannelData: () => new Float32Array(4096).fill(0.25),
       }});
     });
-    await panelPage.waitForFunction(() => window.__panel.sockets[1].binary?.length === 4);
-    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].binary.every((row, i, all) =>
-      row.frame.length === 321 && row.frame[0] === 0xa1 && (i === 0 || row.at - all[i-1].at >= 13))), true);
+    await panelPage.waitForFunction(() => window.__panel.sockets[1].binary?.length === 1);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].binary.every(row =>
+      row.frame.length === 5 + 4 * 322 && row.frame[0] === 0xa2 && new DataView(row.frame.buffer).getUint32(1) === 4)), true);
     assert.equal(await hangup.textContent().then(x => x.trim()), "Отбой");
     // Independent toggles. Muting the microphone must not stop RX.
     await mic.click();
@@ -2411,7 +2418,7 @@ async function main() {
       ctx.currentTime = 4096 / 44100;
       viewer._micProcessor.onaudioprocess({playbackTime: ctx.currentTime, inputBuffer: {getChannelData: () => new Float32Array(4096).fill(0.25)}});
     });
-    await panelPage.waitForFunction(() => window.__panel.sockets[8].binary?.length === 4);
+    await panelPage.waitForFunction(() => window.__panel.sockets[8].binary?.length === 1);
     await listen.click();
     await panelPage.waitForFunction(() => window.__panel.sockets[8].sent.some(x => x.action === "listen"));
     await panelPage.evaluate(() => {
@@ -2498,6 +2505,16 @@ async function main() {
     await panelDoor.click();
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.doorNonces),
       ["fixture-nonce", "fixture-next-nonce", "repaired-nonce"]);
+
+    // Ring beginning between idle Home click and the backend admission must
+    // restore the visible viewer without relying on Fully focus/visibility.
+    await panelPage.evaluate(call => {window.__panel.raceHome = call;}, {...attachedCall, event_id: "home-race"});
+    await panelCard.locator("[data-wall-home]").click();
+    await panelCard.waitFor();
+    await openPanelViewer(12);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[12].sent.some(x => ["answer", "audio"].includes(x.type))), false);
+    assert.equal(await panelPage.evaluate(() => window.__panel.homeIntents.length), 0);
+    await setPanelCall("idle", {media_attached: false});
 
     // Measure the shared HA Card at its real container width on a short, wide viewport.
     await panelPage.setViewportSize({width: 1024, height: 480});

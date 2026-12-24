@@ -39,6 +39,7 @@ from .diagnostics import (
 )
 from .go2rtc import MiniAppGo2RTCError
 from .session import MiniAppSession, MiniAppSessionError
+from .panel_audio import PANEL_AUDIO_MSG_LIMIT, PanelAudioPacer, parse_panel_audio
 from . import webcodecs as webcodecs_mod
 
 
@@ -353,6 +354,27 @@ class MiniAppPanelMuteView(_MiniAppView):
         ):
             raise web.HTTPConflict
         self.controller.hass.bus.async_fire("comelit_panel_mute", {"event_id": event_id})
+        return _json_response({"accepted": True})
+
+
+class MiniAppPanelHomeView(_MiniAppView):
+    url = "/api/comelit/miniapp/panel/home"
+    name = "api:comelit:miniapp:panel_home"
+
+    async def post(self, request: web.Request) -> web.Response:
+        self._require_miniapp_marker(request)
+        payload = await _read_auth_body(request)
+        _, session = self._require_session(request)
+        if session.panel_verifier is None:
+            raise web.HTTPForbidden
+        if payload != {}:
+            raise web.HTTPBadRequest
+        state = self.controller.hass.states.get(CALL_STATE_ENTITY_ID)
+        if state is None or state.state != "idle" or state.attributes.get("event_id") is not None:
+            raise web.HTTPConflict
+        self.controller.hass.bus.async_fire("comelit_panel_home", {
+            "idle_since": state.last_changed.isoformat(),
+        })
         return _json_response({"accepted": True})
 
 
@@ -952,7 +974,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         websocket = web.WebSocketResponse(
             heartbeat=20,
             # The incoming limit leaves room for a tagged 321-byte PCM frame.
-            max_msg_size=512,
+            max_msg_size=PANEL_AUDIO_MSG_LIMIT + 1 if panel_session is not None else 512,
         )
         await websocket.prepare(request)
         if panel_session is not None:
@@ -1014,6 +1036,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         audio_queued = False
         audio_status_pending = False
         audio_ws_rx_frames = 0
+        panel_pacer = None
 
         def authorize_action() -> None:
             if expires_at is not None:
@@ -1040,6 +1063,22 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 return False
             return True
 
+        def panel_audio_current(binding: int) -> bool:
+            return (not audio_muted and audio_current()
+                    and audio_owner.audio_mic is websocket
+                    and audio_owner.audio_mic_enabled
+                    and audio_owner.audio_tx_revision == binding)
+
+        def panel_audio_send(pcm: bytes) -> bool:
+            if audio_owner.audio_frame(websocket, pcm):
+                return True
+            audio_owner.audio_release_mic(websocket)
+            audio_status_failed()
+            return False
+
+        if panel_session is not None:
+            panel_pacer = PanelAudioPacer(asyncio.get_running_loop(), panel_audio_current, panel_audio_send)
+
         def audio_notify(frame: bytes | None = None) -> None:
             nonlocal audio_latest, audio_queued, audio_status_pending
             if frame is not None:
@@ -1057,6 +1096,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             if audio_owner is not None and (audio_listening or audio_status in {"ready", "muted"}):
                 _LOGGER.info("Comelit audio scope=%s viewer=revoked reason=%s ws_rx_frames=%d",
                              audio_owner.audio_scope, cause, audio_ws_rx_frames)
+            if panel_pacer is not None:
+                panel_pacer.clear()
             audio_listening = False
             audio_listen_failed = False
             audio_muted = True
@@ -1069,6 +1110,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
 
         def audio_control(action: str, binding: object = None) -> None:
             nonlocal audio_listening, audio_listen_failed, audio_latest, audio_muted, audio_status
+            if panel_pacer is not None and action in {"claim", "mute", "unmute", "release", "off"}:
+                panel_pacer.clear()
             if action == "off":
                 audio_revoke()
                 audio_notify()
@@ -1258,6 +1301,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         break
                     if audio_owner is not None and message.type == WSMsgType.BINARY:
                         data = message.data
+                        if panel_pacer is not None and data[:1] == b"\xa2":
+                            batch = parse_panel_audio(data)
+                            if batch is not None:
+                                panel_pacer.add(*batch)
+                            continue
                         if len(data) != 1 + _AUDIO_PCM_BYTES or data[:1] != _AUDIO_V1:
                             continue
                         if not audio_muted and audio_current():
@@ -2018,6 +2066,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             if exit_pending:
                 _LOGGER.info("Comelit call_exit dropped_before_dispatch=%s", exit_pending)
             audio_revoke(detach=True, cause="viewer_teardown")
+            if panel_pacer is not None and audio_owner is not None:
+                _LOGGER.info("Comelit audio scope=%s panel_tx_pacer=%d,%d,%d,%d,%d",
+                    audio_owner.audio_scope, panel_pacer.accepted, panel_pacer.sent,
+                    panel_pacer.expired, panel_pacer.overflow, panel_pacer.cleared)
             if audio_owner is not None:
                 _LOGGER.info("Comelit audio scope=%s viewer=closed ws_rx_frames=%d ipc_rx_frames=%d",
                              audio_owner.audio_scope, audio_ws_rx_frames, audio_owner.audio_ipc_rx_frames)
@@ -2360,6 +2412,7 @@ def async_register_miniapp_views(
     hass.http.register_view(MiniAppSessionView(controller))
     hass.http.register_view(MiniAppPanelSessionView(controller))
     hass.http.register_view(MiniAppPanelMuteView(controller))
+    hass.http.register_view(MiniAppPanelHomeView(controller))
     hass.http.register_view(MiniAppBootstrapView(controller))
     hass.http.register_view(MiniAppStateView(controller))
     hass.http.register_view(MiniAppDoorView(controller))

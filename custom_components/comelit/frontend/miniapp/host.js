@@ -1841,7 +1841,31 @@
         if (event.persisted) restore();
       });
     },
-    close() {
+    async close() {
+      // A paired idle panel can ask HA to use its existing local Fully REST
+      // return automation. Keep Android navigation only as failure fallback.
+      const generation = panelGeneration;
+      try {
+        const result = await postSession("panel/home", {});
+        if (generation !== panelGeneration || !exitAttempted) return;
+        if (result?.accepted === true) {
+          startupStatus.textContent = "Запрос возврата отправлен в HomeHabit. Если экран не сменился, используйте Android «Назад» или «Домой».";
+          // If the queued HA action is rejected by a newer Ring (or Fully
+          // fails to leave the foreground), resume the visible viewer rather
+          // than wait indefinitely for a focus event that may never fire.
+          setTimeout(() => {
+            if (generation === panelGeneration && exitAttempted && !document.hidden && !panelStarted) startPanel();
+          }, STATE_READ_TIMEOUT_MS);
+          return;
+        }
+      } catch (error) {
+        // Do not let a delayed idle-exit request hide a new incoming Ring.
+        if (generation !== panelGeneration || !exitAttempted) return;
+        if (error?.status === 409) {
+          if (!document.hidden) startPanel();
+          return;
+        }
+      }
       // Fully handles the Android intent locally. The exit text remains
       // available if this WebView requires the Android Back/Home gesture.
       const url = "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end";
