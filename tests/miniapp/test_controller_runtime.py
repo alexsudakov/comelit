@@ -6580,6 +6580,7 @@ def test_panel_viewer_revocation_cancels_only_its_request():
     (True, True, "recovery", True), (True, True, "idr", False),
     (True, False, "recovery", False), (False, True, "recovery", False),
     (True, True, "mismatch", False), (True, True, "missing", False),
+    (True, True, "distinct_pps", True),
 ])
 def test_attached_panel_decoder_seed_is_scoped_and_first_live_frame_unchanged(
     monkeypatch, panel, optin, start_kind, expected,
@@ -6590,9 +6591,13 @@ def test_attached_panel_decoder_seed_is_scoped_and_first_live_frame_unchanged(
     coordinator = _install_attached_ring_coordinator(hass)
     h264 = _h264_recovery_mod()
     start = b"\0\0\0\1"
-    params = start + b"\x67\x42\x80\x1e" + start + b"\x68\xee"
-    idr = params + start + b"\x65\x88"
+    params = start + b"\x67\x42\x80\x1e\x80" + start + b"\x68\xee"
+    idr = params + start + b"\x65\xb8"
     recovery = params + start + h264.build_recovery_point_sei_nal() + start + b"\x41\xb8"
+    if start_kind == "distinct_pps":
+        sps = start + bytes.fromhex("6742801e89954283f401")
+        idr = sps + start + bytes.fromhex("6853839dc8") + start + b"\x65\xb4"
+        recovery = sps + start + bytes.fromhex("687386dc80") + start + h264.build_recovery_point_sei_nal() + start + b"\x41\xb6"
     live = idr if start_kind == "idr" else recovery
     seed = None if start_kind == "missing" else idr
     if start_kind == "mismatch":
@@ -6645,8 +6650,8 @@ def test_attached_panel_decoder_seed_is_scoped_and_first_live_frame_unchanged(
 def test_panel_decoder_seed_compatibility_rejects_mixed_intra_and_delta_slices():
     h264 = _h264_recovery_mod()
     start = b"\0\0\0\1"
-    params = start+b"\x67\x42\x80\x1e"+start+b"\x68\xee"
-    seed = params+start+b"\x65\x88"
+    params = start+b"\x67\x42\x80\x1e\x80"+start+b"\x68\xee"
+    seed = params+start+b"\x65\xb8"
     recovery = params+start+h264.build_recovery_point_sei_nal()+start+b"\x41\xb8"
     assert webcodecs_mod.compatible_decoder_seed(seed, recovery) == seed
     assert webcodecs_mod.compatible_decoder_seed(seed, recovery+start+b"\x41\xc0") is None

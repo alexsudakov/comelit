@@ -1541,6 +1541,10 @@ async function main() {
         viewer.cameras = [{entityId: "camera.comelit_entrance", kind: "intercom_entrance"}];
         document.body.append(viewer);
         await viewer._start();
+        // A real WebSocket cannot deliver hello until it has opened. Wait for
+        // the mock's asynchronous open before exercising duplicate hello.
+        await new Promise(resolve => setTimeout(resolve, 20));
+        if (viewer._socket.readyState !== WebSocket.OPEN) throw new Error("mock not open");
         return viewer;
       }
       const hello = {type: "hello", protocol: 2, codec: "avc1.42801E",

@@ -280,6 +280,86 @@ def is_h264_intra_recovery_access_unit(nals: Sequence[bytes]) -> bool:
     return bool(vcl)
 
 
+def _seed_sps_id(nal: bytes) -> int | None:
+    if len(nal) < 5 or nal[0] & 0x9F != 7:
+        return None
+    try:
+        reader = _BitReader(_remove_emulation_prevention(nal[1:]))
+        reader.read_bits(24)  # profile, constraints, level
+        sid = reader.read_ue()
+        return sid if sid < 32 else None
+    except ValueError:
+        return None
+
+
+def _seed_pps_info(nal: bytes) -> tuple[int, int, int, int] | None:
+    if len(nal) < 2 or nal[0] & 0x9F != 8:
+        return None
+    try:
+        reader = _BitReader(_remove_emulation_prevention(nal[1:]))
+        pid, sid = reader.read_ue(), reader.read_ue()
+        entropy, bottom = reader.read_bit(), reader.read_bit()
+        # Do not qualify flexible macroblock ordering for this compatibility path.
+        if pid >= 256 or sid >= 32 or reader.read_ue() != 0:
+            return None
+        return pid, sid, entropy, bottom
+    except ValueError:
+        return None
+
+
+def _seed_slice_pps_id(nal: bytes) -> int | None:
+    try:
+        reader = _BitReader(_remove_emulation_prevention(nal[1:]))
+        reader.read_ue()  # first_mb_in_slice
+        reader.read_ue()  # slice_type
+        pid = reader.read_ue()
+        return pid if pid < 256 else None
+    except ValueError:
+        return None
+
+
+def h264_seed_parameter_binding(nals: Sequence[bytes]) -> tuple[bytes, bytes, int, int] | None:
+    """Require one in-band SPS/PPS pair and every slice bound to that PPS."""
+    sps, pps = set(), set()
+    vcl = []
+    for nal in nals:
+        if not nal or nal[0] & 0x80:
+            return None
+        kind = nal[0] & 0x1F
+        if kind in (7, 8):
+            if vcl:
+                return None
+            (sps if kind == 7 else pps).add(nal)
+        elif 1 <= kind <= 5:
+            vcl.append(nal)
+    if len(sps) != 1 or len(pps) != 1 or not vcl:
+        return None
+    sps_nal, pps_nal = next(iter(sps)), next(iter(pps))
+    sid, info = _seed_sps_id(sps_nal), _seed_pps_info(pps_nal)
+    if sid is None or info is None or info[1] != sid:
+        return None
+    if any(_seed_slice_pps_id(nal) != info[0] for nal in vcl):
+        return None
+    return sps_nal, pps_nal, sid, info[0]
+
+
+def compatible_h264_seed_parameters(seed_nals: Sequence[bytes], live_nals: Sequence[bytes]) -> bool:
+    """Allow a distinct PPS ID only for byte-identical SPS and valid slice links.
+
+    Comelit startup IDR uses PPS 1, its later recovery picture uses PPS 2.
+    The IDR keeps its original PPS; the live picture carries its own PPS.
+    Reusing an ID with different bytes is not an allowed transition.
+    """
+    seed = h264_seed_parameter_binding(seed_nals)
+    live = h264_seed_parameter_binding(live_nals)
+    if seed is None or live is None or seed[0] != live[0]:
+        return False
+    if seed[3] == live[3]:
+        return seed[1] == live[1]
+    seed_info, live_info = _seed_pps_info(seed[1]), _seed_pps_info(live[1])
+    return seed_info is not None and live_info is not None and seed_info[1:] == live_info[1:]
+
+
 def build_recovery_point_sei_nal() -> bytes:
     payload = _BitWriter()
     payload.write_ue(0)
@@ -524,13 +604,12 @@ def _decoder_seed_from_idr(
         header = _parse_slice_header(nal[1:])
         if header is None or header[1] not in (2, 7) or (header[0] == 0) != (i == 0):
             return None
-    sps = {nal for nal in nals if (nal[0] & 0x1F) == 7}
-    pps = {nal for nal in nals if (nal[0] & 0x1F) == 8}
-    if len(sps) != 1 or len(pps) != 1:
+    binding = h264_seed_parameter_binding(nals)
+    if binding is None:
         return None
     # Parameter sets followed by the true original IDR slices. Drop unrelated
     # non-VCL metadata; the encoded picture bytes themselves are unmodified.
-    params = (next(iter(sps)), next(iter(pps)))
+    params = (binding[0], binding[1])
     seed = b"".join(b"\x00\x00\x00\x01" + nal for nal in (*params, *vcl))
     return (seed, params) if len(seed) <= MAX_DECODER_SEED_BYTES else None
 
@@ -563,6 +642,32 @@ class _H264BootstrapCache:
         self._decoder_seed: tuple[bytes, tuple[bytes, bytes]] | None = None
         self._seed_ssrc: int | None = None
         self._seed_ineligible = not retain_decoder_seed
+        self._seed_sps: bytes | None = None
+        self._seed_pps_by_id: dict[int, bytes] = {}
+
+    def _observe_seed_parameters(self, nals: Sequence[bytes]) -> bool:
+        for nal in nals:
+            kind = nal[0] & 0x1F
+            if kind == 7:
+                if len(nal) > 4096 or _seed_sps_id(nal) is None:
+                    return False
+                if self._seed_sps is not None and self._seed_sps != nal:
+                    return False
+                self._seed_sps = nal
+            elif kind == 8:
+                info = _seed_pps_info(nal)
+                if len(nal) > 4096 or info is None or self._seed_sps is None:
+                    return False
+                if info[1] != _seed_sps_id(self._seed_sps):
+                    return False
+                known = self._seed_pps_by_id.get(info[0])
+                if known is not None and known != nal:
+                    return False
+                if known is None:
+                    if len(self._seed_pps_by_id) >= 4:
+                        return False
+                    self._seed_pps_by_id[info[0]] = nal
+        return True
 
     def decoder_seed(self) -> bytes | None:
         if self._seed_ineligible or self._decoder_seed is None:
@@ -686,13 +791,9 @@ class _H264BootstrapCache:
         if not self._seed_ineligible:
             if not usable and raw_nal_type == 24:
                 self._seed_ineligible = True
-            elif self._decoder_seed is not None and (7 in nal_types or 8 in nal_types):
+            elif 7 in nal_types or 8 in nal_types:
                 found = _depacketize_seed_packets((packet,))
-                params = self._decoder_seed[1]
-                if found is None or any(
-                    (nal[0] & 0x1F) in (7, 8) and nal != params[(nal[0] & 0x1F) - 7]
-                    for nal in found
-                ):
+                if found is None or not self._observe_seed_parameters(found):
                     self._seed_ineligible = True
             if (self._decoder_seed is None or reordered) and 6 in nal_types:
                 found = _depacketize_seed_packets((packet,))
