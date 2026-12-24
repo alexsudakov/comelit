@@ -23,7 +23,7 @@ function fixture() {
       const due = [...timers].filter(([, t]) => t.at <= target).sort((a,b) => a[1].at-b[1].at)[0];
       if (!due) { now = target; return; }
       timers.delete(due[0]);
-      now = due[1].at;
+      now = Math.max(now, due[1].at);
       due[1].fn();
     }
     throw new Error("Unbounded audio scheduling");
@@ -51,13 +51,13 @@ function fixture() {
   viewer._stats = viewer._newStats();
   viewer._startMicCapture(context, stream, socket);
   let playbackTime = 0;
-  const callback = (length = 4096, value = 0.1, lagMs = 0) => {
-    playbackTime += length / context.sampleRate;
+  const callback = (length = 4096, value = 0.1, lagMs = 0, clockJumpMs = 0) => {
+    playbackTime += length / context.sampleRate + clockJumpMs / 1000;
     context.currentTime = playbackTime + lagMs / 1000;
     viewer._micProcessor.onaudioprocess({playbackTime, inputBuffer: {getChannelData: () => new Float32Array(length).fill(value)}});
   };
   return {viewer, context, socket, stream, track, commands, frames, document, callback, advance,
-    now: () => now, setTimeout, clearTimeout: clearTimer, stall: target => {
+    now: () => now, setTimeout, clearTimeout: clearTimer, jump: target => {assert.ok(target >= now); now = target;}, stall: target => {
       assert.ok(target >= now); now = target;
       for (const [id, timer] of [...timers]) if (timer.at <= target && timers.delete(id)) timer.fn();
     }};
@@ -76,7 +76,7 @@ async function verifyPanelMicPacing() {
   assert.equal(f.frames.length, expected, "All complete frames survive the long callback cadence");
   assert.equal(f.viewer._stats.panelMicFramesMade, expected);
   assert.equal(f.viewer._stats.panelMicDropped, 0);
-  assert.ok(f.viewer._stats.panelMicQueueMax <= 6);
+  assert.ok(f.viewer._stats.panelMicQueueMax <= 8);
   assert.ok(f.frames.every((frame, i) => frame.bytes.length === 321 && frame.bytes[0] === 0xa1 &&
     (i === 0 || frame.time - f.frames[i - 1].time >= 14.99)), "No catch-up burst, correct 20 ms PCM frames");
   const values = f.frames.map(frame => new DataView(frame.bytes.buffer).getInt16(1, true));
@@ -92,6 +92,44 @@ async function verifyPanelMicPacing() {
   batched.advance(batched.now() + 120);
   assert.equal(batched.frames.length, 4);
   assert.equal(batched.viewer._stats.panelMicLateCallbacks, 0);
+  // Real PanelPRO yields 512-sample callbacks and gaps up to 131ms. Deliver
+  // ten contiguous blocks per burst plus jitter in the reported audio clock.
+  const legacy = fixture();
+  for (let i = 0; i < 10; i++) {
+    legacy.advance(100 + i * 5120 / 44100 * 1000);
+    for (let j = 0; j < 10; j++) legacy.callback(512, 0.25, 0, j === 0 && i > 0 ? 90 : 0);
+  }
+  legacy.advance(legacy.now() + 180);
+  const legacyExpected = Math.floor(100 * 512 * 8000 / 44100 / 160);
+  assert.equal(legacy.frames.length, legacyExpected);
+  assert.equal(legacy.viewer._stats.panelMicFramesMade, legacyExpected);
+  assert.equal(legacy.viewer._stats.panelMicCleared, 0);
+  assert.equal(legacy.viewer._stats.panelMicCaptureResets, 0);
+  // Even a true long clock discontinuity must not discard already formed,
+  // fresh frames. Only the incomplete resampler accumulator is cleared.
+  const gap = fixture();
+  gap.callback(4096, 0.1);
+  gap.advance(gap.now());
+  gap.callback(512, 0.8, 0, 300);
+  gap.advance(gap.now() + 179);
+  assert.equal(gap.frames.length, 4);
+  assert.ok(gap.frames.every(frame => new DataView(frame.bytes.buffer).getInt16(1, true) < 4000));
+  assert.equal(gap.viewer._stats.panelMicCaptureResets, 1);
+  assert.equal(gap.viewer._stats.panelMicCleared, 0);
+  assert.ok(gap.viewer._stats.panelMicPartialDiscarded > 0);
+  // When a callback arrives before the overdue timer, service one deadline
+  // once and resume normal pacing without a same-tick burst.
+  const overdue = fixture();
+  overdue.callback(4096);
+  overdue.advance(overdue.now());
+  overdue.jump(overdue.now() + 80);
+  overdue.socket.bufferedAmount = 0; // network drained independently of the stalled JS timer
+  overdue.callback(512);
+  assert.equal(overdue.frames.length, 2);
+  overdue.advance(overdue.now());
+  assert.equal(overdue.frames.length, 2);
+  overdue.advance(overdue.now() + 130);
+  assert.ok(overdue.frames.every((row, i, all) => i === 0 || row.time - all[i-1].time >= 14.99));
   // No resend of expired queued content on congestion recovery.
   const congested = fixture();
   congested.socket.bufferedAmount = 321;
@@ -111,11 +149,11 @@ async function verifyPanelMicPacing() {
   const capped = fixture();
   capped.callback(16384);
   capped.advance(capped.now() + 200);
-  assert.equal(capped.frames.length, 6);
-  assert.equal(capped.viewer._stats.panelMicQueueMax, 6);
+  assert.equal(capped.frames.length, 8);
+  assert.equal(capped.viewer._stats.panelMicQueueMax, 8);
   assert.ok(capped.viewer._stats.panelMicDropped > 0);
   const late = fixture();
-  late.callback(4096, 0.4, 150);
+  late.callback(4096, 0.4, 190);
   late.advance(late.now() + 200);
   assert.equal(late.frames.length, 0);
   assert.equal(late.viewer._stats.panelMicLateCallbacks, 1);
@@ -163,7 +201,7 @@ async function verifyPanelMicPacing() {
   preview.advance(preview.now() + 200);
   assert.equal(preview.frames.length, 4, "Ring revokes old preview PCM");
   assert.equal(preview.track.readyState, "ended");
-  console.log(`PANEL_MIC_PACING=PASS frames=${expected} callbacks=10 queue_limit=6`);
+  console.log(`PANEL_MIC_PACING=PASS frames=${expected} callbacks=10 queue_limit=8 legacy_frames=${legacyExpected}`);
   verifyPanelRxPacing();
 }
 
@@ -202,7 +240,7 @@ function verifyPanelRxPacing() {
   for (const preview of [true, false]) {
     const f = rxFixture(preview);
     for (let i = 0; i < 10; i++) {
-      f.advance(100 + i * 100);
+      f.advance(100 + i * 100 + (i % 2 ? 50 : 0));
       for (let j = 0; j < 5; j++) f.receive(i * 5 + j + 1);
     }
     f.advance(f.now() + 300);
@@ -210,6 +248,8 @@ function verifyPanelRxPacing() {
     assert.equal(f.viewer._stats.audioPlaybackCompleted, 50);
     assert.equal(f.viewer._stats.panelRxDropped, 0);
     assert.equal(f.viewer._stats.panelRxUnderruns, 0);
+    assert.equal(f.viewer._stats.panelRxMaxGapMs, 150);
+    assert.equal(f.viewer._stats.panelRxLongGaps, 5);
     assert.ok(f.scheduled.every((row, i, all) => row.ended && !row.stopped &&
       Math.round(row.value * 32768) === i + 1 && (i === 0 || Math.abs(row.at - all[i-1].at - 0.02) < 1e-6)),
       "20ms continuous audio-clock sequence, FIFO content and no overlapping source");
