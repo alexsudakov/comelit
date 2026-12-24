@@ -85,6 +85,8 @@ async function main() {
     assert.match(measurements.label, /HLS · первый кадр [\d.]+ с/);
 
     const panelFailurePage = await browser.newPage({viewport:{width:480,height:480}});
+    const panelFailureLogs = [];
+    panelFailurePage.on("console",message=>panelFailureLogs.push(message.text()));
     await panelFailurePage.clock.install();
     await newViewer(panelFailurePage,true);
     const panelFailure = panelFailurePage.locator(".panel-video-status");
@@ -104,7 +106,26 @@ async function main() {
     assert.match(await panelFailurePage.locator(".miniapp-video-error").textContent(),/Камера недоступна/);
     assert.equal(await panelFailurePage.evaluate(()=>window.testViewer._requestGeneration),generation+1);
     assert.equal(await panelFailurePage.locator("video").count(),0);
+    assert.ok(panelFailureLogs.some(line=>/^COMELIT_PANEL_SURVEILLANCE_FALLBACK=camera\.parking_6048,(?:\d+|n\/a),0,0,unavailable$/.test(line)),
+      "Fallback counters must be numeric or explicitly unavailable");
     await panelFailurePage.close();
+
+    const panelPlayingPage = await browser.newPage();
+    await panelPlayingPage.clock.install();
+    await newViewer(panelPlayingPage,true);
+    await panelPlayingPage.evaluate(()=>{
+      const video=window.testViewer._video;
+      Object.defineProperty(video,"videoWidth",{value:640});
+      Object.defineProperty(video,"videoHeight",{value:360});
+      Object.defineProperty(video,"readyState",{value:2});
+      video.dispatchEvent(new Event("playing"));
+    });
+    assert.equal(await panelPlayingPage.locator(".panel-video-status").isHidden(),true);
+    await panelPlayingPage.clock.runFor(40001);
+    assert.equal(await panelPlayingPage.evaluate(()=>window.testViewer._failed),false,
+      "Useful playback must cancel the startup deadline");
+    assert.equal(await panelPlayingPage.locator("video").count(),1);
+    await panelPlayingPage.close();
 
     const panelClosePage = await browser.newPage();
     await panelClosePage.clock.install();

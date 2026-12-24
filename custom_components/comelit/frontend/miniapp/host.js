@@ -241,8 +241,12 @@
 
     _logPanelFallback(reason) {
       if (!this._config?.comelit_wall_surveillance || !this._video) return;
-      const stats = this._videoCounters(this._video);
-      console.info(`COMELIT_PANEL_SURVEILLANCE_FALLBACK=${this._config.entity},${stats.total_video_frames},${stats.video_width},${stats.video_height},${reason}`);
+      try {
+        const stats = this._mediaMilestoneCounters(this._video);
+        console.info(`COMELIT_PANEL_SURVEILLANCE_FALLBACK=${this._config.entity},${stats.total_video_frames ?? "n/a"},${stats.video_width ?? "n/a"},${stats.video_height ?? "n/a"},${reason}`);
+      } catch (_) {
+        // Diagnostic readback must never interfere with transport teardown.
+      }
     }
 
     _setTransportLabel(transport) {
