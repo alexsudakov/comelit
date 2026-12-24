@@ -254,3 +254,28 @@ def test_reconfigure_form_has_only_blank_password_field(config_flow_module):
     assert marker.default is None
     assert selector.config.type == "password"
     assert entry.data[module.CONF_VIP_TOKEN] not in repr(result)
+
+
+def test_visitor_recording_option_defaults_off_and_preserves_panel_settings(config_flow_module):
+    module = config_flow_module
+    entry = _entry(module)
+    entry.options.update({"panel_enabled": True, "panel_generation": 7, "miniapp_allowed_user_ids": "100", "miniapp_surveillance_label": "CCTV"})
+    flow = module.ComelitOptionsFlow()
+    flow.config_entry = entry
+    flow.async_show_form = lambda **kwargs: kwargs
+    flow.async_create_entry = lambda **kwargs: kwargs
+    form = asyncio.run(flow.async_step_init())
+    record = next(marker for marker in form["data_schema"].schema if marker.schema == module.CONF_RECORD_VISITOR_AUDIO)
+    assert record.default is False
+    existing = dict(entry.options)
+    result = asyncio.run(flow.async_step_init({**existing, module.CONF_RECORD_VISITOR_AUDIO: True}))
+    assert result["data"] == {**existing, module.CONF_RECORD_VISITOR_AUDIO: True, module.CONF_RECORD_VISITOR_AUDIO_REVISION: 1}
+    entry.options = result["data"]
+    form = asyncio.run(flow.async_step_init())
+    record = next(marker for marker in form["data_schema"].schema if marker.schema == module.CONF_RECORD_VISITOR_AUDIO)
+    assert record.default is True
+    result = asyncio.run(flow.async_step_init({**existing, module.CONF_RECORD_VISITOR_AUDIO: False}))
+    assert result["data"] == {**existing, module.CONF_RECORD_VISITOR_AUDIO: False, module.CONF_RECORD_VISITOR_AUDIO_REVISION: 2}
+    entry.options = result["data"]
+    result = asyncio.run(flow.async_step_init({**existing, module.CONF_RECORD_VISITOR_AUDIO: True}))
+    assert result["data"][module.CONF_RECORD_VISITOR_AUDIO_REVISION] == 3

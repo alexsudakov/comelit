@@ -23,6 +23,8 @@ CONF_OAUTH_REFRESH_TOKEN = "oauth_refresh_token"
 CONF_OAUTH_EXPIRES_AT = "oauth_expires_at"
 CONF_OAUTH_SCOPE = "oauth_scope"
 
+CONF_RECORD_VISITOR_AUDIO = "record_visitor_audio"
+CONF_RECORD_VISITOR_AUDIO_REVISION = "record_visitor_audio_revision"
 CONF_PANEL_ENABLED = "panel_enabled"
 CONF_PANEL_GENERATION = "panel_generation"
 CONF_MINIAPP_ENABLED = "miniapp_enabled"

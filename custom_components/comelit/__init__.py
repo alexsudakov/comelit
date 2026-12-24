@@ -30,6 +30,8 @@ from .const import (
     CONF_BRIDGE_URL,
     CONF_DEVICE_UUID,
     CONF_OAUTH_ACCESS_TOKEN,
+    CONF_RECORD_VISITOR_AUDIO,
+    CONF_RECORD_VISITOR_AUDIO_REVISION,
     CONF_SHARED_SECRET,
     CONF_VIP_TOKEN,
     DATA_ATTACHED_MEDIA_PROVIDERS,
@@ -80,6 +82,8 @@ def _register_attached_media_providers(
         attached_session,
         attached_transport,
         stream_label="comelit_attached",
+        record_visitor_audio=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO) is True,
+        record_visitor_audio_revision=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO_REVISION, 0),
     )
     attached_providers = domain_data.setdefault(
         DATA_ATTACHED_MEDIA_PROVIDERS, {}

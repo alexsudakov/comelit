@@ -76,7 +76,7 @@ jobs:
 
       - name: Install embedded Mini App test dependencies
         if: steps.scope.outputs.relevant == 'true'
-        run: python -m pip install pytest cryptography
+        run: python -m pip install pytest cryptography av==19.0.0
 
       - name: Run embedded Mini App tests
         if: steps.scope.outputs.relevant == 'true'
