@@ -78,7 +78,7 @@ automation:
                 value_template: >-
                   {% set content = (manual_device | default({})).get('content') %}
                   {% set body = content | from_json({}) if content is string else content %}
-                  {% set page = body.get('currentPage') if body is mapping else none %}
+                  {% set page = body.get('currentPage', body.get('currentPageUrl')) if body is mapping else none %}
                   {{ (manual_device | default({})).get('status') == 200
                      and page is string and (page == panel_page or page.startswith(panel_page ~ '&'))
                      and is_state('sensor.comelit_call_state', 'idle')
@@ -120,7 +120,7 @@ automation:
                   page: >-
                     {% set content = (device | default({})).get('content') %}
                     {% set body = content | from_json({}) if content is string else content %}
-                    {{ body.get('currentPage') if body is mapping else none }}
+                    {{ body.get('currentPage', body.get('currentPageUrl')) if body is mapping else none }}
               - condition: template
                 value_template: >-
                   {{ (device | default({})).get('status') == 200 and page is string
@@ -195,7 +195,7 @@ automation:
                 value_template: >-
                   {% set content = (returning_device | default({})).get('content') %}
                   {% set body = content | from_json({}) if content is string else content %}
-                  {% set page = body.get('currentPage') if body is mapping else none %}
+                  {% set page = body.get('currentPage', body.get('currentPageUrl')) if body is mapping else none %}
                   {{ (returning_device | default({})).get('status') == 200
                      and page is string and (page == panel_page or page.startswith(panel_page ~ '&'))
                      and is_state('sensor.comelit_call_state', 'idle')
