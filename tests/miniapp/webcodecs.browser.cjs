@@ -1977,10 +1977,22 @@ async function main() {
       fixture.states["sensor.comelit_listener_status"] = {
         state: "ready", attributes: {preview_transport_ready: true},
       };
-      fixture.surveillance_entities = ["camera.parking_6048"];
-      // Independent, available surveillance camera; prior scenarios may
-      // have set the inherited camera unavailable.
-      fixture.states["camera.parking_6048"] = {state: "idle", attributes: {friendly_name: "Parking"}};
+      // Six ordinary cameras from the exact same configured Mini App list.
+      const ordinary = [
+        ["camera.fixture_dvor_1", "Двор 1", "unavailable"],
+        ["camera.fixture_dvor_2", "Двор 2", "idle"],
+        ["camera.fixture_lift", "Лифт холл", "idle"],
+        ["camera.fixture_parking_1", "Паркинг 6031", "idle"],
+        ["camera.fixture_parking_2", "Паркинг 6033", "idle"],
+        ["camera.parking_6048", "Паркинг 6048", "idle"],
+      ];
+      fixture.surveillance_entities = ordinary.map(row => row[0]);
+      for (const [entityId, name, state] of ordinary) {
+        fixture.states[entityId] = {state, attributes: {friendly_name: name}};
+        if (!fixture.entity_registry.some(entry => entry.entity_id === entityId))
+          fixture.entity_registry.push({entity_id:entityId,platform:"generic",unique_id:"fixture-surveillance-"+entityId});
+      }
+      fixture.states["camera.not_allowlisted"] = {state:"idle",attributes:{friendly_name:"not allowlisted"}};
       for (const [suffix, uniqueId] of [
         ["entrance", "comelit_main_entrance_open_door"], ["gate", "comelit_main_gate_open_door"],
       ]) {
@@ -2455,10 +2467,22 @@ async function main() {
     // request for entrance video, without a dedicated launch button.
     await panelCard.locator("[data-wall-cameras]").click();
     await openPanelViewer(8, true);
-    await panelCard.locator('[data-tab="intercom"]').click();
-    await openPanelViewer(9);
+    assert.equal(await panelCard.locator(".wall-camera-grid [data-camera]").count(), 6);
+    assert.equal(await panelCard.locator('[data-camera="camera.fixture_dvor_1"]').isDisabled(), true);
+    assert.equal(await panelCard.locator('[data-camera="camera.fixture_dvor_2"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await panelCard.locator('[data-camera="camera.not_allowlisted"]').count(), 0);
+    assert.equal(await panelPage.evaluate(() => window.__panel.viewer.panelSurveillance && !window.__panel.viewer.wallPanel), true);
+    const promptsBeforeCams = await panelPage.evaluate(() => window.__panel.requests.filter(([ep])=>ep==="getUserMedia").length);
+    await panelCard.locator('[data-camera="camera.fixture_parking_2"]').click();
+    await openPanelViewer(9, true);
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[8].readyState), 3);
-    await panelPage.evaluate(() => window.__panel.sockets.splice(8, 1));
+    assert.equal(await panelCard.locator('[data-camera="camera.fixture_parking_2"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.slice(8).some(s=>s.sent.some(x=>["audio","answer","hangup"].includes(x.type)))), false);
+    assert.equal(await panelPage.evaluate(() => window.__panel.requests.filter(([ep])=>ep==="getUserMedia").length), promptsBeforeCams);
+    await panelCard.locator('[data-wall-intercom]').click();
+    await openPanelViewer(10);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[9].readyState), 3);
+    await panelPage.evaluate(() => window.__panel.sockets.splice(8, 2));
     assert.equal(await panelCamera.count(), 0);
     assert.equal(await answer.isHidden(), true);
     assert.equal(await hangup.isHidden(), true);
@@ -2510,12 +2534,43 @@ async function main() {
       "Both previous intercom mock sockets must be closed before surveillance");
     await panelCard.locator('[data-wall-cameras]').click();
     await openPanelViewer(9, true);
-    for (const [width, height] of panelViewports) {
+    for (const [width, height] of [...panelViewports,...otherViewports]) {
       await panelPage.setViewportSize({width, height});
-      await checkLayout(panelPage, `surveillance ${width}×${height}`, true);
+      await checkLayout(panelPage, `surveillance ${width}×${height}`, panelViewports.some(([pw,ph])=>pw===width&&ph===height));
     }
-    await panelCard.locator('[data-tab="intercom"]').click();
+    await panelPage.setViewportSize({width:480,height:480});
+    // A real blur/hidden closes the stream. Focus/poll cannot reopen it.
+    await panelPage.evaluate(() => {
+      Object.defineProperty(document,"hidden",{configurable:true,value:true});
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[9].readyState), 3);
+    await panelPage.evaluate(async () => {
+      delete document.hidden;document.dispatchEvent(new Event("visibilitychange"));window.dispatchEvent(new Event("focus"));
+      await document.querySelector("#comelitCard")._hass.refreshComelitState();
+    });
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 10,
+      "hidden/resume may not automatically restart a surveillance stream");
+    await panelCard.locator('[data-camera="camera.fixture_parking_2"]').click();
+    await openPanelViewer(10,true);
+    // Fallback uses the same legacy helper, but a delayed helper cannot
+    // attach once the viewer is closed or a different camera is selected.
+    await panelPage.evaluate(() => {
+      window.__panel.realHelpers=window.loadCardHelpers;
+      window.loadCardHelpers=()=>new Promise(resolve=>{window.__panel.resolveHelpers=resolve});
+      window.__panel.sockets[10].emit({type:"error",code:"source_not_h264_rtsp"});
+    });
+    await panelPage.waitForFunction(()=>window.__panel.resolveHelpers);
+    await panelCard.locator('[data-camera="camera.fixture_lift"]').click();
+    await openPanelViewer(11,true);
+    await panelPage.evaluate(()=>{
+      window.__panel.resolveHelpers({createCardElement:()=>{throw new Error("stale fallback must not be constructed")}});
+      window.loadCardHelpers=window.__panel.realHelpers;
+    });
+    assert.equal(await panelPage.evaluate(()=>document.querySelector("#comelitCard")._viewerElement===window.__panel.viewer),true);
+    await panelCard.locator('[data-wall-intercom]').click();
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets[11].readyState), 3);
+    await panelPage.evaluate(()=>window.__panel.sockets.splice(10,2));
     // Real preview-to-Ring handoff while permission is pending: none of the
     // preview socket, permission promise, or audio authority may carry over.
     await panelPage.evaluate(async () => {

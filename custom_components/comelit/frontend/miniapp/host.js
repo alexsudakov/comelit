@@ -90,6 +90,10 @@
     .miniapp-video-shell.intercom .miniapp-video-stage {
       height: clamp(90px, 38vh, 520px);
     }
+    .miniapp-video-shell.panel-surveillance,
+    .miniapp-video-shell.panel-surveillance .miniapp-video-stage {
+      width:100%; height:100%; min-height:0;
+    }
     .miniapp-video {
       position: absolute; inset: 0; display: block;
       width: 100%; height: 100%; max-width: 100%; max-height: 100%;
@@ -325,7 +329,8 @@
       this._video = null;
       const error = document.createElement("div");
       error.className = "miniapp-video-error";
-      error.textContent = message;
+      error.textContent = this._config?.comelit_wall_surveillance
+        ? "Камера недоступна. Нажмите на её название, чтобы повторить." : message;
       this._replaceContent(error);
     }
 
@@ -1669,14 +1674,15 @@
       const shell = document.createElement("div");
       shell.className =
         "miniapp-video-shell " +
-        (this._config.show_name !== false ? "surveillance" : "intercom");
+        (this._config.comelit_wall_surveillance ? "panel-surveillance" :
+          this._config.show_name !== false ? "surveillance" : "intercom");
 
       const stage = document.createElement("div");
       stage.className = "miniapp-video-stage";
 
       const video = document.createElement("video");
       video.className = "miniapp-video";
-      video.controls = true;
+      video.controls = !this._config.comelit_wall_surveillance;
       video.autoplay = true;
       video.muted = true;
       video.playsInline = true;
