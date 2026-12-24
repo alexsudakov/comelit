@@ -574,7 +574,12 @@
         if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
         const context = this._audioContextForGesture();
         const resumed = context.resume().then(() => true, () => false);
-        stream = await devices.getUserMedia({audio: {echoCancellation: true}});
+        // Keep echo cancellation in both paths. On PanelPRO, isolate the
+        // remaining capture processing from the matched 16 kHz baseline.
+        const audio = this.wallPanel
+          ? {echoCancellation: true, noiseSuppression: false, autoGainControl: false}
+          : {echoCancellation: true};
+        stream = await devices.getUserMedia({audio});
         if (request !== this._audioRequest || !this._audioCurrent(socket) ||
             context !== this._audioContext) {
           for (const track of stream.getTracks()) track.stop();
