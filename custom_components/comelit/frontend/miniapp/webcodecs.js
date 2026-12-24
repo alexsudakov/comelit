@@ -299,8 +299,8 @@
       const micOn = Boolean(this._audioStream && ["ready", "active"].includes(this._micState));
       return {phase: this._callPhase, answer: Boolean(this.eventId) && current && this._audioAvailable && this._callPhase === "ringing" && !this._answerAttempted,
         hangup: Boolean(this.eventId) && current && this._hangupAvailable, listen: current && active && this._audioAvailable,
-        mic: current && active && ((this._audioTx && this._micBinding !== null) || (stage && !stage.micDone) || this._micState === "pending"),
-        listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: Boolean(this._micState === "pending" || (stage && !stage.micDone)),
+        mic: current && active && ((this._audioTx && this._micBinding !== null) || this._micState === "pending"),
+        listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: this._micState === "pending",
         message: [this._answerMessage, this._hangupMessage,
           this._audioRxMessage && !["Звук включён", "Ожидаем аудио…"].includes(this._audioRxMessage) ? this._audioRxMessage : "",
           this._micMessage && !["Микрофон готов", "Микрофон включён", "Микрофон выключен"].includes(this._micMessage) ? this._micMessage : ""
@@ -321,32 +321,22 @@
           this._syncControls();
         } else this._listenAudio();
       } else if (action === "mic") {
-        const stage = this._panelAnswerAudio;
-        if (stage && !stage.micDone) {
-          stage.micDone = true;
-          for (const track of stage.stream?.getTracks() || []) track.stop();
-          stage.stream = null;
-          this._micMessage = "Микрофон выключен";
-          this._commitPanelAnswerAudio();
-          this._syncControls();
-        } else if (this._micState === "pending") this._stopMic("Микрофон выключен");
+        if (this._micState === "pending") this._stopMic("Микрофон выключен");
         else this._toggleMic();
       }
     }
 
-    // Only the explicit wall-panel Answer gesture prepares local audio.
-    // Browser permission and resume must begin synchronously in that gesture;
-    // the staged stream is not connected/claimed/transmitted before the
-    // server accepts the exact answer and confirms the in_call phase.
+    // Answer authorizes speaker playback only. In particular it must never
+    // request microphone permission, acquire a stream, or claim TX. Resume
+    // local playback synchronously in the Answer gesture before awaiting proof.
     _preparePanelAnswerAudio(socket) {
       this._cancelPanelAnswerAudio();
       const stage = {socket, eventId: this.eventId, accepted: false, contextReady: false,
-        rxDone: false, micDone: false, stream: null, timer: null};
+        rxDone: false, timer: null};
       this._panelAnswerAudio = stage;
       stage.timer = setTimeout(() => {
         if (this._panelAnswerAudio === stage) {
           if (!stage.rxDone) this._audioRxMessage = "Звук не подтверждён.";
-          if (!stage.micDone) this._micMessage = "Микрофон не подтверждён.";
           this._cancelPanelAnswerAudio();
           this._syncControls();
         }
@@ -362,37 +352,12 @@
         }).catch(() => {
           if (this._panelAnswerAudio !== stage) return;
           this._audioRxMessage = "Не удалось включить звук.";
-          this._micMessage = "Микрофон недоступен.";
           this._cancelPanelAnswerAudio();
-          this._syncControls();
-        });
-        const devices = navigator.mediaDevices;
-        if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
-        devices.getUserMedia({audio: {echoCancellation: true}}).then(stream => {
-          // No capture graph and no claim while the answer is pending.
-          for (const track of stream.getAudioTracks()) track.enabled = false;
-          if (this._panelAnswerAudio !== stage || stage.micDone || !this._audioCurrent(socket)) {
-            for (const track of stream.getTracks()) track.stop();
-            return;
-          }
-          stage.stream = stream;
-          this._commitPanelAnswerAudio();
-        }).catch(() => {
-          if (this._panelAnswerAudio !== stage || stage.micDone) return;
-          stage.micDone = true;
-          this._micMessage = "Микрофон недоступен.";
-          this._commitPanelAnswerAudio();
           this._syncControls();
         });
       } catch (_) {
-        // Missing microphone or permission is not an answer failure. Keep
-        // the independently prepared speaker when available.
-        stage.micDone = true;
-        this._micMessage = "Микрофон недоступен.";
-        if (!stage.context) {
-          this._audioRxMessage = "Звук недоступен.";
-          this._cancelPanelAnswerAudio();
-        }
+        this._audioRxMessage = "Звук недоступен.";
+        this._cancelPanelAnswerAudio();
       }
     }
 
@@ -401,52 +366,27 @@
       if (!stage) return;
       this._panelAnswerAudio = null;
       clearTimeout(stage.timer);
-      for (const track of stage.stream?.getTracks() || []) track.stop();
       if (!this._audioListening && !this._audioStream && this._micState !== "pending" && this._audioContext === stage.context) this._closeAudioContext();
     }
 
     _commitPanelAnswerAudio() {
       const stage = this._panelAnswerAudio;
       if (!stage) return;
-      if (stage.rxDone && stage.micDone) { this._cancelPanelAnswerAudio(); this._syncControls(); return; }
+      if (stage.rxDone) { this._cancelPanelAnswerAudio(); this._syncControls(); return; }
       if (!stage.accepted || this._callPhase !== "in_call" || !stage.contextReady) return;
       const socket = stage.socket;
       if (stage.eventId !== this.eventId || !this._audioCurrent(socket) || stage.context !== this._audioContext) {
         this._cancelPanelAnswerAudio();
         return;
       }
-      if (!stage.rxDone) {
-        stage.rxDone = true;
-        this._wallRxConfirmed = false;
-        if (this._audioAvailable && this._audioCommand("listen", socket)) {
-          this._audioListening = true;
-          this._audioListenSocket = socket;
-          this._audioRxMessage = "Ожидаем аудио…";
-        } else this._audioRxMessage = "Звук недоступен.";
-      }
-      if (!stage.micDone && stage.stream && this._audioTx && this._micBinding !== null) {
-        const stream = stage.stream;
-        stage.stream = null;
-        stage.micDone = true;
-        try {
-          if (!stream.getAudioTracks().some(track => track.readyState === "live" && !track.muted)) throw new Error("microphone_unavailable");
-          this._audioStream = stream;
-          this._micState = "pending";
-          for (const track of stream.getAudioTracks()) {
-            const lost = () => { if (this._audioStream === stream) this._stopMic("Доступ к микрофону потерян."); };
-            track.addEventListener("ended", lost, {once: true});
-            track.addEventListener("mute", lost, {once: true});
-            track.enabled = true;
-          }
-          this._startMicCapture(stage.context, stream, socket);
-          this._micMessage = "Подключение микрофона…";
-          if (!this._audioCommand("claim", socket)) throw new Error("audio_transport");
-        } catch (_) {
-          for (const track of stream.getTracks()) track.stop();
-          this._stopMic("Микрофон недоступен.");
-        }
-      }
-      if (stage.rxDone && stage.micDone) this._cancelPanelAnswerAudio();
+      stage.rxDone = true;
+      this._wallRxConfirmed = false;
+      if (this._audioAvailable && this._audioCommand("listen", socket)) {
+        this._audioListening = true;
+        this._audioListenSocket = socket;
+        this._audioRxMessage = "Ожидаем аудио…";
+      } else this._audioRxMessage = "Звук недоступен.";
+      this._cancelPanelAnswerAudio();
       this._syncControls();
     }
 
@@ -660,6 +600,16 @@
       const pcm = new DataView(packet.buffer);
       const ratio = context.sampleRate / AUDIO_RATE;
       const panel = this.wallPanel;
+      if (panel) {
+        // Scalar-only effective settings. Never log device identifiers or PCM.
+        try {
+          const settings = stream.getAudioTracks()[0]?.getSettings?.() || {};
+          const bit = key => typeof settings[key] === "boolean" ? Number(settings[key]) : -1;
+          this._stats.panelMicSettings = [bit("echoCancellation"), bit("noiseSuppression"), bit("autoGainControl"),
+            Number.isFinite(settings.sampleRate) ? settings.sampleRate : 0,
+            Number.isFinite(settings.channelCount) ? settings.channelCount : 0].join(",");
+        } catch (_) { this._stats.panelMicSettings = "-1,-1,-1,0,0"; }
+      }
       const binding = this._micBinding;
       const queue = [];
       let timer = null, nextSendAt = 0;
@@ -768,6 +718,16 @@
           stats.panelMicSamples += samples.length;
           stats.panelMicBlockMax = Math.max(stats.panelMicBlockMax, samples.length);
           stats.panelMicSampleRate = context.sampleRate;
+          // Decimate for signal-level diagnostics without copying/audio storage.
+          for (let i = 0; i < samples.length; i += 8) {
+            const magnitude = Math.abs(samples[i]);
+            if (!Number.isFinite(magnitude)) continue;
+            stats.panelMicLevelN += 1;
+            stats.panelMicLevelSq += magnitude * magnitude;
+            stats.panelMicPeak = Math.max(stats.panelMicPeak, magnitude);
+            if (magnitude >= 0.99) stats.panelMicClipped += 1;
+            if (magnitude <= 0.001) stats.panelMicQuiet += 1;
+          }
           if (lastCallback) stats.panelMicMaxGapMs = Math.max(stats.panelMicMaxGapMs, now - lastCallback);
           if (lagMs >= PANEL_MIC_MAX_AGE_MS) {
             stats.panelMicLateCallbacks += 1;
@@ -799,6 +759,12 @@
           used += weight;
           if (used < ratio) continue;
           const averaged = Math.max(-1, Math.min(1, sum / ratio));
+          if (panel && count % 8 === 0 && Number.isFinite(averaged)) {
+            const magnitude = Math.abs(averaged);
+            this._stats.panelMicPcmN += 1;
+            this._stats.panelMicPcmSq += magnitude * magnitude;
+            this._stats.panelMicPcmPeak = Math.max(this._stats.panelMicPcmPeak, magnitude);
+          }
           pcm.setInt16(1 + count++ * 2, averaged * (averaged < 0 ? 32768 : 32767), true);
           used = 1 - weight;
           sum = sample * used;
@@ -1015,12 +981,6 @@
       if (this.wallPanel && this._audioListenSocket && this._audioListening && message.subscribed !== undefined) {
         this._wallRxConfirmed = message.subscribed === true && message.rx === "ready";
       }
-      const stage = this._panelAnswerAudio;
-      if (stage && this._callPhase === "in_call" && ["busy", "unavailable"].includes(message.mic)) {
-        stage.micDone = true;
-        for (const track of stage.stream?.getTracks() || []) track.stop();
-        stage.stream = null;
-      }
       if (this._audioListenSocket && this._audioListening && message.rx === "unavailable") {
         this._stopPlayback("Звук недоступен.");
       }
@@ -1205,6 +1165,8 @@
         panelMicSampleRate: 0, panelMicMaxGapMs: 0, panelMicLateCallbacks: 0,
         panelMicFramesMade: 0, panelMicDropped: 0, panelMicBackpressure: 0, panelMicQueueMax: 0,
         panelMicCleared: 0, panelMicPartialDiscarded: 0, panelMicCaptureResets: 0, panelMicClockGapMaxMs: 0,
+        panelMicSettings: "-1,-1,-1,0,0", panelMicLevelN: 0, panelMicLevelSq: 0, panelMicPeak: 0,
+        panelMicClipped: 0, panelMicQuiet: 0, panelMicPcmN: 0, panelMicPcmSq: 0, panelMicPcmPeak: 0,
         panelRxScheduled: 0, panelRxDropped: 0, panelRxQueueMax: 0, panelRxUnderruns: 0,
         panelRxMaxGapMs: 0, panelRxLongGaps: 0,
         unsupported: false,
@@ -1954,6 +1916,8 @@
           `P139_PANEL_MIC_CAPTURE=${s.panelMicSampleRate},${s.panelMicCallbacks},${s.panelMicSamples},${s.panelMicBlockMax},${Math.round(s.panelMicMaxGapMs)}`,
           `P139_PANEL_MIC_QUEUE=${s.panelMicFramesMade},${s.panelMicDropped},${s.panelMicBackpressure},${s.panelMicQueueMax},${s.panelMicLateCallbacks}`,
           `P139_PANEL_MIC_RESET=${s.panelMicCleared},${s.panelMicPartialDiscarded},${s.panelMicCaptureResets},${Math.round(s.panelMicClockGapMaxMs)}`,
+          `P139_PANEL_MIC_SETTINGS=${s.panelMicSettings}`,
+          `P139_PANEL_MIC_SIGNAL=${s.panelMicLevelN},${Math.round(10000 * Math.sqrt(s.panelMicLevelSq / Math.max(1, s.panelMicLevelN)))},${Math.round(10000 * s.panelMicPeak)},${s.panelMicClipped},${s.panelMicQuiet},${s.panelMicPcmN},${Math.round(10000 * Math.sqrt(s.panelMicPcmSq / Math.max(1, s.panelMicPcmN)))},${Math.round(10000 * s.panelMicPcmPeak)}`,
           `P139_PANEL_RX_QUEUE=${s.panelRxScheduled},${s.panelRxDropped},${s.panelRxQueueMax},${s.panelRxUnderruns}`,
           `P139_PANEL_RX_TIMING=${Math.round(s.panelRxMaxGapMs)},${s.panelRxLongGaps}`,
         ] : []),

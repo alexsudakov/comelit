@@ -2234,22 +2234,30 @@ async function main() {
     assert.match(await panelCard.locator("[data-door-action-message]").textContent(), /Физическое открытие не подтверждается/);
     assert.equal(await panelPage.evaluate(() => window.__panel.requests.filter(([ep]) => ep === "door/entrance").length), 1);
     await answer.click();
-    await panelPage.waitForFunction(() => window.__panel.resolveMic);
-    await panelPage.evaluate(() => window.__panel.resolveMic());
-    await panelPage.waitForFunction(() => window.__panel.tracks[0].enabled === false);
+    assert.equal(await panelPage.evaluate(() => window.__panel.requests.filter(([ep]) => ep === "getUserMedia").length), 0);
     const audioCommands = () => panelPage.evaluate(() => window.__panel.sockets[1].sent.filter(x => x.type === "audio").map(x => x.action));
     assert.deepEqual(await audioCommands(), []);
-    assert.deepEqual(await panelPage.evaluate(() => window.__panel.gestures), [["resume", true], ["getUserMedia", true]]);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.gestures), [["resume", true]]);
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].sent.filter(x => x.type === "answer").length), 1);
     // Phase first, then answer receipt: no audio until both prove this local answer.
     await setPanelCall("in_call", attachedCall);
     await panelPage.evaluate(() => window.__panel.sockets[1].emit({type: "audio", v: 1, tx: true, binding: 4, call_phase: "in_call"}));
     assert.deepEqual(await audioCommands(), []);
     await panelPage.evaluate(() => window.__panel.sockets[1].emit({type: "answer_result", accepted: true}));
+    await panelPage.waitForFunction(() => window.__panel.sockets[1].sent.some(x => x.action === "listen"));
+    assert.deepEqual(await audioCommands(), ["listen"]);
+    assert.match(await listen.textContent(), /Звук …/);
+    assert.equal(await mic.isEnabled(), true);
+    assert.equal(await mic.getAttribute("aria-pressed"), "false");
+    assert.equal(await panelPage.evaluate(() => window.__panel.requests.filter(([ep]) => ep === "getUserMedia").length), 0);
+    // Only the separate trusted mic click may ask the browser for capture.
+    await mic.click();
+    await panelPage.waitForFunction(() => window.__panel.resolveMic);
+    await panelPage.evaluate(() => window.__panel.resolveMic());
     await panelPage.waitForFunction(() => window.__panel.sockets[1].sent.some(x => x.action === "claim"));
     assert.deepEqual(await audioCommands(), ["listen", "claim"]);
-    assert.match(await listen.textContent(), /Звук …/);
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets[1].sent.find(x => x.action === "claim").binding), 4);
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.gestures), [["resume", true], ["resume", true], ["getUserMedia", true]]);
     await panelPage.evaluate(() => {
       window.__panel.sockets[1].emit({type: "audio", v: 1, tx: true, binding: 4, mic: "ready", rx: "ready", subscribed: true, call_phase: "in_call"});
       window.__panel.audio = window.__panel.viewer._audioContext;
@@ -2311,14 +2319,14 @@ async function main() {
       await panelPage.setViewportSize({width, height});
       await checkLayout(panelPage, `wall call error ${width}×${height}`, true);
     }
-    // Answer denied: late permission result cannot activate audio, even if another viewer answers.
+    // Answer denied: no automatic capture or audio even if another viewer answers.
     const deniedCall = {...attachedCall, event_id: "denied-ring"};
     await setPanelCall("ringing", deniedCall);
     await openPanelViewer(2);
     await panelPage.evaluate(() => {window.__panel.resolveMic = null; window.__panel.sockets[2].emit({type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing"});});
     await answer.click();
-    await panelPage.evaluate(() => {window.__panel.sockets[2].emit({type: "answer_result", accepted: false}); window.__panel.resolveMic();});
-    await panelPage.waitForFunction(() => window.__panel.tracks[1]?.stopped);
+    await panelPage.evaluate(() => window.__panel.sockets[2].emit({type: "answer_result", accepted: false}));
+    assert.equal(await panelPage.evaluate(() => window.__panel.resolveMic), null);
     await setPanelCall("in_call", deniedCall);
     await panelPage.evaluate(() => window.__panel.sockets[2].emit({type: "audio", v: 1, tx: true, binding: 5, call_phase: "in_call"}));
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets[2].sent.filter(x => x.type === "audio")), []);
@@ -2333,7 +2341,7 @@ async function main() {
     await openPanelViewer(3);
     await panelPage.evaluate(() => window.__panel.sockets[3].emit({type: "intercom_media_ready", hangup: true, audio: 1, talk: true, audio_tx: true, binding: 6, call_phase: "in_call"}));
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets[3].sent.filter(x => ["answer","hangup","audio"].includes(x.type))), []);
-    // ACK first and TX binding late; user can cancel pending microphone independently.
+    // ACK first and TX binding late: listen automatically, mic stays off even after binding arrives.
     const cancelCall = {...attachedCall, event_id: "cancel-ring"};
     await setPanelCall("ringing", cancelCall);
     await openPanelViewer(4);
@@ -2344,39 +2352,47 @@ async function main() {
     await setPanelCall("in_call", cancelCall);
     await panelPage.evaluate(() => window.__panel.sockets[4].emit({type: "audio", v: 1, tx: false, call_phase: "in_call"}));
     await panelPage.waitForFunction(() => window.__panel.sockets[4].sent.some(x => x.action === "listen"));
-    assert.equal(await mic.isEnabled(), true);
-    await mic.click();
-    await panelPage.evaluate(() => {window.__panel.resolveMic(); window.__panel.sockets[4].emit({type: "audio", v: 1, tx: true, binding: 7, call_phase: "in_call", rx: "ready", subscribed: true});});
-    await panelPage.waitForFunction(() => window.__panel.tracks[2]?.stopped);
+    assert.equal(await mic.isDisabled(), true);
+    await panelPage.evaluate(() => window.__panel.sockets[4].emit({type: "audio", v: 1, tx: true, binding: 7, call_phase: "in_call", rx: "ready", subscribed: true}));
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets[4].sent.filter(x => x.type === "audio").map(x => x.action)), ["listen"]);
+    assert.equal(await panelPage.evaluate(() => window.__panel.resolveMic), null);
+    assert.equal(await mic.isEnabled(), true);
     assert.equal(await mic.getAttribute("aria-pressed"), "false");
     assert.match(await listen.textContent(), /Звук вкл/);
-    // Permission denial must not prevent a confirmed answer or RX.
+    // Explicit mic permission denial must not stop already-confirmed playback.
     const permCall = {...attachedCall, event_id: "permission-ring"};
     await setPanelCall("ringing", permCall);
     await openPanelViewer(5);
     await panelPage.evaluate(() => {window.__panel.rejectMic = null; window.__panel.sockets[5].emit({type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing"});});
     await answer.click();
-    await panelPage.evaluate(() => {window.__panel.rejectMic(new Error("denied")); window.__panel.sockets[5].emit({type: "answer_result", accepted: true});});
+    assert.equal(await panelPage.evaluate(() => window.__panel.rejectMic), null);
+    await panelPage.evaluate(() => window.__panel.sockets[5].emit({type: "answer_result", accepted: true}));
     await setPanelCall("in_call", permCall);
-    await panelPage.evaluate(() => window.__panel.sockets[5].emit({type: "audio", v: 1, tx: true, binding: 8, call_phase: "in_call"}));
+    await panelPage.evaluate(() => window.__panel.sockets[5].emit({type: "audio", v: 1, tx: true, binding: 8, call_phase: "in_call", rx: "ready", subscribed: true}));
     await panelPage.waitForFunction(() => window.__panel.sockets[5].sent.some(x => x.action === "listen"));
-    assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets[5].sent.filter(x => x.type === "audio").map(x => x.action)), ["listen"]);
+    await mic.click();
+    await panelPage.waitForFunction(() => window.__panel.rejectMic);
+    await panelPage.evaluate(() => window.__panel.rejectMic(new Error("denied")));
+    await panelPage.waitForFunction(() => window.__panel.viewer._micState === "off");
+    assert.deepEqual(await panelPage.evaluate(() => window.__panel.sockets[5].sent.filter(x => x.type === "audio" && x.action === "claim")), []);
     assert.equal(await mic.getAttribute("aria-pressed"), "false");
+    assert.equal(await listen.getAttribute("aria-pressed"), "true");
     assert.match(await panelCard.locator("[data-wall-status]").textContent(), /Микрофон недоступен/);
-    // Cancel both staged audio directions before Answer ACK, then explicitly re-enable mic.
-    // The old stage's late ACK and permission promise cannot close the manual context.
+    // Cancel staged speaker and an explicitly requested mic before late ACK;
+    // late permission and ACK must not close or activate a new manual stream.
     const reenableCall = {...attachedCall, event_id: "reenable-ring"};
     await setPanelCall("ringing", reenableCall);
     await openPanelViewer(6);
     await panelPage.evaluate(() => {window.__panel.resolveMic = null; window.__panel.sockets[6].emit({type: "intercom_media_ready", hangup: true, audio: 1, talk: true, call_phase: "ringing"});});
     await answer.click();
-    await panelPage.evaluate(() => {window.__panel.oldMicResolve = window.__panel.resolveMic;});
+    assert.equal(await panelPage.evaluate(() => window.__panel.resolveMic), null);
     await setPanelCall("in_call", reenableCall);
     await panelPage.evaluate(() => window.__panel.sockets[6].emit({type: "audio", v: 1, tx: true, binding: 9, call_phase: "in_call"}));
     await listen.click();
-    await mic.click();
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer._panelAnswerAudio), null);
+    await mic.click();
+    await panelPage.evaluate(() => {window.__panel.oldMicResolve = window.__panel.resolveMic;});
+    await mic.click();
     await mic.click();
     await panelPage.evaluate(() => {
       window.__panel.manualContext = window.__panel.viewer._audioContext;
@@ -2386,10 +2402,11 @@ async function main() {
     });
     await panelPage.waitForFunction(() => window.__panel.sockets[6].sent.some(x => x.action === "claim"));
     assert.deepEqual(await panelPage.evaluate(() => ({
-      oldStopped: window.__panel.tracks[3].stopped, manualLive: !window.__panel.tracks[4].stopped,
+      oldStopped: window.__panel.tracks[1].stopped, manualLive: !window.__panel.tracks[2].stopped,
       sameContext: window.__panel.viewer._audioContext === window.__panel.manualContext && window.__panel.manualContext.state === "running",
-      actions: window.__panel.sockets[6].sent.filter(x => x.type === "audio").map(x => x.action)
-    })), {oldStopped: true, manualLive: true, sameContext: true, actions: ["claim"]});
+      claims: window.__panel.sockets[6].sent.filter(x => x.type === "audio" && x.action === "claim").length,
+      listen: window.__panel.sockets[6].sent.filter(x => x.type === "audio" && x.action === "listen").length
+    })), {oldStopped: true, manualLive: true, sameContext: true, claims: 1, listen: 0});
     // New Ring + decline sends only the one scoped hangup, not audio/answer.
     await setPanelCall("ringing", {...attachedCall, event_id: "decline-ring"});
     await openPanelViewer(7);
