@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Callable
 import contextlib
 from functools import wraps
@@ -1934,6 +1935,27 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 }
                                 if attached_webcodecs:
                                     hello_payload["attached_webcodecs"] = True
+                                    # Optional, authenticated panel-only decoder seed. The
+                                    # real first live AU retains its sequence, PTS and bytes.
+                                    # Old clients never opt in; old servers ignore the query.
+                                    if (
+                                        panel_session is not None
+                                        and request.query.get("decoder_seed") == "idr-v1"
+                                        and not webcodecs_mod.has_idr(item.payload)
+                                        and entrance_lease is not None
+                                        and not entrance_lease.released
+                                        and client_current()
+                                        and self.controller.attached_webcodecs_owner(
+                                            event_id, check_sdp=False
+                                        ) is entrance_lease.native_owner
+                                    ):
+                                        self._require_session(request)
+                                        seed = webcodecs_mod.compatible_decoder_seed(
+                                            entrance_lease.decoder_seed(), item.payload
+                                        )
+                                        if seed is not None:
+                                            hello_payload["decoder_seed"] = str(base64.b64encode(seed), "ascii")
+                                        _LOGGER.info("attached_panel_decoder_seed=%s", "provided" if seed is not None else "unavailable")
                                 if not await send_json(hello_payload):
                                     break
                             sequence += 1

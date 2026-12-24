@@ -426,6 +426,24 @@ def is_attached_random_access_unit(annexb: bytes) -> bool:
     return is_h264_random_access_unit(_annexb_nals(annexb))
 
 
+def compatible_decoder_seed(seed: bytes | None, recovery: bytes) -> bytes | None:
+    """A historical IDR is safe only for a matching, all-intra live recovery AU."""
+    from ..h264_recovery import (
+        MAX_DECODER_SEED_BYTES, compatible_h264_seed_parameters,
+        is_h264_intra_recovery_access_unit, is_h264_random_access_unit,
+    )
+
+    if not seed or len(seed) > MAX_DECODER_SEED_BYTES:
+        return None
+    if not is_h264_intra_recovery_access_unit(_annexb_nals(recovery)):
+        return None
+    if not has_idr(seed) or not is_h264_random_access_unit(_annexb_nals(seed)):
+        return None
+    if not compatible_h264_seed_parameters(_annexb_nals(seed), _annexb_nals(recovery)):
+        return None
+    return seed
+
+
 def prepend_parameter_sets(annexb: bytes, sps: list[bytes], pps: list[bytes]) -> bytes:
     if not has_idr(annexb):
         return annexb

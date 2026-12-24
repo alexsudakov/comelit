@@ -264,6 +264,102 @@ def is_h264_random_access_unit(nals: Sequence[bytes]) -> bool:
     return False
 
 
+def is_h264_intra_recovery_access_unit(nals: Sequence[bytes]) -> bool:
+    """Narrow legacy decoder priming to a qualified all-intra non-IDR AU."""
+    if not is_h264_random_access_unit(nals) or any(
+        not nal or (nal[0] & 0x1F) in (19, 20, 21) for nal in nals
+    ):
+        return False
+    vcl = [nal for nal in nals if 1 <= (nal[0] & 0x1F) <= 5]
+    for i, nal in enumerate(vcl):
+        if nal[0] & 0x80 or (nal[0] & 0x1F) != 1:
+            return False
+        header = _parse_slice_header(nal[1:])
+        if header is None or header[1] not in (2, 7) or (header[0] == 0) != (i == 0):
+            return False
+    return bool(vcl)
+
+
+def _seed_sps_id(nal: bytes) -> int | None:
+    if len(nal) < 5 or nal[0] & 0x9F != 7:
+        return None
+    try:
+        reader = _BitReader(_remove_emulation_prevention(nal[1:]))
+        reader.read_bits(24)  # profile, constraints, level
+        sid = reader.read_ue()
+        return sid if sid < 32 else None
+    except ValueError:
+        return None
+
+
+def _seed_pps_info(nal: bytes) -> tuple[int, int, int, int] | None:
+    if len(nal) < 2 or nal[0] & 0x9F != 8:
+        return None
+    try:
+        reader = _BitReader(_remove_emulation_prevention(nal[1:]))
+        pid, sid = reader.read_ue(), reader.read_ue()
+        entropy, bottom = reader.read_bit(), reader.read_bit()
+        # Do not qualify flexible macroblock ordering for this compatibility path.
+        if pid >= 256 or sid >= 32 or reader.read_ue() != 0:
+            return None
+        return pid, sid, entropy, bottom
+    except ValueError:
+        return None
+
+
+def _seed_slice_pps_id(nal: bytes) -> int | None:
+    try:
+        reader = _BitReader(_remove_emulation_prevention(nal[1:]))
+        reader.read_ue()  # first_mb_in_slice
+        reader.read_ue()  # slice_type
+        pid = reader.read_ue()
+        return pid if pid < 256 else None
+    except ValueError:
+        return None
+
+
+def h264_seed_parameter_binding(nals: Sequence[bytes]) -> tuple[bytes, bytes, int, int] | None:
+    """Require one in-band SPS/PPS pair and every slice bound to that PPS."""
+    sps, pps = set(), set()
+    vcl = []
+    for nal in nals:
+        if not nal or nal[0] & 0x80:
+            return None
+        kind = nal[0] & 0x1F
+        if kind in (7, 8):
+            if vcl:
+                return None
+            (sps if kind == 7 else pps).add(nal)
+        elif 1 <= kind <= 5:
+            vcl.append(nal)
+    if len(sps) != 1 or len(pps) != 1 or not vcl:
+        return None
+    sps_nal, pps_nal = next(iter(sps)), next(iter(pps))
+    sid, info = _seed_sps_id(sps_nal), _seed_pps_info(pps_nal)
+    if sid is None or info is None or info[1] != sid:
+        return None
+    if any(_seed_slice_pps_id(nal) != info[0] for nal in vcl):
+        return None
+    return sps_nal, pps_nal, sid, info[0]
+
+
+def compatible_h264_seed_parameters(seed_nals: Sequence[bytes], live_nals: Sequence[bytes]) -> bool:
+    """Allow a distinct PPS ID only for byte-identical SPS and valid slice links.
+
+    Comelit startup IDR uses PPS 1, its later recovery picture uses PPS 2.
+    The IDR keeps its original PPS; the live picture carries its own PPS.
+    Reusing an ID with different bytes is not an allowed transition.
+    """
+    seed = h264_seed_parameter_binding(seed_nals)
+    live = h264_seed_parameter_binding(live_nals)
+    if seed is None or live is None or seed[0] != live[0]:
+        return False
+    if seed[3] == live[3]:
+        return seed[1] == live[1]
+    seed_info, live_info = _seed_pps_info(seed[1]), _seed_pps_info(live[1])
+    return seed_info is not None and live_info is not None and seed_info[1:] == live_info[1:]
+
+
 def build_recovery_point_sei_nal() -> bytes:
     payload = _BitWriter()
     payload.write_ue(0)
@@ -388,6 +484,136 @@ def _h264_payload_has_idr_start(payload: bytes) -> bool:
     return False
 
 
+# The old Android WebView requires an actual IDR for its first decode call.
+# This is a separate decoder seed, never a historical RTP replay or live AU.
+MAX_DECODER_SEED_BYTES = 256 * 1024
+
+
+def _depacketize_seed_packets(packets: Sequence[bytes]) -> list[bytes] | None:
+    """Strictly assemble single-NAL, STAP-A and complete FU-A packets."""
+    nals: list[bytes] = []
+    fragment: bytearray | None = None
+    fragment_header = 0
+    fragment_timestamp = 0
+    previous: _RtpPacket | None = None
+    for packet in packets:
+        rtp = _parse_rtp(packet)
+        if rtp is None or rtp.payload_type != H264_PAYLOAD_TYPE or not rtp.payload:
+            return None
+        if previous is not None and (
+            previous.ssrc != rtp.ssrc
+            or (previous.sequence + 1) & 0xFFFF != rtp.sequence
+        ):
+            return None
+        previous = rtp
+        payload = rtp.payload
+        if payload[0] & 0x80:
+            return None
+        kind = payload[0] & 0x1F
+        if kind == 28:
+            if len(payload) < 3 or payload[1] & 0x20:
+                return None
+            start, end = bool(payload[1] & 0x80), bool(payload[1] & 0x40)
+            header = (payload[0] & 0xE0) | (payload[1] & 0x1F)
+            if not 1 <= (header & 0x1F) <= 23 or start and end:
+                return None
+            if start:
+                if fragment is not None:
+                    return None
+                fragment = bytearray([header])
+                fragment_header, fragment_timestamp = header, rtp.timestamp
+            elif fragment is None or header != fragment_header or rtp.timestamp != fragment_timestamp:
+                return None
+            fragment.extend(payload[2:])
+            if end:
+                nals.append(bytes(fragment))
+                fragment = None
+            if rtp.marker and fragment is not None:
+                return None
+        elif fragment is not None:
+            return None
+        elif 1 <= kind <= 23:
+            nals.append(payload)
+        elif kind == 24:
+            pos = 1
+            while pos < len(payload):
+                if pos + 2 > len(payload):
+                    return None
+                size = int.from_bytes(payload[pos:pos + 2], "big")
+                pos += 2
+                if size < 1 or pos + size > len(payload):
+                    return None
+                nal = payload[pos:pos + size]
+                if nal[0] & 0x80 or not 1 <= (nal[0] & 0x1F) <= 23:
+                    return None
+                nals.append(nal)
+                pos += size
+            if pos == 1:
+                return None
+        else:
+            return None
+    return nals if fragment is None else None
+
+
+def _decoder_seed_from_idr(
+    packets: Sequence[bytes], parameter_packets: Sequence[bytes],
+) -> tuple[bytes, tuple[bytes, bytes]] | None:
+    """Freeze a real, complete IDR with its original parameter sets.
+
+    If the sets were sent separately, accept only the immediately preceding
+    contiguous RTP packet(s), from the same SSRC. Never use newer sets.
+    """
+    if not packets:
+        return None
+    parsed = [_parse_rtp(packet) for packet in packets]
+    first = parsed[0]
+    if first is None or any(
+        rtp is None or rtp.ssrc != first.ssrc or rtp.timestamp != first.timestamp
+        or rtp.marker != (i == len(parsed) - 1)
+        for i, rtp in enumerate(parsed)
+    ):
+        return None
+    nals = _depacketize_seed_packets(packets)
+    if nals is None:
+        return None
+    kinds = [nal[0] & 0x1F for nal in nals]
+    if 7 not in kinds or 8 not in kinds:
+        # Only parameter packets immediately adjacent to the IDR are eligible.
+        prefix = []
+        wanted = (first.sequence - 1) & 0xFFFF
+        for _ in range(2):
+            matches = [packet for packet in parameter_packets
+                       if (rtp := _parse_rtp(packet)) is not None
+                       and rtp.ssrc == first.ssrc and rtp.sequence == wanted]
+            if len(set(matches)) != 1:
+                break
+            prefix.insert(0, matches[0])
+            wanted = (wanted - 1) & 0xFFFF
+        prefix_nals = _depacketize_seed_packets(prefix)
+        if prefix_nals is None or any(1 <= (nal[0] & 0x1F) <= 5 for nal in prefix_nals):
+            return None
+        nals = [nal for nal in prefix_nals if (nal[0] & 0x1F) in (7, 8)] + nals
+    if not is_h264_random_access_unit(nals) or any(
+        (nal[0] & 0x1F) in (19, 20, 21) for nal in nals
+    ):
+        return None
+    vcl = [nal for nal in nals if 1 <= (nal[0] & 0x1F) <= 5]
+    if not vcl or any((nal[0] & 0x1F) != 5 for nal in vcl):
+        return None
+    for i, nal in enumerate(vcl):
+        header = _parse_slice_header(nal[1:])
+        if header is None or header[1] not in (2, 7) or (header[0] == 0) != (i == 0):
+            return None
+    binding = h264_seed_parameter_binding(nals)
+    if binding is None:
+        return None
+    # Parameter sets followed by the true original IDR slices. Drop unrelated
+    # non-VCL metadata; the encoded picture bytes themselves are unmodified.
+    params = (binding[0], binding[1])
+    seed = b"".join(b"\x00\x00\x00\x01" + nal for nal in (*params, *vcl))
+    return (seed, params) if len(seed) <= MAX_DECODER_SEED_BYTES else None
+
+
 class _H264BootstrapCache:
     def __init__(
         self,
@@ -396,6 +622,7 @@ class _H264BootstrapCache:
         max_bytes: int = DEFAULT_BOOTSTRAP_MAX_BYTES,
         au_timeout_seconds: float = DEFAULT_BOOTSTRAP_AU_TIMEOUT_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        retain_decoder_seed: bool = False,
     ) -> None:
         self._max_packets = max(1, max_packets)
         self._max_bytes = max(1, max_bytes)
@@ -412,6 +639,40 @@ class _H264BootstrapCache:
         self._last_key_by_ssrc: dict[int, tuple[int, int]] = {}
         self._live_tail: tuple[int, int, int] | None = None
         self._tail_ordered = False
+        self._decoder_seed: tuple[bytes, tuple[bytes, bytes]] | None = None
+        self._seed_ssrc: int | None = None
+        self._seed_ineligible = not retain_decoder_seed
+        self._seed_sps: bytes | None = None
+        self._seed_pps_by_id: dict[int, bytes] = {}
+
+    def _observe_seed_parameters(self, nals: Sequence[bytes]) -> bool:
+        for nal in nals:
+            kind = nal[0] & 0x1F
+            if kind == 7:
+                if len(nal) > 4096 or _seed_sps_id(nal) is None:
+                    return False
+                if self._seed_sps is not None and self._seed_sps != nal:
+                    return False
+                self._seed_sps = nal
+            elif kind == 8:
+                info = _seed_pps_info(nal)
+                if len(nal) > 4096 or info is None or self._seed_sps is None:
+                    return False
+                if info[1] != _seed_sps_id(self._seed_sps):
+                    return False
+                known = self._seed_pps_by_id.get(info[0])
+                if known is not None and known != nal:
+                    return False
+                if known is None:
+                    if len(self._seed_pps_by_id) >= 4:
+                        return False
+                    self._seed_pps_by_id[info[0]] = nal
+        return True
+
+    def decoder_seed(self) -> bytes | None:
+        if self._seed_ineligible or self._decoder_seed is None:
+            return None
+        return self._decoder_seed[0]
 
     def snapshot(self) -> tuple[bytes, ...]:
         packets: list[bytes] = []
@@ -512,20 +773,49 @@ class _H264BootstrapCache:
         if rtp is None or rtp.payload_type != H264_PAYLOAD_TYPE:
             self._tail_ordered = False
             return
+        if not self._seed_ineligible and self._seed_ssrc is None:
+            self._seed_ssrc = rtp.ssrc
+        elif not self._seed_ineligible and self._seed_ssrc != rtp.ssrc:
+            # Even switch->revert cannot identify a queued PyAV AU reliably.
+            self._seed_ineligible = True
+            self._decoder_seed = None
+        # Inspect identity even for late/reordered packets: they can still be
+        # forwarded to the decoder by the existing shim. Never let a change
+        # and revert make an earlier seed eligible again.
+        nal_types, usable = _h264_payload_nal_types(rtp.payload)
+        raw_nal_type = rtp.payload[0] & 0x1F if rtp.payload else 0
         tail = self._live_tail
+        reordered = tail is not None and tail[0] == rtp.ssrc and (
+            (advance := (rtp.sequence - tail[1]) & 0xFFFF) == 0 or advance >= 0x8000
+        )
+        if not self._seed_ineligible:
+            if not usable and raw_nal_type == 24:
+                self._seed_ineligible = True
+            elif 7 in nal_types or 8 in nal_types:
+                found = _depacketize_seed_packets((packet,))
+                if found is None or not self._observe_seed_parameters(found):
+                    self._seed_ineligible = True
+            if (self._decoder_seed is None or reordered) and 6 in nal_types:
+                found = _depacketize_seed_packets((packet,))
+                if found is None or any(
+                    (nal[0] & 0x1F) == 6 and any(_sei_recovery_point_status(nal[1:]))
+                    for nal in found
+                ):
+                    # No seed existed before the first recovery point, or a
+                    # late recovery may precede the seed. Never assume that
+                    # the seed precedes the queued live AU in either case.
+                    self._seed_ineligible = True
+            if self._seed_ineligible:
+                self._decoder_seed = None
         # Late duplicates/reordering must not move the live tail backwards
         # and make an old cached IDR eligible for replay again.
-        if tail is not None and tail[0] == rtp.ssrc:
-            advance = (rtp.sequence - tail[1]) & 0xFFFF
-            if advance == 0 or advance >= 0x8000:
-                self._tail_ordered = False
-                return
+        if reordered:
+            self._tail_ordered = False
+            return
         self._live_tail = (rtp.ssrc, rtp.sequence, rtp.timestamp)
         self._tail_ordered = True
-        nal_types, usable = _h264_payload_nal_types(rtp.payload)
         if not usable:
             return
-        raw_nal_type = rtp.payload[0] & 0x1F if rtp.payload else 0
         if raw_nal_type != 28 and 7 in nal_types and len(packet) <= self._max_bytes:
             self._last_sps = packet
         if raw_nal_type != 28 and 8 in nal_types and len(packet) <= self._max_bytes:
@@ -574,6 +864,12 @@ class _H264BootstrapCache:
             return
         self._open_units.pop(key, None)
         if unit.has_idr:
+            if not self._seed_ineligible and self._decoder_seed is None:
+                seed = _decoder_seed_from_idr(
+                    unit.packets, tuple(p for p in (self._last_sps, self._last_pps) if p is not None)
+                )
+                if seed is not None and len(seed[0]) <= self._max_bytes:
+                    self._decoder_seed = seed
             self._last_idr_au = tuple(unit.packets)
             self._last_idr_key = key
             self._last_idr_first_sequence = unit.first_sequence
@@ -832,6 +1128,7 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
         bootstrap_max_packets: int = DEFAULT_BOOTSTRAP_MAX_PACKETS,
         bootstrap_max_bytes: int = DEFAULT_BOOTSTRAP_MAX_BYTES,
         bootstrap_au_timeout_seconds: float = DEFAULT_BOOTSTRAP_AU_TIMEOUT_SECONDS,
+        retain_decoder_seed: bool = False,
     ) -> None:
         self._rewriter = rewriter
         ports = tuple(output_ports) if output_ports is not None else ()
@@ -850,6 +1147,7 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
             max_packets=bootstrap_max_packets,
             max_bytes=bootstrap_max_bytes,
             au_timeout_seconds=bootstrap_au_timeout_seconds,
+            retain_decoder_seed=retain_decoder_seed,
         )
         self._activation_queues: dict[int, list[bytes]] = {}
         self._first_rtp_logged = False
@@ -1086,6 +1384,9 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
         self.last_error = "udp_error"
         self._rewriter.last_error = "udp_error"
 
+    def decoder_seed(self) -> bytes | None:
+        return self._bootstrap_cache.decoder_seed()
+
     def activate_output_port(self, port: int) -> bool:
         for sink in self._sinks:
             if sink.port != port:
@@ -1180,6 +1481,7 @@ class H264RecoveryRtpShim:
         bootstrap_max_packets: int = DEFAULT_BOOTSTRAP_MAX_PACKETS,
         bootstrap_max_bytes: int = DEFAULT_BOOTSTRAP_MAX_BYTES,
         bootstrap_au_timeout_seconds: float = DEFAULT_BOOTSTRAP_AU_TIMEOUT_SECONDS,
+        retain_decoder_seed: bool = False,
     ) -> None:
         self._host = host
         self._input_port = input_port
@@ -1198,6 +1500,7 @@ class H264RecoveryRtpShim:
         self._bootstrap_max_packets = bootstrap_max_packets
         self._bootstrap_max_bytes = bootstrap_max_bytes
         self._bootstrap_au_timeout_seconds = bootstrap_au_timeout_seconds
+        self._retain_decoder_seed = retain_decoder_seed
         self._input_transport: asyncio.DatagramTransport | None = None
         self._output_transports: tuple[asyncio.DatagramTransport, ...] = ()
         self._protocol: RecoveryRtpShimProtocol | None = None
@@ -1287,6 +1590,7 @@ class H264RecoveryRtpShim:
                 bootstrap_max_packets=self._bootstrap_max_packets,
                 bootstrap_max_bytes=self._bootstrap_max_bytes,
                 bootstrap_au_timeout_seconds=self._bootstrap_au_timeout_seconds,
+                retain_decoder_seed=self._retain_decoder_seed,
             )
             input_transport, _ = await endpoint_factory(
                 lambda: protocol,
@@ -1331,6 +1635,10 @@ class H264RecoveryRtpShim:
         self._output_transports = ()
         self._protocol = None
         await asyncio.sleep(0)
+
+    def decoder_seed(self) -> bytes | None:
+        protocol = self._protocol
+        return protocol.decoder_seed() if protocol is not None else None
 
     async def async_activate_output_port(self, port: int) -> None:
         protocol = self._protocol

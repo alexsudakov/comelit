@@ -615,3 +615,175 @@ def test_bootstrap_does_not_replay_incomplete_fragment_with_marker():
     assert protocol.activate_output_port(18099)
     assert late.packets == []
     assert ha.packets == [fragment]
+
+
+@pytest.mark.parametrize("mode", ["single", "prefix_wrap", "stap", "fu"])
+def test_decoder_seed_uses_original_complete_idr_without_replaying_history(mode):
+    protocol, _, ha, late = _protocol(retain_decoder_seed=True)
+    sps, pps, idr = b"\x67\x42\x80\x1e\x80", b"\x68\xee", b"\x65\xb8\x99\x55"
+    if mode == "single":
+        packets = [_rtp_packet(1, 100, sps), _rtp_packet(2, 100, pps),
+                   _rtp_packet(3, 100, idr, marker=True)]
+    elif mode == "prefix_wrap":
+        packets = [_rtp_packet(65534, 90, sps, marker=True),
+                   _rtp_packet(65535, 91, pps, marker=True),
+                   _rtp_packet(0, 100, idr, marker=True)]
+    elif mode == "stap":
+        packets = [_rtp_packet(1, 100, _stap_a(sps, pps, idr), marker=True)]
+    else:
+        packets = [_rtp_packet(1, 100, _stap_a(sps, pps)),
+                   _rtp_packet(2, 100, _fu_a(5, idr[1:2], start=True)),
+                   _rtp_packet(3, 100, _fu_a(5, idr[2:3])),
+                   _rtp_packet(4, 100, _fu_a(5, idr[3:], end=True), marker=True)]
+    for packet in packets:
+        protocol.datagram_received(packet, ("127.0.0.1", 1))
+    assert protocol.decoder_seed() == b"".join(b"\0\0\0\1"+nal for nal in (sps, pps, idr))
+    # The independent seed accessor must not send anything to either RTP sink.
+    assert ha.packets == packets and late.packets == []
+    tail = _rtp_packet((int.from_bytes(packets[-1][2:4], "big")+1)&65535,
+                       200, b"\x41\xc0", marker=True)
+    protocol.datagram_received(tail, ("127.0.0.1", 1))
+    protocol.activate_output_port(18099)
+    assert late.packets == []  # the old gap protection remains active
+    assert protocol.decoder_seed() is not None
+
+
+@pytest.mark.parametrize("bad", ["gap", "unfinished", "not_first_slice", "foreign_ssrc", "bad_stap", "mixed_vcl"])
+def test_decoder_seed_rejects_malformed_or_wrong_access_unit(bad):
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    sps, pps = b"\x67\x42\x80\x1e\x80", b"\x68\xee"
+    prefix = [_rtp_packet(1, 100, sps), _rtp_packet(2, 100, pps)]
+    if bad == "gap":
+        tail = [_rtp_packet(3, 100, _fu_a(5, b"\x88", start=True)),
+                _rtp_packet(5, 100, _fu_a(5, b"x", end=True), marker=True)]
+    elif bad == "unfinished":
+        tail = [_rtp_packet(3, 100, _fu_a(5, b"\x88", start=True), marker=True)]
+    elif bad == "not_first_slice":
+        tail = [_rtp_packet(3, 100, b"\x65\x40", marker=True)]
+    elif bad == "foreign_ssrc":
+        tail = [_rtp_packet(3, 100, b"\x65\xb8", marker=True, ssrc=1)]
+    elif bad == "bad_stap":
+        tail = [_rtp_packet(3, 100, b"\x78\x00\x02\x65", marker=True)]
+    else:
+        tail = [_rtp_packet(3, 100, b"\x65\xb8"),
+                _rtp_packet(4, 100, b"\x41\xc0", marker=True)]
+    for packet in prefix + tail:
+        cache.observe_packet(packet)
+    assert cache.decoder_seed() is None
+
+
+@pytest.mark.parametrize("change", ["ssrc", "sps", "pps"])
+def test_decoder_seed_invalidates_for_owner_stream_identity_change_even_after_revert(change):
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    sps, pps, idr = b"\x67\x42\x80\x1e\x80", b"\x68\xee", b"\x65\xb8"
+    au = _stap_a(sps, pps, idr)
+    cache.observe_packet(_rtp_packet(1, 100, au, marker=True))
+    assert cache.decoder_seed() is not None
+    if change == "ssrc":
+        changed = _rtp_packet(2, 200, b"\x41\xc0", marker=True, ssrc=1)
+    elif change == "sps":
+        changed = _rtp_packet(2, 200, b"\x67\x42\x80\x1f\x80", marker=True)
+    else:
+        changed = _rtp_packet(2, 200, b"\x68\xef", marker=True)
+    cache.observe_packet(changed)
+    assert cache.decoder_seed() is None
+    cache.observe_packet(_rtp_packet(3, 300, au, marker=True))
+    assert cache.decoder_seed() is None
+
+
+def test_decoder_seed_is_frozen_before_current_recovery_not_replaced_by_later_idr():
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    sps, pps = b"\x67\x42\x80\x1e\x80", b"\x68\xee"
+    cache.observe_packet(_rtp_packet(1, 100, _stap_a(sps, pps, b"\x65\xb8\x01"), marker=True))
+    first = cache.decoder_seed()
+    assert first is not None
+    cache.observe_packet(_rtp_packet(2, 200, _stap_a(sps, pps, b"\x65\xb8\x02"), marker=True))
+    assert cache.decoder_seed() == first
+
+
+def test_decoder_seed_cannot_be_created_after_first_recovery_seen():
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    sps, pps = b"\x67\x42\x80\x1e\x80", b"\x68\xee"
+    cache.observe_packet(_rtp_packet(1, 100, _stap_a(sps, pps, h264.build_recovery_point_sei_nal(), b"\x41\xb8"), marker=True))
+    cache.observe_packet(_rtp_packet(2, 200, _stap_a(sps, pps, b"\x65\xb8"), marker=True))
+    assert cache.decoder_seed() is None
+
+
+@pytest.mark.parametrize("bad", [b"\x67\x42\x80\x1f\x80", b"\x78\x00\x04\x67\x42"])
+def test_decoder_seed_rejects_reordered_changed_or_malformed_parameter_packet(bad):
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    au = _stap_a(b"\x67\x42\x80\x1e\x80", b"\x68\xee", b"\x65\xb8")
+    cache.observe_packet(_rtp_packet(10, 100, au, marker=True))
+    assert cache.decoder_seed() is not None
+    cache.observe_packet(_rtp_packet(9, 90, bad, marker=True))
+    cache.observe_packet(_rtp_packet(11, 200, au, marker=True))
+    assert cache.decoder_seed() is None
+
+
+def test_decoder_seed_invalidates_for_reordered_earlier_recovery():
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    sps, pps = b"\x67\x42\x80\x1e\x80", b"\x68\xee"
+    cache.observe_packet(_rtp_packet(10, 200, _stap_a(sps, pps, b"\x65\xb8"), marker=True))
+    assert cache.decoder_seed() is not None
+    cache.observe_packet(_rtp_packet(8, 100, _stap_a(sps, pps, h264.build_recovery_point_sei_nal(), b"\x41\xb8"), marker=True))
+    assert cache.decoder_seed() is None
+
+
+@pytest.mark.parametrize("kind", [19, 20, 21])
+def test_seed_and_recovery_reject_extension_vcl_nal(kind):
+    sps, pps = b"\x67\x42\x80\x1e\x80", b"\x68\xee"
+    extended = bytes([kind, 0x88])
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    cache.observe_packet(_rtp_packet(1, 100, _stap_a(sps, pps, b"\x65\xb8", extended), marker=True))
+    assert cache.decoder_seed() is None
+    assert not h264.is_h264_intra_recovery_access_unit([sps, pps, h264.build_recovery_point_sei_nal(), b"\x41\xb8", extended])
+
+
+def _test_seed_pps(pid, sid=0):
+    bits = h264._BitWriter()
+    bits.write_ue(pid); bits.write_ue(sid)
+    bits.write_bit(0); bits.write_bit(0); bits.write_ue(0)
+    return b"\x68" + bits.rbsp_bytes()
+
+
+def test_decoder_seed_actual_distinct_pps_ids_same_sps_permitted():
+    # Parameter-set metadata from the observed 320x240 Baseline stream; no
+    # camera pixels, recorded slice, or private capture is in this fixture.
+    sps = bytes.fromhex("6742801e89954283f401")
+    pps1, pps2 = bytes.fromhex("6853839dc8"), bytes.fromhex("687386dc80")
+    idr, recovery = b"\x65\xb4", b"\x41\xb6"  # intra slices referencing PPS 1 / 2
+    seed_nals = [sps, pps1, idr]
+    live_nals = [sps, pps2, h264.build_recovery_point_sei_nal(), recovery]
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    cache.observe_packet(_rtp_packet(1, 100, _stap_a(*seed_nals), marker=True))
+    seed = cache.decoder_seed()
+    assert seed is not None
+    cache.observe_packet(_rtp_packet(2, 200, _stap_a(*live_nals), marker=True))
+    assert cache.decoder_seed() == seed
+    assert h264.compatible_h264_seed_parameters(seed_nals, live_nals)
+    assert not h264.compatible_h264_seed_parameters(seed_nals, live_nals[:-1]+[b"\x41\xb4"])
+    assert not h264.compatible_h264_seed_parameters(seed_nals, [sps, pps1, pps2, recovery])
+    assert not h264.compatible_h264_seed_parameters(seed_nals, [sps, pps1+b"\x01", idr])
+    cache.observe_packet(_rtp_packet(3, 300, pps2+b"\x01", marker=True))
+    assert cache.decoder_seed() is None
+
+
+@pytest.mark.parametrize("reason", ["unknown_sps", "fifth_id", "redefine_before_seed", "wrong_slice_pps"])
+def test_decoder_seed_pps_binding_and_bounded_identity(reason):
+    sps = b"\x67\x42\x80\x1e\x80"
+    pps0 = _test_seed_pps(0)
+    cache = h264._H264BootstrapCache(retain_decoder_seed=True)
+    if reason == "redefine_before_seed":
+        cache.observe_packet(_rtp_packet(1, 100, _stap_a(sps, pps0), marker=True))
+        cache.observe_packet(_rtp_packet(2, 200, _stap_a(sps, pps0+b"a", b"\x65\xb8"), marker=True))
+    elif reason == "wrong_slice_pps":
+        cache.observe_packet(_rtp_packet(1, 100, _stap_a(sps, pps0, b"\x65\xb4"), marker=True))
+    else:
+        cache.observe_packet(_rtp_packet(1, 100, _stap_a(sps, pps0, b"\x65\xb8"), marker=True))
+        assert cache.decoder_seed() is not None
+        if reason == "unknown_sps":
+            cache.observe_packet(_rtp_packet(2, 200, _test_seed_pps(1, 1), marker=True))
+        else:
+            for i in range(1, 5):
+                cache.observe_packet(_rtp_packet(i+1, 100+i*100, _test_seed_pps(i), marker=True))
+    assert cache.decoder_seed() is None
