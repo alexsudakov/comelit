@@ -399,6 +399,7 @@ def test_panel_ring_package_uses_authoritative_call_and_bounded_fully_commands()
     setup = _read("docs/panelpro-setup.md")
     assert "event_type: comelit_ring" in package
     assert "event_type: comelit_panel_mute" in package
+    assert package.count("body.get(\'currentPage\', body.get(\'currentPageUrl\'))") == 3
     assert "entity_id: sensor.comelit_call_state" in package
     assert "trigger.event.data.get('synthetic') != true" in package
     assert "states('input_text.comelit_panel_last_ring') != event_id" in package
