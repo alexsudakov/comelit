@@ -1852,31 +1852,58 @@ async function main() {
     await toggle.click();
     await page.evaluate(() => window.__previewState.resolve(11, "ready"));
     await page.waitForFunction(index => window.__webcodecs.sockets[index + 1]?.sent.length === 1, hostBase);
-    const liveResume = await page.evaluate(async index => {
+    // A positive SDK property alone is not an activation event. The host
+    // explicitly latches deactivation; a real activated event starts exactly
+    // one fresh resume read, whose response controls the retained viewer.
+    const liveResumeRead = await page.evaluate(async index => {
       const card = document.querySelector("#comelitCard");
       const viewer = card._intercomViewerElement;
       const socket = window.__webcodecs.sockets[index + 1];
+      const fixture = window.__previewState;
       socket.emitText({type: "intercom_media_ready", viewer_activity: true});
       window.Telegram.WebApp.isActive = false;
-      window.__previewState.events.deactivated();
+      fixture.events.deactivated();
       const blocked = viewer._presentationBlocked;
+      const before = fixture.responses.length;
       window.Telegram.WebApp.isActive = true;
-      const resumed = card._resumeEntrance();
-      window.__previewState.resolve(12, "ready", true);
-      await resumed;
-      return blocked && !viewer._presentationBlocked && viewer.liveSocket === socket;
+      await card._resumeEntrance(); // Missing activated event cannot admit media.
+      if (fixture.responses.length !== before || !viewer._presentationBlocked)
+        throw new Error("Resume admitted without SDK activated event");
+      fixture.events.activated();
+      return {before,blocked};
     }, hostBase);
-    assert.equal(liveResume, true);
-    const retiredResume = await page.evaluate(async () => {
-      const card = document.querySelector("#comelitCard");
-      const socket = card._intercomViewerElement.liveSocket;
-      window.__previewState.events.deactivated();
-      const resumed = card._resumeEntrance();
-      window.__previewState.resolve(13, "ready"); // Native owner is already gone.
-      await resumed;
-      return !card._intercomViewerOpen && socket.readyState === WebSocket.CLOSED;
+    assert.equal(liveResumeRead.blocked, true);
+    await page.waitForFunction(index => typeof window.__previewState.responses[index] === "function",liveResumeRead.before);
+    await page.evaluate(index => {
+      const fixture = window.__previewState;
+      if (fixture.responses.length !== index + 1) throw new Error("Overlapping foreground reads");
+      fixture.resolve(index,"ready",true);
+    },liveResumeRead.before);
+    await page.waitForFunction(() => !document.querySelector("#comelitCard")._entranceResuming);
+    assert.equal(await page.evaluate(index => {
+      const viewer=document.querySelector("#comelitCard")._intercomViewerElement;
+      return !!viewer && !viewer._presentationBlocked && viewer.liveSocket===window.__webcodecs.sockets[index+1];
+    },hostBase),true);
+    const retiredRead = await page.evaluate(() => {
+      const fixture = window.__previewState;
+      const before=fixture.responses.length;
+      window.Telegram.WebApp.isActive=false;
+      fixture.events.deactivated();
+      window.Telegram.WebApp.isActive=true;
+      fixture.events.activated();
+      return before;
     });
-    assert.equal(retiredResume, true);
+    await page.waitForFunction(index => typeof window.__previewState.responses[index] === "function",retiredRead);
+    await page.evaluate(index => {
+      const fixture=window.__previewState;
+      if (fixture.responses.length !== index + 1) throw new Error("Overlapping foreground reads");
+      fixture.resolve(index,"ready"); // Native owner is already gone.
+    },retiredRead);
+    await page.waitForFunction(() => !document.querySelector("#comelitCard")._entranceResuming);
+    assert.equal(await page.evaluate(index => {
+      const card=document.querySelector("#comelitCard");
+      return !card._intercomViewerOpen && window.__webcodecs.sockets[index+1].readyState===WebSocket.CLOSED;
+    },hostBase),true);
     assert.equal(await toggle.isDisabled(), false);
     assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 2);
 
@@ -1895,7 +1922,9 @@ async function main() {
           return originalTimeout(callback, delay, ...args);
         };
         if (foreground) {
+          window.Telegram.WebApp.isActive=false;
           fixture.events.deactivated();
+          window.Telegram.WebApp.isActive=true;
           fixture.events.activated();
           return fixture.responses.length - 1;
         }
