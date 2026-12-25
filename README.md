@@ -13,6 +13,8 @@ Category: Integration
 
 Release **1.9.1** adds incoming-call Answer, full-duplex audio with explicit microphone control, and confirmed call completion from the Telegram Mini App. See [release notes](docs/releases/1.9.1.md) for changes and validation limits.
 
+Prerelease **1.10.0b21** separates audio and call controls from recoverable failures of entrance video in the compact Mini App. Once the same native media lease is admitted, Answer and audio need not wait for a decoded frame. Explicit video retry preserves the audio/control lease. [Release notes](docs/releases/1.10.0b21.md).
+
 Prerelease **1.10.0b20** unifies the compact Telegram and paired-browser Mini App layout, adapts the controls to screen aspect ratio, and preserves separate host authentication and audio profiles. See [release notes](docs/releases/1.10.0b20.md). Physical acceptance remains pending.
 
 Prerelease **1.10.0b18** adds a separate explicit full-clip visitor-audio opt-in (up to 30 seconds; existing 20-second consent unchanged). It aligns AAC duration to the actual Ring video and validates every H.264 packet, codec configuration and timing before replacement. Source-decoder and RTP sequence-hole counters distinguish upstream corruption from mux changes; no video reconstruction or new upstream session. [Release notes](docs/releases/1.10.0b18.md).
