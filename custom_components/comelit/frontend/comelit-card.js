@@ -82,6 +82,7 @@ class ComelitCard extends HTMLElement {
     };
     this._onEntrancePageShow = () => this._resumeEntrance();
     this._onWallBlur = () => {
+      if (this._hass?.comelitHostNativeForeground?.() === true) return;
       this._stopPanelSurveillance("Просмотр приостановлен. Выберите камеру.");
       if (this._wallLayout && ((this._entranceIntent && !this._entranceIntent.eventId) ||
           this._entranceChecking)) this._pauseEntrance();
@@ -1196,9 +1197,14 @@ class ComelitCard extends HTMLElement {
       this._activeTab === "surveillance");
   }
 
+  _wallForeground() {
+    return !document.hidden && this._hass?.comelitHostActive?.() !== false &&
+      (this._hass?.comelitHostForeground?.() ?? document.hasFocus());
+  }
+
   _wallSurveillanceCanOpen(entityId) {
-    if (!this._wallSurveillanceActive() || !this.isConnected || document.hidden ||
-        !document.hasFocus() || this._hass.comelitStateFresh !== true ||
+    if (!this._wallSurveillanceActive() || !this.isConnected ||
+        !this._wallForeground() || this._hass.comelitStateFresh !== true ||
         this._hass.comelitHostActive?.() === false) return false;
     const call = this._callPresentation();
     return call.state === "idle" && !call.eventId && !call.mediaAttached &&
@@ -1450,8 +1456,7 @@ class ComelitCard extends HTMLElement {
     const call = this._callPresentation();
     const camera = this._cameraPresentation(model);
     return this._wallLayout && this.isConnected &&
-      this._hass?.comelitStateFresh === true && !document.hidden && document.hasFocus() &&
-      this._hass?.comelitHostActive?.() !== false &&
+      this._hass?.comelitStateFresh === true && this._wallForeground() &&
       call.state === "idle" && !call.eventId && !call.mediaAttached &&
       camera.channelState === "idle" && !this._entranceIntent &&
       !this._intercomViewerElement && this._canOpenEntrance(model);
@@ -1487,7 +1492,10 @@ class ComelitCard extends HTMLElement {
       return;
     }
     if (this._callPresentation().state === "idle") {
-      if (!this._wallIdlePreviewReady()) return;
+      if (this._entranceChecking || !this._wallIdlePreviewReady()) return;
+      this._wallPreviewEpochUsed = this._hass?.comelitPreviewEpoch;
+      this._hass?.comelitRetirePreview?.();
+      this._wallPreviewTabRequested = false;
       this._wallPreviewAttempted = true;
       this._toggleEntrance();
     } else this._openWallAttached();
@@ -1535,9 +1543,12 @@ class ComelitCard extends HTMLElement {
     if (idle && !viewer && !this._entranceIntent && target) {
       if (!camera.available) target.textContent = "Камера недоступна";
       else if (!target.textContent.trim() || target.textContent === "Камера недоступна" ||
-          target.textContent === "Подключение камеры…") target.textContent = this._entranceChecking
+          target.textContent === "Подключение камеры…" || target.textContent === "Ожидаем подключения" ||
+          target.textContent === "Нажмите «Подключить видео»") target.textContent = this._entranceChecking
         ? "Подключение камеры…" : this._intercomChannelBusyLabel(this._intercomModel()) ||
-          (this._wallPreviewAttempted ? "Видео недоступно" : "Ожидаем подключения");
+          (this._wallPreviewAttempted ? "Видео недоступно" :
+            this._hass?.comelitPanel === false && this._wallIdlePreviewReady()
+              ? "Нажмите «Подключить видео»" : "Ожидаем подключения");
     }
     set("mute-ring", ringing && Boolean(this._hass.comelitPanelMute), !mute.disabled,
       mute.accepted ? "Запрос принят" : "Откл. звонок", "bell");
@@ -1823,7 +1834,7 @@ class ComelitCard extends HTMLElement {
     }
     const model = this._intercomModel();
     if (!this._canOpenEntrance(model) ||
-        (this._wallLayout && (this._hass.comelitStateFresh !== true || !document.hasFocus()))) return;
+        (this._wallLayout && (this._hass.comelitStateFresh !== true || !this._wallForeground()))) return;
     const camera = this._cameraPresentation(model);
     const call = this._callPresentation();
     if (call.state !== requested.state || call.eventId !== requested.eventId ||
@@ -1890,10 +1901,11 @@ class ComelitCard extends HTMLElement {
         this.endEntranceViewing();
         this._entranceParkUntil = 0;
         this._wallPreviewEpochUsed = this._hass.comelitPreviewEpoch;
+        this._hass.comelitRetirePreview?.();
       }
       if (this._activeTab === "surveillance") this._stopPanelSurveillance();
       if (nextTab === "surveillance") {
-        if (this._hass.comelitStateFresh !== true || document.hidden || !document.hasFocus()) return;
+        if (this._hass.comelitStateFresh !== true || !this._wallForeground()) return;
         const cameras = this._surveillanceEntities();
         if (!cameras.some(camera => camera.entityId === this._selectedCamera && camera.available))
           this._selectedCamera = (cameras.find(camera => camera.available) || cameras[0])?.entityId;
@@ -2190,7 +2202,8 @@ class ComelitCard extends HTMLElement {
         target !== this.shadowRoot.querySelector("#intercom-viewer")
       ) return;
       if (this._entranceBlocked || document.hidden ||
-          (this._wallLayout && !intent.eventId && !document.hasFocus())) {
+          (this._wallLayout && (!this._hass.comelitStateFresh ||
+            this._hass?.comelitHostActive?.() === false || (!intent.eventId && !this._wallForeground())))) {
         this.endEntranceViewing();
         this._updateDynamicState();
         return;
