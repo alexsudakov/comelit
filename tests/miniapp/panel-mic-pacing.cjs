@@ -470,7 +470,91 @@ async function verifyPanelAnswerAndPreview() {
   console.log("PANEL_ANSWER_PREVIEW=PASS epoch, gesture, ACK/phase/binding, disabled track, cancellation, denial");
 }
 
+async function verifyIndependentVideoLifetime() {
+  for (const wallPanel of [true, false]) {
+    const f = fixture();
+    Object.assign(f.viewer, {
+      wallPanel, compactControls:true, _embedded:true,
+      _hass:{comelitMiniApp:true,comelitStateFresh:true},
+      _selectedCamera:()=>({kind:"intercom_entrance"}),
+      _videoGeneration:0,_videoIndependentAdmitted:true,
+      _videoFailed:false,_videoConfig:null,_videoRetryGeneration:0,_videoRetryPending:false,_audioAvailable:true,
+      _activityTimer:null,_timer:null,_pendingBinary:[],_pendingReceives:[],_pendingDecodeStarts:[],_emitFinal(){},_notifyEmbeddedTerminal(){},
+    });
+    f.viewer._stats.intercomMediaReadyAt=100;
+    const processor=f.viewer._micProcessor;
+    f.viewer._armVideoTimeout(f.socket);
+    f.advance(f.now()+15001);
+    assert.equal(f.viewer.wallControlState().videoRetry,true);
+    assert.equal(f.viewer.liveSocket,f.socket);
+    assert.equal(f.viewer._micProcessor,processor);
+    assert.equal(f.track.readyState,"live");
+    assert.deepEqual(f.commands.filter(x=>x.type.startsWith("video")), [{type:"video_pause"}]);
+    await f.viewer.retryVideo();
+    assert.equal(f.viewer.wallControlState().videoRetry,false);
+    assert.deepEqual(f.commands.filter(x=>x.type.startsWith("video")), [{type:"video_pause"},{type:"video_retry",generation:1}]);
+    f.viewer._handleBinary(new ArrayBuffer(1));
+    assert.equal(f.viewer.liveSocket,null,"malformed protocol must still stop the entire session");
+    assert.equal(f.track.readyState,"ended");
+  }
+  const f = fixture();
+  const drawn = [], decoded = [], discarded = [];
+  Object.assign(f.viewer, {
+    wallPanel:true,compactControls:true,_embedded:true,
+    _hass:{comelitMiniApp:true,comelitPanel:true,comelitStateFresh:true},
+    _selectedCamera:()=>({kind:"intercom_entrance"}),
+    _videoGeneration:0,_videoIndependentAdmitted:true,_helloReceived:true,
+    _videoFailed:true,_videoConfig:{codec:"avc1.42E01E"},_videoRetryGeneration:0,
+    _videoRetryPending:false,_audioAvailable:true,_activityTimer:null,_timer:null,
+    _decoder:null,_pendingBinary:[],_pendingReceives:[],_pendingDecodeStarts:[],
+    _drawFrame:frame=>drawn.push(frame.timestamp),_emitFinal(){},_notifyEmbeddedTerminal(){},
+    _refreshCounters(){},
+  });
+  f.viewer._stats.intercomMediaReadyAt=100;
+  f.viewer._stats.attachedWebCodecs=true;
+  // Synthetic decoder models WebView107 rejecting a recovery-point AU as
+  // its first chunk until a compatible IDR has initialized the decoder.
+  Object.assign(f.browser,{
+    ArrayBuffer,Uint8Array,DataView,
+    atob:value=>Buffer.from(value,"base64").toString("binary"),
+    EncodedVideoChunk:class {constructor(init){Object.assign(this,init);}},
+    VideoDecoder:class {
+      static async isConfigSupported(){return {supported:true};}
+      constructor(callbacks){this.callbacks=callbacks;this.state="configured";this.decodeQueueSize=0;this.seeded=false;}
+      configure(){}
+      decode(chunk){
+        const nal=new Uint8Array(chunk.data)[4]&31;
+        if (nal===5) this.seeded=true;
+        if (!this.seeded) throw Error("legacy decoder requires IDR");
+        decoded.push([chunk.timestamp,nal]);
+        this.callbacks.output({timestamp:chunk.timestamp,close(){discarded.push(chunk.timestamp);}});
+      }
+      close(){this.state="closed";}
+    },
+  });
+  const frame = new ArrayBuffer(42);
+  const data = new DataView(frame);
+  data.setUint8(0,2);data.setUint8(1,1|4);data.setUint32(4,1);data.setUint32(12,33333);data.setUint32(32,6);
+  new Uint8Array(frame,36).set([0,0,0,1,0x06,0x88]);
+  await f.viewer.retryVideo();
+  f.viewer._handleBinary(frame);
+  await f.viewer._handleText(JSON.stringify({type:"video_retry_ready",generation:0}),f.socket);
+  await f.viewer._handleText(JSON.stringify({type:"video_unavailable",generation:0,code:"source_unavailable"}),f.socket);
+  assert.equal(f.viewer._decoder,null);
+  assert.equal(f.viewer._pendingBinary.length,0);
+  const decoder_seed=Buffer.from([0,0,0,1,0x65,0x88]).toString("base64");
+  await f.viewer._handleText(JSON.stringify({type:"video_retry_ready",generation:1,decoder_seed}),f.socket);
+  f.viewer._handleBinary(frame);
+  assert.deepEqual(decoded,[[-1,5],[33333,6]]);
+  assert.deepEqual(discarded,[-1],"historical IDR must never be displayed");
+  assert.deepEqual(drawn,[33333]);
+  assert.equal(f.viewer.liveSocket,f.socket);
+  assert.equal(f.track.readyState,"live");
+  console.log("INDEPENDENT_VIDEO_LIFETIME=PASS timeout, retry, same microphone, stale data rejected, legacy decoder seed, malformed protocol terminal");
+}
+
 async function verifyPanelMicPacing() {
+  await verifyIndependentVideoLifetime();
   await verifyPanelWorklet();
   await verifyPanelAnswerAndPreview();
   // 10 normal 93 ms blocks, noninteger resampling; the original callback

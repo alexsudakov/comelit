@@ -6692,3 +6692,287 @@ def test_panel_home_requires_paired_same_origin_idle_epoch():
             await view.post(_FakeRequest({}, token=token))
         assert len(events) == 1 and not hass.services.calls
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("termination, panel_seed", [
+    ("owner", None), ("authorization", None), ("inactive", None),
+    ("close", None), ("exit", None), ("close", "valid"), ("close", "missing"),
+])
+def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(monkeypatch, termination, panel_seed):
+    """Only video can fail on an admitted Mini App native audio/control owner."""
+    controller, hass = _controller(surveillance_label="Outside")
+    manager, _ = _install_webcodecs_entrance_runtime(hass)
+    coordinator = _install_attached_ring_coordinator(hass, inbound_call=True)
+    runtime = hass.data[controller_mod.DOMAIN][controller_mod.DATA_RUNTIMES]["entry-1"]
+    runtime_mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_av_independent_runtime"
+    )._load_component_module(str(ROOT), "runtime")
+    registry = webcodecs_mod.WebCodecsSessionRegistry()
+    monkeypatch.setattr(webcodecs_mod, "SESSION_REGISTRY", registry)
+    if termination == "inactive":
+        monkeypatch.setattr(webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.2)
+
+    class Request(dict, _FakeRequest):
+        def __init__(self, token):
+            _FakeRequest.__init__(self, {}, token=token)
+            self.query = {"av_independent": "1", **({"decoder_seed": "idr-v1"} if panel_seed else {})}
+
+    class Socket(_CaptureWebSocket):
+        instances = []
+        next_first = _attached_command()
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.incoming = asyncio.Queue()
+
+        async def __anext__(self):
+            return await self.incoming.get()
+
+        def command(self, payload):
+            self.incoming.put_nowait(_FakeWSMessage(views_mod.WSMsgType.TEXT, json.dumps(payload)))
+
+    monkeypatch.setattr(views_mod.web, "WebSocketResponse", Socket)
+    opened = []
+    closed = asyncio.Event()
+    fail_cleanup = asyncio.Event()
+    feed = asyncio.Queue()
+    start = b"\0\0\0\1"
+    params = start + b"\x67\x42\x80\x1e\x80" + start + b"\x68\xee"
+    idr = params + start + b"\x65\xb8"
+    recovery = params + start + _h264_recovery_mod().build_recovery_point_sei_nal() + start + b"\x41\xb8"
+    def panel_unit(data):
+        return webcodecs_mod.H264AccessUnit(
+            payload=data, keyframe=True, media_pts_us=12345, codec="avc1.42801E",
+        )
+
+    class FailedSource(_AsyncUnitSource):
+        async def __anext__(self):
+            raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
+
+        async def aclose(self):
+            await fail_cleanup.wait()
+            self.closed = True
+            closed.set()
+
+    class HealthySource(_AsyncUnitSource):
+        async def __anext__(self):
+            if self.units:
+                return self.units.pop(0)
+            return await feed.get()
+
+    async def open_sdp(path):
+        opened.append(path)
+        if len(opened) == 1:
+            return FailedSource([])
+        if panel_seed:
+            return HealthySource([panel_unit(recovery)] + ([panel_unit(idr)] if panel_seed == "missing" else []))
+        return HealthySource([unit async for unit in _single_webcodecs_unit(path)])
+
+    monkeypatch.setattr(webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+
+    async def run():
+        owner = runtime_mod.NativeMediaReservation(None, 1)
+        owner.ready = True
+        owner.audio_scope = "a-fixture"
+        native_commands = []
+        owner.audio_command = lambda cmd, data: native_commands.append((cmd, data)) or True
+        coordinator.attached_transport.owner = runtime.attached_media_owner = owner
+        answers = []
+
+        def answer(candidate):
+            assert candidate is owner
+            if owner.answer_requested:
+                return False
+            owner.answer_requested = True
+            answers.append(candidate)
+            owner.call_phase = "in_call"
+            owner.audio_tx_revision = 7
+            owner.audio_rx = "ready"
+            owner.audio_notify()
+            return True
+
+        runtime.request_attached_answer = answer
+        if panel_seed:
+            controller.set_entry(_ConfigEntry(options={
+                "panel_enabled": True, "miniapp_enabled": True,
+                "miniapp_bot_id": "12345678", "miniapp_allowed_user_ids": "424242",
+            }))
+            store = _PanelStore()
+            scope = controller.panel_scope
+            credential = await controller.panel.pair(store, scope, controller.panel.issue(scope))
+            verifier = await controller.panel.authenticate(store, scope, credential)
+            token, _ = controller.sessions.panel_session(verifier)
+            def read_seed(*, owner):
+                assert owner is runtime.attached_media_owner
+                return idr if panel_seed == "valid" else None
+            coordinator.attached_transport.miniapp_decoder_seed = read_seed
+        else:
+            token, _ = controller.sessions.create(424242, 12345678)
+        view = views_mod.MiniAppCameraWebCodecsView(controller)
+        task = asyncio.create_task(view.get(Request(token), "camera.comelit_entrance"))
+        try:
+            sock = await _wait_for(lambda: Socket.instances and Socket.instances[0], ticks=100)
+            await _wait_for(lambda: any(x["type"] == "video_unavailable" for x in _json_texts(sock)), ticks=100)
+            ready = next(x for x in _json_texts(sock) if x["type"] == "intercom_media_ready")
+            assert ready["av_independent"] is True
+            assert ready["call_phase"] == "ringing" and ready["audio_tx"] is False
+            assert not sock.binaries and not owner.audio_mic_enabled and not answers
+            assert registry.active_count() == 1
+
+            sock.command({"type": "answer"})
+            sock.command({"type": "answer"})
+            await _wait_for(lambda: sum(x["type"] == "answer_result" for x in _json_texts(sock)) == 2, ticks=100)
+            assert answers == [owner]
+            assert [x["accepted"] for x in _json_texts(sock) if x["type"] == "answer_result"] == [True, False]
+            sock.command({"type": "audio", "v": 1, "action": "listen"})
+            sock.command({"type": "audio", "v": 1, "action": "claim", "binding": 7})
+            await _wait_for(lambda: owner.audio_mic_enabled, ticks=100)
+            pcm = bytes(320)
+            owner.audio_notify(pcm)
+            await _wait_for(lambda: b"\xa1" + pcm in sock.binaries, ticks=100)
+            assert not any(x["type"] == "hello" for x in _json_texts(sock))
+
+            if termination == "exit":
+                fail_cleanup.set()
+                await closed.wait()
+                await asyncio.sleep(0)
+                exits = []
+                async def exit_call(candidate):
+                    exits.append(candidate)
+                    return True
+                runtime.async_exit_attached_call = exit_call
+                # Both actions can enter the bounded queue before the
+                # handler wakes. The semantic exit must preempt the retry.
+                sock.command({"type": "video_retry", "generation": 1})
+                sock.command({"type": "app_exit"})
+                await asyncio.wait_for(task, timeout=2)
+                await _wait_for(lambda: registry.active_count() == 0, ticks=100)
+                assert exits == [owner]
+                assert len(opened) == 1
+                assert not any(x["type"] == "video_retry_ready" for x in _json_texts(sock))
+                assert not owner.audio_mic_enabled and not owner.audio_listeners
+                return
+
+            # Failed source's old owner has not yet finished closing.
+            sock.command({"type": "video_retry", "generation": 1})
+            await _wait_for(lambda: any(x.get("code") == "retry_not_ready" for x in _json_texts(sock)), ticks=100)
+            assert len(opened) == 1
+            fail_cleanup.set()
+            await closed.wait()
+            await asyncio.sleep(0)
+            sock.command({"type": "video_retry", "generation": 2})
+            await _wait_for(lambda: any(x["type"] == "hello" for x in _json_texts(sock)), ticks=100)
+            await _wait_for(lambda: len([b for b in sock.binaries if b[:1] != b"\xa1"]) == 1, ticks=100)
+            if panel_seed:
+                import base64
+                ack = next(x for x in _json_texts(sock) if x["type"] == "video_retry_ready")
+                first_frame = webcodecs_mod.decode_webcodecs_frame(next(b for b in sock.binaries if b[:1] != b"\xa1"))
+                if panel_seed == "valid":
+                    assert base64.b64decode(ack["decoder_seed"]) == idr
+                    assert first_frame.payload == recovery
+                else:
+                    assert "decoder_seed" not in ack
+                    assert first_frame.payload == idr
+            assert opened == [str(coordinator.attached_transport.miniapp_local_sdp_path)] * 2
+            assert coordinator.attached_transport.activate_miniapp_output_calls == 1
+            assert manager.acquire_calls == []
+            assert owner.audio_mic_enabled
+            assert registry.active_count() == 1
+
+            sock.command({"type": "video_pause"})
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            unit = panel_unit(idr) if panel_seed else [u async for u in _single_webcodecs_unit("")][0]
+            feed.put_nowait(unit)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert len([b for b in sock.binaries if b[:1] != b"\xa1"]) == 1
+            sock.command({"type": "video_retry", "generation": 3})
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            feed.put_nowait(unit)
+            feed.put_nowait(unit)
+            await _wait_for(lambda: len([b for b in sock.binaries if b[:1] != b"\xa1"]) == 2, ticks=100)
+            frames = [webcodecs_mod.decode_webcodecs_frame(b) for b in sock.binaries if b[:1] != b"\xa1"]
+            assert [f.sequence for f in frames] == [1, 2]
+            messages = _json_texts(sock)
+            assert [x["generation"] for x in messages if x["type"] == "video_retry_ready"] == [2, 3]
+            assert next(i for i, x in enumerate(messages) if x["type"] == "hello") < next(
+                i for i, x in enumerate(messages) if x["type"] == "video_retry_ready"
+            )
+            assert sum(x["type"] == "hello" for x in _json_texts(sock)) == 1
+            assert len(opened) == 2
+
+            if termination == "owner":
+                owner.inactive.set()
+            elif termination == "authorization":
+                controller.sessions.delete(token)
+                sock.command({"type": "video_retry", "generation": 4})
+            elif termination == "close":
+                sock.incoming.put_nowait(_FakeWSMessage(views_mod.WSMsgType.CLOSE))
+            await asyncio.wait_for(task, timeout=2)
+            await _wait_for(lambda: registry.active_count() == 0, ticks=100)
+            assert not owner.audio_mic_enabled
+            assert owner.audio_mic is None
+            assert not owner.audio_listeners
+            assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
+            assert len(opened) == 2
+        finally:
+            fail_cleanup.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scope", ["preview", "legacy_miniapp", "ha_card", "surveillance"])
+def test_av_independent_only_authenticated_opted_in_entrance_degrades(monkeypatch, scope):
+    controller, hass = _controller(surveillance_label="Outside")
+    manager, transport = _install_webcodecs_entrance_runtime(hass)
+    runtime_mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_av_independent_preview_runtime"
+    )._load_component_module(str(ROOT), "runtime")
+    registry = webcodecs_mod.WebCodecsSessionRegistry()
+    monkeypatch.setattr(webcodecs_mod, "SESSION_REGISTRY", registry)
+    camera_id = "camera.driveway" if scope == "surveillance" else "camera.comelit_entrance"
+    if scope == "surveillance":
+        hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://example.invalid/live")
+
+    async def source_failed(_):
+        raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
+
+    monkeypatch.setattr(webcodecs_mod, "open_h264_access_unit_source", source_failed)
+    monkeypatch.setattr(webcodecs_mod, "open_h264_sdp_access_unit_source", source_failed)
+
+    async def run():
+        owner = runtime_mod.NativeMediaReservation(None, 1)
+        owner.ready = True
+        owner.audio_scope = "p-fixture"
+        owner.audio_command = lambda *_: True
+        transport.preview_owner = owner
+        token, _ = controller.sessions.create(424242, 12345678)
+        request = _HAEntranceRequest() if scope == "ha_card" else _mse_request(controller, token)
+        if scope != "ha_card":
+            request.query = {}
+        if scope != "legacy_miniapp":
+            request.query["av_independent"] = "1"
+        view = (
+            views_mod.HAEntranceWebCodecsView(controller) if scope == "ha_card"
+            else views_mod.MiniAppCameraWebCodecsView(controller)
+        )
+        with _MSEWebSocketPatch(
+            monkeypatch,
+            _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
+            messages=(("sleep", 0.01), _FakeWSMessage(views_mod.WSMsgType.CLOSE)),
+        ):
+            socket = await view.get(request, camera_id)
+            messages = _json_texts(socket)
+            assert any(x.get("av_independent") is True for x in messages) == (scope == "preview")
+            assert any(x["type"] == "video_unavailable" for x in messages) == (scope == "preview")
+            assert any(x["type"] == "error" for x in messages) == (scope != "preview")
+            await _wait_for(lambda: registry.active_count() == 0, ticks=100)
+        assert manager.start_count == (0 if scope == "surveillance" else 1)
+        assert not owner.audio_listeners
+
+    asyncio.run(run())

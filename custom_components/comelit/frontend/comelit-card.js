@@ -1481,6 +1481,10 @@ class ComelitCard extends HTMLElement {
   }
 
   _retryWallVideo() {
+    if (this._intercomViewerElement?.wallControlState?.().videoRetry) {
+      this._intercomViewerElement.retryVideo();
+      return;
+    }
     if (this._callPresentation().state === "idle") {
       if (!this._wallIdlePreviewReady()) return;
       this._wallPreviewAttempted = true;
@@ -1549,9 +1553,10 @@ class ComelitCard extends HTMLElement {
         (this._wallPreviewAttempted || this._hass?.comelitPanel !== true);
       const attachedRetry = (attempted || call.state !== "ringing") &&
         call.panel === "entrance" && camera.channelState === "attached";
-      retry.hidden = !(fresh && !viewer && !this._entranceIntent &&
-        (idleRetry || attachedRetry));
-      retry.textContent = this._wallPreviewAttempted || !idle ? "Повторить подключение" : "Подключить видео";
+      retry.hidden = !(fresh && (state.videoRetry || (!viewer && !this._entranceIntent &&
+        (idleRetry || attachedRetry))));
+      retry.textContent = state.videoRetry ? "Повторить видео" :
+        this._wallPreviewAttempted || !idle ? "Повторить подключение" : "Подключить видео";
     }
   }
 

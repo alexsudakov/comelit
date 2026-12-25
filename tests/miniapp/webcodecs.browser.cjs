@@ -2780,13 +2780,10 @@ async function main() {
     await phone.evaluate(() => {
       const viewer = document.getElementById("comelitCard")._intercomViewerElement;
       window.__panel.viewer = viewer;
-      const frame = Object.assign(document.createElement("canvas"), {
-        width:640, height:360, displayWidth:640, displayHeight:360, close() {},
-      });
-      const ctx = frame.getContext("2d"); ctx.fillStyle="#345267"; ctx.fillRect(0,0,640,360);
-      viewer._drawFrame(frame);
-      window.__panel.sockets[2].emit({type:"intercom_media_ready",hangup:true,audio:1,talk:true,call_phase:"ringing"});
+      window.__panel.sockets[2].emit({type:"intercom_media_ready",av_independent:true,hangup:true,audio:1,talk:true,call_phase:"ringing"});
     });
+    assert.equal(await phoneCard.locator("[data-answer]").isEnabled(), true, "Answer admitted before any image");
+    assert.equal(await phone.evaluate(() => window.__panel.viewer._stats.frames), 0);
     assert.equal(await phoneCard.locator("[data-wall-mute]").isHidden(), true);
     assert.equal(await phoneCard.locator("[data-mic]").isHidden(), true);
     for (const [width, height] of [[390,844],[480,480],[844,390]]) {
@@ -2801,6 +2798,15 @@ async function main() {
           panelProfile:viewer.wallPanel, socketCount:window.__panel.sockets.length};
       }), {bottom:height>width,right:width>=height,sameViewer:true,sameSocket:true,panelProfile:false,socketCount:3});
     }
+    await phone.evaluate(() => {
+      window.VideoDecoder = class {
+        static async isConfigSupported() { return {supported:false}; }
+      };
+      window.__panel.sockets[2].emit({type:"hello",protocol:2,codec:"avc1.42E01E",attached_webcodecs:true});
+    });
+    await phoneCard.locator("[data-wall-retry]").waitFor();
+    assert.equal(await phoneCard.locator("[data-answer]").isEnabled(), true, "codec failure must not revoke Answer");
+    assert.equal(await phone.evaluate(() => window.__panel.sockets[2].sent.filter(x=>x.type==="video_pause").length), 1);
     await phoneCard.locator("[data-answer]").click();
     await phone.waitForFunction(() => window.__panel.resolveMic);
     await phone.evaluate(() => window.__panel.resolveMic());
@@ -2830,6 +2836,59 @@ async function main() {
     await phone.waitForFunction(() => window.__panel.sockets[2].binary?.length);
     assert.equal(await phone.evaluate(() => window.__panel.sockets[2].binary.every(row =>
       row.frame[0] === 0xa1 && row.frame.length === 321)), true);
+    await phone.evaluate(() => {
+      const {viewer} = window.__panel;
+      window.__panel.savedProcessor = viewer._micProcessor;
+      window.VideoDecoder = class {
+        static async isConfigSupported() { return {supported:true}; }
+        constructor(callbacks) { this.callbacks=callbacks; this.state="configured"; this.decodeQueueSize=0; }
+        configure() {}
+        decode() {
+          const frame=Object.assign(document.createElement("canvas"),{width:640,height:360,displayWidth:640,displayHeight:360,close(){}});
+          this.callbacks.output(frame);
+        }
+        close() { this.state="closed"; }
+      };
+      window.EncodedVideoChunk = class { constructor(init) { Object.assign(this,init); } };
+    });
+    await phoneCard.locator("[data-wall-retry]").click();
+    await phone.evaluate(() => {
+      const packet = new ArrayBuffer(42);
+      const view = new DataView(packet);
+      view.setUint8(0,2); view.setUint8(1,1|4); view.setUint32(4,1); view.setUint32(32,6);
+      new Uint8Array(packet,36).set([0,0,0,1,0x65,0x88]);
+      const {viewer,sockets} = window.__panel;
+      sockets[2].emitBinary(packet);
+      sockets[2].emit({type:"video_retry_ready",generation:0});
+      sockets[2].emit({type:"video_unavailable",generation:0,code:"source_unavailable"});
+      if (viewer._decoder || viewer._pendingBinary.length || !viewer._videoRetryPending)
+        throw new Error("stale recovery data was accepted");
+      sockets[2].emit({type:"video_retry_ready",generation:1});
+    });
+    await phone.waitForFunction(() => window.__panel.viewer._decoder);
+    await phone.evaluate(() => {
+      const packet = new ArrayBuffer(42);
+      const view = new DataView(packet);
+      view.setUint8(0,2); view.setUint8(1,2|4); view.setUint32(4,1); view.setUint32(32,6);
+      new Uint8Array(packet,36).set([0,0,0,1,0x41,0x88]);
+      window.__panel.sockets[2].emitBinary(packet);
+      view.setUint8(1,1|4);
+      view.setUint32(4,2);
+      new Uint8Array(packet,36).set([0,0,0,1,0x65,0x88]);
+      window.__panel.sockets[2].emitBinary(packet);
+    });
+    await phone.waitForFunction(() => window.__panel.viewer._stats.frames === 1);
+    assert.deepEqual(await phone.evaluate(() => ({
+      sameMic:window.__panel.viewer._micProcessor===window.__panel.savedProcessor,
+      sameSocket:window.__panel.viewer.liveSocket===window.__panel.sockets[2],
+      micReady:window.__panel.tracks[0].enabled,
+      retries:window.__panel.sockets[2].sent.filter(x=>x.type==="video_retry").length,
+      answers:window.__panel.sockets[2].sent.filter(x=>x.type==="answer").length,
+      sockets:window.__panel.sockets.length,
+    })), {sameMic:true,sameSocket:true,micReady:true,retries:1,answers:1,sockets:3});
+    await phone.evaluate(() => window.__panel.sockets[2].emit({type:"video_unavailable",generation:1,code:"source_unavailable"}));
+    await phoneCard.locator("[data-wall-retry]").waitFor();
+    assert.equal(await phoneCard.locator("[data-mic]").getAttribute("aria-pressed"),"true");
     await phoneCard.locator("[data-mic]").click();
     assert.equal(await phoneCard.locator("[data-listen]").getAttribute("aria-pressed"), "true");
     await phone.evaluate(() => {

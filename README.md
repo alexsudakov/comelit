@@ -105,6 +105,10 @@ below video; square and landscape viewports use side controls. Orientation
 and viewport changes preserve the mounted viewer and media bindings. Panel
 pairing, Telegram credentials, explicit Answer/microphone authority and host
 closing semantics remain separate.
+Once the server admits an authenticated entrance-media session, Answer and audio
+controls need not wait for a decoded video frame. Recoverable video-only failures
+leave the audio/control lease intact and permit an explicit in-session video
+retry; actual session or transport loss remains terminal.
 
 The Telegram Mini App is embedded directly in `custom_components/comelit` and
 reuses the exact bundled `custom:comelit-card`; there is no second intercom UI
