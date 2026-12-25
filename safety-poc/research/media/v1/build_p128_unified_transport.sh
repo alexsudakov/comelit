@@ -94,5 +94,8 @@ if [[ $# == 1 ]]; then
             mkdir ../rotation
             cd ../rotation
             /build/p128-harness rotation
+            mkdir ../preview-door
+            cd ../preview-door
+            /build/p128-harness preview-door
         '
 fi

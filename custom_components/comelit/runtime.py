@@ -71,6 +71,11 @@ _DOOR_LOG_BOOLEAN_KEYS = frozenset(
         "CALL_TIME_DOOR_ACK_OBSERVED",
         "CALL_TIME_DOOR_STALE_GENERATION",
         "CALL_TIME_DOOR_SEQUENCE_COMMITTED",
+        "V4_PREVIEW_TIME_DOOR_QUEUED",
+        "V4_PREVIEW_TIME_DOOR_SENT",
+        "V4_PREVIEW_TIME_DOOR_OVERLAP_REJECTED",
+        "PREVIEW_TIME_DOOR_SEQUENCE_COMMITTED",
+        "PREVIEW_TIME_DOOR_STALE_GENERATION",
     }
 )
 _DOOR_LOG_INTEGER_KEYS = frozenset(
@@ -85,7 +90,7 @@ _DOOR_LOG_INTEGER_KEYS = frozenset(
     }
 )
 _DOOR_LOG_TARGETS = frozenset({"entrance", "gate"})
-_DOOR_LOG_PATHS = frozenset({"CALL_TIME_SINGLE"})
+_DOOR_LOG_PATHS = frozenset({"CALL_TIME_SINGLE", "PREVIEW_TIME_SINGLE"})
 _DOOR_LOG_STAGE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,47}$")
 _NATIVE_ENV_PASSTHROUGH = frozenset({"HOME", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"})
 _SUPPORTED_NATIVE_ARCHITECTURES = frozenset({"x86_64", "amd64"})
@@ -694,15 +699,23 @@ def _touch_stop() -> None:
     _STOP_FILE.touch(mode=0o600, exist_ok=True)
 
 
-def _write_door_target(door: str) -> None:
+def _write_door_target(door: str, preview_generation: int | None = None) -> None:
     if door not in {DOOR_ENTRANCE, DOOR_GATE}:
         raise ComelitRingRuntimeError("unsupported_door")
+    target = door
+    if preview_generation is not None:
+        if (
+            door != DOOR_ENTRANCE or type(preview_generation) is not int
+            or not 0 < preview_generation <= 0xFFFFFFFFFFFFFFFF
+        ):
+            raise ComelitRingRuntimeError("invalid_door_preview_scope")
+        target = f"entrance-preview:{preview_generation}"
 
     _RUN_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = _DOOR_TARGET_FILE.with_suffix(".tmp")
     old_umask = os.umask(0o077)
     try:
-        tmp.write_text(f"{door}\n", encoding="ascii")
+        tmp.write_text(f"{target}\n", encoding="ascii")
         os.chmod(tmp, 0o600)
         os.replace(tmp, _DOOR_TARGET_FILE)
     finally:
@@ -2768,15 +2781,61 @@ class ComelitRingRuntime:
         self._hass.bus.async_fire(EVENT_DOOR_OPERATION, dict(final))
         return final
 
+    def capture_entrance_door_intent(self) -> tuple[
+        asyncio.subprocess.Process | None, NativeMediaReservation | None, int | None, str
+    ]:
+        """Snapshot exact preview context before any dispatch lock/await."""
+        process = getattr(self, "_process", None)
+        owner = getattr(self, "_preview_owner", None)
+        return (
+            process, owner, owner.generation if owner is not None else None,
+            self._door_preview_context(process),
+        )
+
+    def _entrance_door_intent_current(self, intent: tuple[
+        asyncio.subprocess.Process | None, NativeMediaReservation | None, int | None, str
+    ]) -> bool:
+        process, owner, generation, context = intent
+        current = getattr(self, "_preview_owner", None)
+        return (
+            context in {"NONE", "ACTIVE"}
+            and process is getattr(self, "_process", None) and owner is current
+            and (current is None or current.generation == generation)
+            and self._door_preview_context(process) == context
+        )
+
     async def async_open_door(
         self,
         door: str,
         *,
         event_id: str | None = None,
+        preview_intent: tuple[
+            asyncio.subprocess.Process | None, NativeMediaReservation | None, int | None, str
+        ] | None = None,
     ) -> dict[str, object]:
         """Execute exactly one direct Door attempt on the persistent session."""
         if door not in SUPPORTED_DOORS:
             raise ComelitRingRuntimeError("unsupported_door")
+
+        # Direct callers pin here; supervisor callers already pinned before
+        # their lifecycle lock. No later owner may inherit this explicit click.
+        if door == DOOR_ENTRANCE:
+            if preview_intent is None:
+                preview_intent = self.capture_entrance_door_intent()
+        else:
+            preview_intent = None
+
+        def intent_current() -> bool:
+            return preview_intent is None or self._entrance_door_intent_current(preview_intent)
+
+        def reject_intent() -> dict[str, object]:
+            _LOGGER.warning("Comelit Door intent scope lost door=%s", door)
+            return self._finalize_door_operation({
+                "operation_id": None, "door": door, "state": "FAILED_SAFE",
+                "protocol_acked": False, "write_count": 0,
+                "door_specific_ack_proven": False, "existing_ctpp_reused": False,
+                "one_shot_sequence_sent": False, "reject_stage": "PREVIEW_NOT_READY",
+            }, event_id=event_id)
 
         _LOGGER.warning(
             "Comelit Door dispatch requested door=%s listener_ready=%s running=%s",
@@ -2785,6 +2844,8 @@ class ComelitRingRuntime:
             self.running,
         )
         async with self._door_lock:
+            if not intent_current():
+                return reject_intent()
             if not await self.async_wait_ready(timeout=30):
                 result = {
                     "operation_id": None,
@@ -2800,6 +2861,8 @@ class ComelitRingRuntime:
                 }
                 return self._finalize_door_operation(result, event_id=event_id)
 
+            if not intent_current():
+                return reject_intent()
             process = self._process
             if process is None or not self._door_dispatch_allowed(process):
                 result = {
@@ -2826,23 +2889,39 @@ class ComelitRingRuntime:
             # Generate the operation id immediately before the irreversible
             # one-shot boundary. It is HA-local and is never caller supplied.
             operation_id = f"comelit-ha-{uuid4()}"
+            preview_context = self._door_preview_context(process)
+            # Use only the captured generation, never sample a replacement.
+            preview_generation = (
+                preview_intent[2] if preview_intent is not None and preview_intent[3] == "ACTIVE"
+                else None
+            )
             _LOGGER.warning(
                 "Comelit Door attempt started operation_id=%s door=%s "
-                "attached_media_open=%s attached_media_busy=%s listener_ready=%s",
+                "attached_media_open=%s attached_media_busy=%s listener_ready=%s "
+                "preview_context=%s",
                 operation_id,
                 door,
                 self.attached_media_open,
                 self.attached_media_busy,
                 self.listener_ready,
+                preview_context,
             )
 
             # R63 binds the requested target to the existing SIGUSR1 one-shot
             # boundary through a root-only, exact-vocabulary control file.
             # Native consumes and unlinks it before any CTPP Door write.
-            await self._hass.async_add_executor_job(_write_door_target, door)
+            if not intent_current():
+                self._door_result_future = None
+                return reject_intent()
+            if preview_generation is None:
+                await self._hass.async_add_executor_job(_write_door_target, door)
+            else:
+                await self._hass.async_add_executor_job(
+                    _write_door_target, door, preview_generation
+                )
             signalled = False
             try:
-                if self._door_dispatch_allowed(process):
+                if intent_current() and self._door_dispatch_allowed(process):
                     os.kill(process.pid, signal.SIGUSR1)
                     signalled = True
             except ProcessLookupError:
@@ -2917,6 +2996,9 @@ class ComelitRingRuntime:
                     call_time_sequence_committed=diagnostic.get(
                         "call_time_sequence_committed"
                     ),
+                    preview_time_sequence_committed=diagnostic.get(
+                        "preview_time_sequence_committed"
+                    ),
                 ),
                 "automatic_retry_allowed": False,
                 "physical_effect_asserted": False,
@@ -2938,6 +3020,9 @@ class ComelitRingRuntime:
                 call_time_sequence_committed=result.get(
                     "call_time_sequence_committed"
                 ),
+                preview_time_sequence_committed=result.get(
+                    "preview_time_sequence_committed"
+                ),
             )
 
             # A raw ACKED state is never enough by itself.
@@ -2949,7 +3034,7 @@ class ComelitRingRuntime:
             _LOGGER.warning(
                 "Comelit Door attempt completed operation_id=%s door=%s "
                 "state=%s write_count=%s ack_proven=%s existing_ctpp_reused=%s "
-                "attached_media_open=%s",
+                "attached_media_open=%s preview_context_start=%s preview_context_end=%s",
                 operation_id,
                 door,
                 state,
@@ -2957,8 +3042,30 @@ class ComelitRingRuntime:
                 door_specific_ack_proven,
                 existing_ctpp_reused,
                 self.attached_media_open,
+                preview_context,
+                self._door_preview_context(process),
             )
             return self._finalize_door_operation(result, event_id=event_id)
+
+    def _door_preview_context(self, process: asyncio.subprocess.Process | None) -> str:
+        """Classify only exact current preview-owner evidence, not Door eligibility.
+
+        Keep this read-only and bounded. An unconfirmed terminal or another
+        process is never classified as idle. No generation, connection id,
+        signalling payload or addresses are logged.
+        """
+        owner = getattr(self, "_preview_owner", None)
+        if owner is None or (owner.finished.is_set() and owner.released):
+            return "NONE"
+        if process is None or owner.process is not process or process is not getattr(self, "_process", None):
+            return "FOREIGN"
+        if owner.finished.is_set() or process.returncode is not None:
+            return "UNCERTAIN"
+        if owner.stopping or owner.inactive.is_set() or owner.call_handoff:
+            return "STOPPING"
+        if owner.ready and owner.opened.is_set():
+            return "ACTIVE"
+        return "STARTING"
 
     def _door_dispatch_allowed(self, process: asyncio.subprocess.Process) -> bool:
         # READY can remain set while the current child drains its transport.
@@ -3395,6 +3502,12 @@ class ComelitRingRuntime:
                 ),
                 "CALL_TIME_DOOR_STALE_GENERATION=": (
                     "call_time_stale_generation"
+                ),
+                "PREVIEW_TIME_DOOR_SEQUENCE_COMMITTED=": (
+                    "preview_time_sequence_committed"
+                ),
+                "PREVIEW_TIME_DOOR_STALE_GENERATION=": (
+                    "preview_time_stale_generation"
                 ),
             }
             boolean_diagnostic_consumed = False

@@ -503,6 +503,7 @@ static struct {
     gint64 refresh_at;
 } preview;
 
+static gboolean preview_door_waiting;
 static const guint8 preview_local[10] = V4_FULL_ADDRESS;
 static const guint8 preview_peer[10] = V4_ENTRANCE;
 static guint64 preview_last_generation;
@@ -982,7 +983,7 @@ p139_audio_drive(gint64 now)
             ? !p139_answer_waiting() && !p128_attached_refresh_deadline && !p134_current.pending_count &&
               !p134_current.empty_pending && v4_door_stage == V4_DOOR_IDLE
             : !preview.refresh_pending && !preview.control_ack_pending &&
-              !preview.empty_data_ack_pending)) {
+              !preview.empty_data_ack_pending && !preview_door_waiting)) {
         guint8 body[10] = {0, 0x11, 0x18, 2}, packet[R35_CALL_BOUND_PACKET_LEN];
         unsigned length;
         write_le16(body + 8, p139_rx.channel);
@@ -1279,6 +1280,137 @@ preview_header(guint8 *body, guint8 flags, guint16 length)
     body[4] = preview.sequence;
     body[5] = preview.ack;
     r35_write_be16(body + 6, length);
+}
+
+/* Entrance Door in a current native preview. The action/roles use the
+ * historical P122/R66 active-video contract. Only this owner's CTP envelope
+ * and existing registered writer are used; there is no standalone fallback.
+ * A completed write is local TX evidence, never a proof of physical opening. */
+static guint64 preview_door_generation;
+static guint16 preview_door_connection, preview_door_channel;
+static guint8 preview_door_sequence;
+static gint64 preview_door_settle_until;
+static gboolean
+preview_door_context(void)
+{
+    return preview.stage != PREVIEW_IDLE;
+}
+
+static gboolean
+preview_door_ready(void)
+{
+    gint64 now = g_get_monotonic_time();
+    return preview.generation &&
+        v4_door_requested_preview_generation == preview.generation &&
+        preview.stage == PREVIEW_ACTIVE &&
+        p128_reserved && p128_control_open && p128_preview_rtp &&
+        preview.opened && preview.media_sent &&
+        preview.peer_caps_seen && preview.local_caps_acked &&
+        preview.connection && preview.channel && v4_ctpp_channel_id &&
+        !preview.stop_requested && !preview.released &&
+        !preview.peer_release_pending && !preview.refresh_pending &&
+        !preview.keepalive_writing && !preview.control_ack_pending &&
+        !preview.empty_data_ack_pending && now < preview.hard_deadline &&
+        !p128_attached_generation && !p128_call_ambiguous &&
+        !r35_call_ready(&g_r35_session) &&
+        g_r54_tx_state == R54_TX_STATE_IDLE &&
+        v4_registered && v4_listener_ready && pseudotcp_open &&
+        !pseudotcp_graceful_stop_started &&
+        p12_stage == P12_STAGE_V4_LISTEN_RING &&
+        v4_door_stage == V4_DOOR_SENDING && !p12_tx_pending &&
+        !preview_door_generation && !preview_door_waiting;
+}
+
+static gboolean
+preview_door_serialize(guint8 out[R66_CALL_TIME_DOOR_PACKET_LEN])
+{
+    if (!out || !preview_door_ready() ||
+        v4_door_target != V4_DOOR_TARGET_ENTRANCE)
+        return FALSE;
+    memset(out, 0, R66_CALL_TIME_DOOR_PACKET_LEN);
+    preview_header(out, R35_CTP_FLAG_DATA, R66_CALL_TIME_DOOR_INNER_LEN);
+    r35_write_be16(out + 8, R66_CALL_TIME_DOOR_OPCODE);
+    memcpy(out + 10, preview_peer, 10);
+    out[20] = R66_CALL_TIME_DOOR_RELAY_ENTRANCE;
+    memset(out + 24, 0xff, 4);
+    memcpy(out + 28, preview_local, 10);
+    r66_write_padded_ascii(out + 38, V4_APT_ADDRESS, 10);
+    return TRUE;
+}
+
+static void
+preview_door_reset(void)
+{
+    preview_door_generation = 0;
+    preview_door_connection = 0;
+    preview_door_channel = 0;
+    preview_door_sequence = 0;
+    preview_door_settle_until = 0;
+    preview_door_waiting = FALSE;
+}
+
+static gboolean
+preview_door_queue(void)
+{
+    guint8 packet[R66_CALL_TIME_DOOR_PACKET_LEN];
+    if (!preview_door_serialize(packet))
+        return FALSE;
+    preview_door_generation = preview.generation;
+    preview_door_connection = preview.connection;
+    preview_door_channel = v4_ctpp_channel_id;
+    preview_door_sequence = preview.sequence;
+    gboolean queued = p12_queue_vip_frame(v4_ctpp_channel_id, packet,
+        sizeof(packet), P12_TX_PREVIEW_DOOR);
+    memset(packet, 0, sizeof(packet));
+    if (!queued) {
+        preview_door_reset();
+        return FALSE;
+    }
+    v4_door_send_started = TRUE;
+    printf("V4_DOOR_PATH=PREVIEW_TIME_SINGLE\n");
+    printf("V4_PREVIEW_TIME_DOOR_QUEUED=true\n");
+    fflush(stdout);
+    return p12_flush_tx();
+}
+
+static void
+preview_door_emit_settle_result(void)
+{
+    preview_door_reset();
+    printf("V4_DOOR_DOOR_SPECIFIC_ACK_PROVEN=false\n");
+    v4_door_emit_result("UNKNOWN_OUTCOME");
+    v4_door_reset();
+}
+
+static gboolean
+preview_door_tx_completed(void)
+{
+    gboolean same_owner = preview_door_generation &&
+        preview.generation == preview_door_generation &&
+        preview.connection == preview_door_connection &&
+        v4_ctpp_channel_id == preview_door_channel &&
+        preview.sequence == preview_door_sequence &&
+        preview.stage == PREVIEW_ACTIVE && !preview.stop_requested &&
+        !preview.released && !preview.peer_release_pending && p128_reserved &&
+        !p128_attached_generation && !p128_call_ambiguous &&
+        !r35_call_ready(&g_r35_session);
+    v4_door_writes_sent = 1;
+    printf("V4_PREVIEW_TIME_DOOR_SENT=true\n");
+    printf("PREVIEW_TIME_DOOR_SEQUENCE_COMMITTED=%s\n", same_owner ? "true" : "false");
+    if (!same_owner) {
+        printf("PREVIEW_TIME_DOOR_STALE_GENERATION=true\n");
+        preview_door_emit_settle_result();
+        /* An uncertain sequence must never continue on the same writer. */
+        return FALSE;
+    }
+    ++preview.sequence;
+    preview_door_waiting = TRUE;
+    preview_door_settle_until = g_get_monotonic_time() +
+        (gint64)V4_DOOR_SETTLE_MS * 1000;
+    v4_door_stage = V4_DOOR_WAIT_SETTLE;
+    v4_door_set_deadline();
+    fflush(stdout);
+    return TRUE;
 }
 
 static void
@@ -1819,7 +1951,7 @@ preview_drive(void)
         preview_media(FALSE);
         break;
     case PREVIEW_ACTIVE:
-        if (!preview.refresh_pending && now >= preview.refresh_at) {
+        if (!preview_door_waiting && !preview.refresh_pending && now >= preview.refresh_at) {
             guint8 packet[R45_PACKET_MAX_LEN];
             unsigned length;
             if (!r45_build_packet(packet, &length, R35_CTP_FLAG_DATA, preview.connection,
