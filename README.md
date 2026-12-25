@@ -19,6 +19,12 @@ Prerelease **1.10.0b17** optionally adds visitor-side AAC audio to the existing 
 
 Prerelease **1.10.0b16** retains the dedicated PanelPRO surveillance view from b15 and shows a connection status, a browser-required muted Play action, or an actionable unavailable-camera message instead of an indefinite black legacy video. The existing camera allowlist, WebCodecs and MSE/WebRTC/HLS playback chain are unchanged; b14 entrance video and duplex Answer remain unchanged. See [release notes](docs/releases/1.10.0b16.md) and [PanelPRO setup](docs/panelpro-setup.md). Physical call, door and surveillance-source playback acceptance remain pending. **1.9.1** remains the stable rollback target.
 
+The [wall-panel setup and host contract](docs/panelpro-setup.md) describes the
+paired-browser mode independently of any specific device application. Local
+launcher/remote-control credentials, ringtone and HA notification automations
+belong to the installation; Comelit does not ship a configured private device
+package.
+
 After updating Comelit and restarting Home Assistant, fully reload every open
 Home Assistant dashboard or app view and close and reopen any Telegram Mini App
 before using Entrance. A client that stays open keeps running its old module
@@ -63,8 +69,11 @@ The surveillance viewer delegates playback to Home Assistant's built-in `picture
 
 The intercom tab now supports an explicit entrance live view and semantic Entrance/Gate Door buttons.
 
-The shared card uses WebCodecs/WSS for Entrance in Home Assistant and Telegram.
-Opening video always requires an explicit click. If WebCodecs is unavailable
+The shared card uses WebCodecs/WSS for Entrance in Home Assistant and the
+Mini App. The native HA Card requires an explicit click to open ordinary
+Entrance video. In the compact Mini App a fresh authenticated user opening
+can admit one preview; automatic Ring can join only its existing attached
+media. If WebCodecs is unavailable
 or fails, the card closes the viewer. For Entrance, no video is preferable to
 delayed HLS playback. This policy applies to the shared card. Surveillance,
 recording, snapshots and public Home Assistant camera APIs retain their own paths.
@@ -84,9 +93,16 @@ Door buttons resolve the current Comelit button entities by stable unique id and
 
 The shared card supports explicit sound playback and microphone control for preview and answered calls. Incoming calls can be answered explicitly. Home Assistant Card retains its Hangup control; Telegram Mini App uses a single red phone-off control. Ordinary viewer close is not Hangup.
 
-On a new authoritative `ringing` event, the card focuses the «Домофон» tab once and highlights the active panel. If the user then switches to «Видеонаблюдение», the card does not force the tab back on subsequent Home Assistant state updates. This keeps surveillance viewing independent while a call is active.
+On a new authoritative `ringing` event, the card focuses the «Домофон» tab once and highlights the active panel. In the legacy Home Assistant Card and Mini App debug view, if the user then switches to «Видеонаблюдение», subsequent Home Assistant state updates do not force the tab back. The normal compact Mini App instead prevents switching to surveillance while the call is not idle.
 
-## Telegram Mini App
+## Telegram and wall-panel Mini App
+
+The Telegram Mini App and paired wall-panel host use the same adaptive
+compact interface and controls. On portrait viewports the call controls sit
+below video; square and landscape viewports use side controls. Orientation
+and viewport changes preserve the mounted viewer and media bindings. Panel
+pairing, Telegram credentials, explicit Answer/microphone authority and host
+closing semantics remain separate.
 
 The Telegram Mini App is embedded directly in `custom_components/comelit` and
 reuses the exact bundled `custom:comelit-card`; there is no second intercom UI

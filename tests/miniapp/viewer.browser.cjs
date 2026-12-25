@@ -21,12 +21,12 @@ async function newViewer(page, panel = false) {
     outer.attachShadow({ mode: "open" });
     document.body.appendChild(outer);
     const viewer = new Viewer();
-    viewer.setConfig({ entity: "camera.parking_6048", show_name: !panel,
+    viewer.setConfig({ entity: "camera.fixture_parking_c", show_name: !panel,
       ...(panel ? {comelit_wall_surveillance:true} : {}) });
     viewer.hass = {
       states: {
-        "camera.parking_6048": {
-          attributes: { friendly_name: "Паркинг 6048" },
+        "camera.fixture_parking_c": {
+          attributes: { friendly_name: "Parking fixture C" },
         },
       },
     };
@@ -106,7 +106,7 @@ async function main() {
     assert.match(await panelFailurePage.locator(".miniapp-video-error").textContent(),/Камера недоступна/);
     assert.equal(await panelFailurePage.evaluate(()=>window.testViewer._requestGeneration),generation+1);
     assert.equal(await panelFailurePage.locator("video").count(),0);
-    assert.ok(panelFailureLogs.some(line=>/^COMELIT_PANEL_SURVEILLANCE_FALLBACK=camera\.parking_6048,(?:\d+|n\/a),0,0,unavailable$/.test(line)),
+    assert.ok(panelFailureLogs.some(line=>/^COMELIT_PANEL_SURVEILLANCE_FALLBACK=camera\.fixture_parking_c,(?:\d+|n\/a),0,0,unavailable$/.test(line)),
       "Fallback counters must be numeric or explicitly unavailable");
     await panelFailurePage.close();
 
@@ -160,7 +160,7 @@ async function main() {
         clearInterval(this._webrtcStatsTimer);
       };
       viewer._watchWebRTCFirstFrame(
-        peer, viewer._video, "camera.parking_6048", viewer._requestGeneration,
+        peer, viewer._video, "camera.fixture_parking_c", viewer._requestGeneration,
       );
       }, iceState);
       await fallbackPage.clock.runFor(latest);
@@ -238,9 +238,9 @@ async function main() {
       const Viewer = customElements.get("miniapp-picture-entity");
 
       const ordinary = new Viewer();
-      ordinary.setConfig({entity: "camera.parking_6048", show_name: true});
+      ordinary.setConfig({entity: "camera.fixture_parking_c", show_name: true});
       ordinary.hass = {
-        states: {"camera.parking_6048": {attributes: {friendly_name: "Parking"}}},
+        states: {"camera.fixture_parking_c": {attributes: {friendly_name: "Parking fixture C"}}},
       };
       document.body.appendChild(ordinary);
     });

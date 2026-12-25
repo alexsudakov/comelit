@@ -1846,6 +1846,18 @@
   }
 
   const panelMode = document.documentElement.dataset.host === "panel";
+  // The common Mini App presentation is independent of panel authentication
+  // and its legacy capture/transport profile. Keep the explicit diagnostic UI.
+  const compactMode = panelMode || !webcodecsDebug;
+  let telegramLaunchEligible = !panelMode && compactMode;
+  let telegramForegroundSeen = !document.hidden && document.hasFocus() &&
+    telegram?.isActive !== false;
+  function telegramPreviewEpoch() {
+    if (!telegramLaunchEligible || document.hidden || !document.hasFocus() ||
+        telegram?.isActive === false) return null;
+    telegramForegroundSeen = true;
+    return 1;
+  }
   if (panelMode) {
     const version = document.currentScript?.src.match(/\/frontend\/([0-9][0-9A-Za-z.\-]*)\/miniapp\/host\.js(?:$|[?#])/);
     if (version) console.info(`COMELIT_PANEL_FRONTEND=${version[1]}`);
@@ -1857,7 +1869,7 @@
   let sessionRefresh = null;
   let panelStarted = false;
   let panelStarting = false;
-  // Ordinary preview is authorized only by a fresh, explicit HomeHabit
+  // Ordinary panel preview is authorized only by a fresh, explicit launcher
   // launch (or submitted pairing code). A retained WebView can be brought
   // forward by HA on Ring, indistinguishable from an Android focus event.
   const panelLaunchParams = new URLSearchParams(location.search);
@@ -1877,7 +1889,7 @@
     const visit = panelLaunchParams.get("visit");
     // The local HA script adds a fresh timestamp to the fixed trusted URL.
     // No password or authorization credential belongs in this URL. A
-    // consumed visit cannot reopen video on refresh or after HomeHabit.
+    // consumed visit cannot reopen video on refresh or after leaving the Mini App.
     const age = Date.now() - Number(visit);
     if (panelLaunchParams.get("manual") !== "1" || panelLaunchParams.get("auto") === "1" ||
         !/^\d{13}$/.test(visit || "") || age < -5000 || age > 20000) return;
@@ -1962,14 +1974,14 @@
       };
       const hide = () => {
         panelPreviewEpoch = null;
-        if (hass) hass.comelitPanelPreviewEpoch = null;
+        if (hass) hass.comelitPreviewEpoch = null;
       };
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) hide();
         else foreground();
       });
-      // Reusing a page after HomeHabit or HA toForeground never arms an
-      // idle preview. An explicit HomeHabit click loads its NEW visit URL.
+      // Reusing a retained page after returning to the launcher never arms an
+      // idle preview. An explicit launcher action loads its NEW visit URL.
       window.addEventListener("focus", foreground);
       window.addEventListener("blur", hide);
       window.addEventListener("pagehide", hide);
@@ -1978,15 +1990,15 @@
       });
     },
     async close() {
-      // A paired idle panel can ask HA to use its existing local Fully REST
-      // return automation. Keep Android navigation only as failure fallback.
+      // A paired idle panel asks HA to return to its configured launcher.
+      // The integration never chooses a device-specific application or URL.
       const generation = panelGeneration;
       try {
         const result = await postSession("panel/home", {});
         if (generation !== panelGeneration || !exitAttempted) return;
         if (result?.accepted === true) {
-          startupStatus.textContent = "Запрос возврата отправлен в HomeHabit. Если экран не сменился, используйте Android «Назад» или «Домой».";
-          // If the queued HA action is rejected by a newer Ring (or Fully
+          startupStatus.textContent = "Запрос возврата отправлен. Если экран не сменился, используйте системную кнопку «Назад» или «Домой».";
+          // If the queued HA action is rejected by a newer Ring (or the launcher
           // fails to leave the foreground), resume the visible viewer rather
           // than wait indefinitely for a focus event that may never fire.
           setTimeout(() => {
@@ -2002,16 +2014,12 @@
           return;
         }
       }
-      // Fully handles the Android intent locally. The exit text remains
-      // available if this WebView requires the Android Back/Home gesture.
-      const url = "intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=app.homehabit.view;end";
-      // Keep Android's external navigation at the host boundary. A desktop
-      // host can handle the request without launching an external protocol;
-      // Fully has no handler and follows the original navigation unchanged.
-      const request = new CustomEvent("comelit-panel-home-request", {
-        cancelable: true, detail: {url},
-      });
-      if (window.dispatchEvent(request)) location.href = url;
+      // No device application is hardcoded in the browser. The local host
+      // may still use its native Back/Home gesture when HA is unavailable.
+      startupStatus.textContent = "Возврат не подтверждён. Используйте системную кнопку «Назад» или «Домой».";
+      setTimeout(() => {
+        if (generation === panelGeneration && exitAttempted && !document.hidden && !panelStarted) startPanel();
+      }, STATE_READ_TIMEOUT_MS);
     },
   } : {
     async authenticate() {
@@ -2026,8 +2034,35 @@
     },
     isActive: () => telegram?.isActive !== false,
     visibility() {
-      telegram.onEvent?.("deactivated", () => card._onEntrancePageHide());
-      telegram.onEvent?.("activated", () => card._onEntrancePageShow());
+      const invalidate = () => {
+        if (telegramForegroundSeen) telegramLaunchEligible = false;
+        if (hass) hass.comelitPreviewEpoch = null;
+      };
+      const foreground = () => {
+        if (document.hidden || !document.hasFocus() || !hostAdapter.isActive()) return;
+        telegramForegroundSeen = true;
+        if (hass && telegramLaunchEligible) refreshState({fresh: true}).catch(() => {});
+      };
+      telegram?.onEvent?.("deactivated", () => {
+        // Initial SDK activation can lag document startup. Only retire a
+        // launch once an actual visible foreground has been observed.
+        invalidate();
+        card._onEntrancePageHide?.();
+      });
+      telegram?.onEvent?.("activated", () => {
+        card._onEntrancePageShow?.();
+        foreground();
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) invalidate();
+        else foreground();
+      });
+      window.addEventListener("pagehide", () => {
+        telegramLaunchEligible = false;
+        invalidate();
+      });
+      window.addEventListener("blur", invalidate);
+      window.addEventListener("focus", foreground);
     },
     close() { telegram.close(); },
   };
@@ -2041,7 +2076,7 @@
     exitAttempted = true;
     panelPreviewEpoch = null;
     panelLaunchConsumed = true;
-    if (hass) hass.comelitPanelPreviewEpoch = null;
+    if (hass) hass.comelitPreviewEpoch = null;
     ++panelGeneration;
     ++stateReadGeneration;
     panelStarted = false;
@@ -2057,7 +2092,7 @@
     panelMute.hidden = true;
     panelMuteStatus.textContent = "";
     startupStatus.classList.remove("ready");
-    startupStatus.textContent = "Для возврата в HomeHabit используйте Android «Назад» или «Домой».";
+    startupStatus.textContent = "Для возврата используйте системную кнопку «Назад» или «Домой».";
     hostAdapter.close();
   }
 
@@ -2108,9 +2143,12 @@
       states: bootstrap.states || {},
       comelitMiniApp: true,
       comelitPanel: panelMode,
-      comelitWallPanelUI: panelMode,
-      comelitWallLayout: panelMode ? active => document.documentElement.classList.toggle("wall-call-active", active) : undefined,
-      comelitPanelHome: panelMode ? closePanel : undefined,
+      comelitCompactUI: compactMode,
+      comelitCompactLayout: active => document.documentElement.classList.toggle("wall-call-active", active),
+      comelitCompactClose: panelMode ? closePanel : closeMiniApp,
+      // A fresh authenticated Telegram opening authorizes at most one idle
+      // preview. Re-activation, orientation changes and polls cannot rearm it.
+      comelitPreviewEpoch: telegramPreviewEpoch(),
       comelitPanelMute: panelMode ? mutePanelRing : undefined,
       comelitPanelMuteState: panelMode ? () => ({
         disabled: panelMute.disabled || panelMute.hidden,
@@ -2185,7 +2223,7 @@
         // Publish the epoch only with a fresh authorized snapshot, never
         // before a retained WebView has refreshed on resume.
         armPanelPreview();
-        hass.comelitPanelPreviewEpoch = document.hidden || !document.hasFocus() ? null : panelPreviewEpoch;
+        hass.comelitPreviewEpoch = document.hidden || !document.hasFocus() ? null : panelPreviewEpoch;
         const call = panelCall();
         const eventId = call?.attributes?.event_id || "";
         panelMute.hidden = call?.state !== "ringing";
@@ -2198,6 +2236,7 @@
           panelMute.textContent = "Выключить звонок";
         }
       }
+      if (!panelMode) hass.comelitPreviewEpoch = telegramPreviewEpoch();
       card.hass = hass;
       startupStatus.classList.add("ready");
     }
@@ -2257,13 +2296,18 @@
   }
 
   async function closeMiniApp() {
-    if (exitInFlight) return;
+    if (exitInFlight || document.hidden || !hostAdapter.isActive()) return;
+    // Stop ordinary surveillance immediately, including invalidating any
+    // pending legacy helper. SDK close may throw or never deactivate.
+    card?._stopPanelSurveillance?.();
     if (exitAttempted) {
       card?.endEntranceViewing?.();
-      hostAdapter.close();
+      try { await hostAdapter.close(); }
+      catch (_) { startupStatus.textContent = "Не удалось закрыть окно. Используйте кнопку закрытия приложения."; }
       return;
     }
     exitInFlight = true;
+    document.documentElement.classList.add("miniapp-exiting");
     if (exitButton) exitButton.disabled = true;
     if (card) card.inert = true;
     if (refreshTimer) {
@@ -2272,12 +2316,16 @@
     }
     startupStatus.classList.remove("ready");
     startupStatus.textContent = "Завершение сеанса…";
+    let released = false;
     try {
       const result = card?.requestMiniAppExit?.();
       if (result === null || await result === true) {
+        released = true;
         card?.endEntranceViewing?.();
-        hostAdapter.close();
-        return;
+        if (!document.hidden && hostAdapter.isActive()) {
+          await hostAdapter.close();
+          return;
+        }
       }
     } catch (_) {
       // Delivery or terminal proof is unknown. Never resend the command.
@@ -2286,9 +2334,13 @@
       exitInFlight = false;
     }
     card?.endEntranceViewing?.();
-    startupStatus.textContent = "Завершение вызова не подтверждено. Разговор может продолжаться.";
+    startupStatus.textContent = released
+      ? "Сеанс завершён. Используйте кнопку закрытия приложения."
+      : "Завершение вызова не подтверждено. Разговор может продолжаться.";
     startupStatus.scrollIntoView?.({block: "nearest"});
     if (exitButton) {
+      exitButton.hidden = false;
+      exitButton.dataset.exitRecovery = "true";
       exitButton.setAttribute("aria-label", "Закрыть окно");
       exitButton.title = "Закрыть окно";
       exitButton.append(" Закрыть окно");
@@ -2409,7 +2461,8 @@
     hostAdapter.visibility(() => refreshState().catch(() => {}));
     startPanel();
   } else {
-    start().then(() => hostAdapter.visibility()).catch((error) => {
+    hostAdapter.visibility();
+    start().catch((error) => {
       if (!exitAttempted) setFatal(error?.message || "Не удалось запустить Comelit Mini App");
     });
   }

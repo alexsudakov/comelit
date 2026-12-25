@@ -46,12 +46,12 @@ def test_valid_event_formats_single_closed_log_line():
         }
     )
 
-    assert diagnostics.format_log_line("camera.parking_6048", payload) == (
-        "COMELIT_MINIAPP_DIAG entity=camera.parking_6048 event=rtp "
+    assert diagnostics.format_log_line("camera.fixture_parking_c", payload) == (
+        "COMELIT_MINIAPP_DIAG entity=camera.fixture_parking_c event=rtp "
         "elapsed_ms=5000 stage_ms=1000 state=checking reason=- "
         "counters=bytes_received=0,frames_decoded=0"
     )
-    assert diagnostics.format_summary_line("camera.parking_6048", payload).startswith(
+    assert diagnostics.format_summary_line("camera.fixture_parking_c", payload).startswith(
         "COMELIT_MINIAPP_DIAG_SUMMARY "
     )
 
@@ -97,7 +97,7 @@ def test_no_free_text_or_sensitive_values_can_reach_serialized_lines():
     hostile = (
         "sdp",
         "a=candidate:1 1 udp",
-        "192.168.1.10",
+        "192.0.2.10",
         "https://example.invalid",
         "wss://example.invalid",
         "rtsp://camera",
@@ -188,8 +188,8 @@ def test_hls_nonfatal_buffer_stall_stays_diagnostic_only():
         }
     )
 
-    assert diagnostics.format_log_line("camera.parking_6048", payload) == (
-        "COMELIT_MINIAPP_DIAG entity=camera.parking_6048 event=hls_error "
+    assert diagnostics.format_log_line("camera.fixture_parking_c", payload) == (
+        "COMELIT_MINIAPP_DIAG entity=camera.fixture_parking_c event=hls_error "
         "elapsed_ms=0 stage_ms=0 state=- reason=bufferStalledError "
         "counters=buffered_s=1,fatal=0"
     )

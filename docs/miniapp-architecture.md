@@ -499,7 +499,10 @@ fallback may replace it.
 ### Entrance preview and incoming calls
 
 An ordinary Entrance preview opens through the manager's existing admission
-and 600-second lifetime. Explicit navigation from the intercom tab can park
+and 600-second lifetime. An explicit fresh compact Mini App opening can admit
+one ordinary preview; background, retained-page focus, or automatic Ring
+cannot re-arm an idle preview. Explicit navigation in the legacy explicit-view
+presentation from the intercom tab can park
 the current preview owner for 60 seconds. The canvas stops showing frames
 during navigation. Once park settles, the browser detaches the viewer. A new
 click can join a live park before releasing its lease. After expiry a new
@@ -510,8 +513,10 @@ backend can keep the existing attached owner warm for up to 60 seconds if
 the viewer holds a lease at admission. Repeat park requests preserve expiry.
 
 A new Ring focuses the intercom tab once and closes the previous viewing
-intent. An explicit click while Entrance is ringing with attached media
-creates an intent bound to the call event ID and camera entity. A terminal
+intent. A compact Mini App may attach the current Entrance video automatically
+when the associated native attached media is ready; the legacy explicit-view
+presentation uses a click. In either case the intent is bound to the call
+event ID and camera entity, never a new idle preview. A terminal
 call or viewer, changed call identity or panel, revoked readiness, navigation,
 disconnect or reload closes the WSS and clears its canvas. In the background,
 the canvas stays blank. A fresh state read after resume must confirm the same
@@ -796,13 +801,22 @@ COMELIT_MINIAPP_DIAG
 COMELIT_MINIAPP_DIAG_SUMMARY
 ```
 
-## 14. PanelPRO wall-panel host
+## 14. Shared compact Mini App and wall-panel host
 
-Telegram и PanelPRO используют общий HTML, host.js, Comelit Card и media endpoints. Adapter отвечает за authenticate, refresh, visibility/resume и close. Параметр `host=panel` выбирает оболочку без Telegram SDK. Права выдаются по cookie с отдельной device identity. HA Card сохраняет собственную аутентификацию HA.
+Telegram and the paired wall-panel use the same HTML, `host.js`, shared
+Comelit Card, WebCodecs viewer and media endpoints. A host adapter owns
+authenticate, refresh, visibility/resume and close; `host=panel` selects the
+paired-browser host without Telegram SDK, but is not an authentication
+credential. HA Card retains its native HA credentials and explicit-view
+presentation; the Telegram diagnostics UI retains its explicit diagnostic
+start.
 
-- `POST /api/comelit/miniapp/panel/session` принимает одноразовый код в JSON или обновляет рабочую сессию по HttpOnly credential. Сохранённый verifier привязан к поколению настроек HA.
-- `POST /api/comelit/miniapp/panel/mute` принимает event_id текущего Ring и публикует только `comelit_panel_mute`. Он не меняет HA call state.
-- Общие endpoint проверяют тип и текущие права сессии, сохраняют allowlist и серверное разрешение источников. Marker, origin/fetch metadata, Strict cookies и Door nonce ограничивают запросы из браузера. HA WebCodecs маршрут сохраняет проверку signed URL и разрешений пользователя.
-- Компоновку меняют CSS размеры контейнера и viewport. Смена компоновки не монтирует viewer заново. Ring автоматизации остаются в HA, а возврат и рингтон используют Fully Kiosk.
+- `POST /api/comelit/miniapp/panel/session` performs one-time pairing or refresh from a valid HttpOnly device credential. The stored verifier is bound to the current HA options generation. Working-session duration, active media lease deadlines and one-shot Door nonce remain independent.
+- `POST /api/comelit/miniapp/panel/mute` accepts a matching ringing event ID from an authorized panel session and emits only `comelit_panel_mute`; it does not change call state or authorize Answer.
+- `POST /api/comelit/miniapp/panel/home` accepts an empty object only from an authorized panel session in authoritative idle with no active event ID. It emits `comelit_panel_home` carrying `idle_since`. It does not choose an external application or execute device control; the installation may consume this event only while the matching idle epoch and displayed page remain current.
+- Common HTTP/WSS paths verify session type and current privileges, maintain camera allowlist and server-side source resolution. Marker, origin/fetch metadata, Strict cookies and Door nonce continue to constrain browser commands; the HA WebCodecs path still checks signed URL and user permissions.
+- The compact presentation controls are common to Telegram and wall-panel. Viewport aspect ratio selects horizontal controls below video in portrait or side controls in square/landscape (including the square override). Resize or orientation changes restyle the same connected viewer, not a second media session. Presentation is not an authority flag: panel credentials and its audio compatibility path remain separately scoped.
+- The compact host permits one ordinary entrance preview for a fresh authorized foreground explicit launch or pairing. A retained panel page from an automatic Ring or a resumed/rotated client cannot create a new idle preview or rearm microphone TX. Ring attaches only the current native call. Explicit Answer gates speaker/mic preparation behind authoritative call transition and mic claim, while the independent microphone and speaker controls retain their explicit permissions; Telegram phone-off keeps its one-shot scoped app-exit operation. Panel launcher return is a separate idle event path.
+- HA-native installation automations, the device launcher, remote-control mechanism, ringtone and all local credentials are external to universal Comelit. The browser does not hardcode a launcher package or arbitrary navigation target. Preserve authoritative event correlation, bounded queue/timeout, physical-action one-shot semantics, and existing recording and notification delivery. A specific old HA package example is no longer shipped; installed copies and secrets are not modified by the integration.
 
-Сопряжение, перечень production-проверок и пример HA REST описаны в [настройке PanelPRO](panelpro-setup.md).
+Setup, generic launcher/event contract and acceptance limits: [wall-panel host](panelpro-setup.md).

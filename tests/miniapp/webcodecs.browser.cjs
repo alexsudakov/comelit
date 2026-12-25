@@ -137,6 +137,9 @@ async function main() {
         logs.push(message.text());
       }
     });
+    const debugUrl = "https://legacy.fixture/api/comelit/miniapp?webcodecs_debug=1";
+    await page.route(debugUrl, route => route.fulfill({status:200, contentType:"text/html", body:"<!doctype html>"}));
+    await page.goto(debugUrl);
     await page.setContent("<comelit-card id=\"card\"></comelit-card>");
     await page.evaluate(() => {
       window.__webcodecs = {
@@ -288,18 +291,18 @@ async function main() {
       card.setConfig({
         default_tab: "intercom",
         webcodecs: { enabled: true },
-        surveillance: { include: ["camera.parking_6048", "camera.dvor_1"] },
+        surveillance: { include: ["camera.fixture_parking_c", "camera.fixture_courtyard_main"] },
       });
       card.hass = {
         comelitMiniApp: true,
         states: {
-          "camera.parking_6048": {
+          "camera.fixture_parking_c": {
             state: "idle",
-            attributes: { friendly_name: "Паркинг 6048" },
+            attributes: { friendly_name: "Parking fixture C" },
           },
-          "camera.dvor_1": {
+          "camera.fixture_courtyard_main": {
             state: "idle",
-            attributes: { friendly_name: "Двор" },
+            attributes: { friendly_name: "Courtyard fixture" },
           },
           "sensor.comelit_call_state": {
             state: "idle",
@@ -382,7 +385,7 @@ async function main() {
       const canvas = root.querySelector("[data-canvas]");
       window.__webcodecs.uiCanvas = canvas;
       window.__webcodecs.uiResult = result;
-      select.value = "camera.dvor_1";
+      select.value = "camera.fixture_courtyard_main";
       select.dispatchEvent(new Event("change", { bubbles: true }));
       result.textContent = Array.from({ length: 80 }, (_, index) => `line-${index}`).join("\n");
       result.scrollTop = 120;
@@ -399,14 +402,14 @@ async function main() {
       const sameCanvas = root.querySelector("[data-canvas]") === canvas;
       const selected = root.querySelector("[data-camera]").value;
       const afterScroll = root.querySelector("[data-result]").scrollTop;
-      select.value = "camera.parking_6048";
+      select.value = "camera.fixture_parking_c";
       select.dispatchEvent(new Event("change", { bubbles: true }));
       return { sameSelect, sameResult, sameCanvas, selected, beforeScroll, afterScroll };
     });
     assert.equal(refreshRegression.sameSelect, true);
     assert.equal(refreshRegression.sameResult, true);
     assert.equal(refreshRegression.sameCanvas, true);
-    assert.equal(refreshRegression.selected, "camera.dvor_1");
+    assert.equal(refreshRegression.selected, "camera.fixture_courtyard_main");
     assert.equal(refreshRegression.afterScroll, refreshRegression.beforeScroll);
 
     await page.evaluate(() => {
@@ -426,7 +429,7 @@ async function main() {
       socket.emitText({
         type: "hello",
         protocol: 2,
-        entity_id: "camera.parking_6048",
+        entity_id: "camera.fixture_parking_c",
         codec: "avc1.640029",
         max_unit_bytes: 1048576,
         session_max_seconds: 120,
@@ -497,7 +500,7 @@ async function main() {
       "RESULT=PASS",
       "FUNCTIONAL_PASS=true",
       "TRANSPORT_BACKLOG_OBSERVED=unknown",
-      "ENTITY_ID=camera.parking_6048",
+      "ENTITY_ID=camera.fixture_parking_c",
       "ZERO_TRANSCODE=true",
       "SOURCE_KIND=ordinary_rtsp",
       "SOURCE_OPEN_MS=",
@@ -523,7 +526,7 @@ async function main() {
       const card = document.getElementById("card");
       card.setConfig({
         default_tab: "intercom",
-        surveillance: { include: ["camera.parking_6048"] },
+        surveillance: { include: ["camera.fixture_parking_c"] },
       });
     });
     const defaultTabs = await page.evaluate(() => {
@@ -560,7 +563,7 @@ async function main() {
           intercom_primary: false,
           surveillance_primary: true,
         },
-        surveillance: { include: ["camera.parking_6048", "camera.dvor_1"] },
+        surveillance: { include: ["camera.fixture_parking_c", "camera.fixture_courtyard_main"] },
       });
       card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
     });
@@ -783,7 +786,7 @@ async function main() {
     });
     assert.deepEqual(surveillanceMount, {
       primary: true,
-      selected: "camera.dvor_1",
+      selected: "camera.fixture_courtyard_main",
       viewer: true,
       connected: true,
       embedded: true,
@@ -822,7 +825,7 @@ async function main() {
     });
     assert.deepEqual(surveillanceSurface, {
       tabs: ["Домофон", "Видеонаблюдение"],
-      selected: "camera.dvor_1",
+      selected: "camera.fixture_courtyard_main",
       embedded: true,
       hasStart: false,
       hasResult: false,
@@ -835,7 +838,7 @@ async function main() {
       socket.emitText({
         type: "hello",
         protocol: 2,
-        entity_id: "camera.dvor_1",
+        entity_id: "camera.fixture_courtyard_main",
         codec: "avc1.42C02A",
         max_unit_bytes: 1048576,
         session_max_seconds: 600,
@@ -886,7 +889,7 @@ async function main() {
       return card.shadowRoot.querySelector("#viewer [data-legacy-viewer]")
         ?.dataset.legacyViewer;
     });
-    assert.equal(surveillanceFallback, "camera.dvor_1");
+    assert.equal(surveillanceFallback, "camera.fixture_courtyard_main");
 
     // Re-entering Surveillance is an explicit user navigation and retries the
     // primary transport once. Ordinary duration_limit then falls back, while
@@ -936,7 +939,7 @@ async function main() {
         return card.shadowRoot.querySelector("#viewer [data-legacy-viewer]")
           ?.dataset.legacyViewer;
       }),
-      "camera.dvor_1",
+      "camera.fixture_courtyard_main",
     );
 
     // Start a fresh primary viewer, switch cameras, then inject a late event
@@ -960,7 +963,7 @@ async function main() {
     await page.evaluate(() => {
       const card = document.getElementById("card");
       card.shadowRoot.querySelector(
-        '[data-camera="camera.parking_6048"]',
+        '[data-camera="camera.fixture_parking_c"]',
       ).click();
     });
     await page.waitForFunction(
@@ -980,7 +983,7 @@ async function main() {
       };
     }, staleDvorSocketIndex);
     assert.deepEqual(switchedState, {
-      selected: "camera.parking_6048",
+      selected: "camera.fixture_parking_c",
       oldSocketClosed: true,
       webcodecsMounted: true,
     });
@@ -1045,8 +1048,8 @@ async function main() {
         ...baseHass,
         states: {
           ...baseHass.states,
-          "camera.parking_6048": {
-            ...baseHass.states["camera.parking_6048"],
+          "camera.fixture_parking_c": {
+            ...baseHass.states["camera.fixture_parking_c"],
             state: "unavailable",
           },
         },
@@ -1065,7 +1068,7 @@ async function main() {
         return card.shadowRoot.querySelector("#viewer [data-legacy-viewer]")
           ?.dataset.legacyViewer;
       }),
-      "camera.parking_6048",
+      "camera.fixture_parking_c",
     );
 
 
@@ -1077,7 +1080,7 @@ async function main() {
       card.setConfig({
         default_tab: "intercom",
         webcodecs: {intercom_primary: true, surveillance_primary: true},
-        surveillance: {include: ["camera.parking_6048", "camera.dvor_1"]},
+        surveillance: {include: ["camera.fixture_parking_c", "camera.fixture_courtyard_main"]},
       });
       const base = window.__webcodecs.sockets.length;
       card.shadowRoot.querySelector("[data-intercom-camera-toggle]").click();
@@ -1954,7 +1957,7 @@ async function main() {
     }), hostBase + 2), {closed: true, exitCommands: 1});
 
     {
-    // Fully's same-page Ring branch foregrounds the existing WebView.
+    // External host's same-page Ring branch foregrounds the existing WebView.
     const panelPage = await browser.newPage({viewport: {width: 480, height: 431}});
     const panelBody = miniAppMarkup.match(/<body>([\s\S]*?)<\/body>/)[1];
     const visitUrl = "https://panel.fixture/api/comelit/miniapp?host=panel&manual=1&visit=" + Date.now();
@@ -1967,7 +1970,9 @@ async function main() {
     const panelFixture = await page.locator("#comelitCard").evaluate(card => ({
       states: card._hass.states, entity_registry: card._entityRegistry,
     }));
-    await panelPage.evaluate(fixture => {
+    const installCompactFixture = fixture => {
+      const telegramFixture = fixture.__host === "telegram";
+      delete fixture.__host;
       const callId = "sensor.comelit_call_state";
       fixture.states[callId] = {state: "idle", attributes: {media_attached: false}};
       const entrance = fixture.states["camera.comelit_entrance"];
@@ -1979,12 +1984,12 @@ async function main() {
       };
       // Six ordinary cameras from the exact same configured Mini App list.
       const ordinary = [
-        ["camera.fixture_dvor_1", "Двор 1", "unavailable"],
-        ["camera.fixture_dvor_2", "Двор 2", "idle"],
-        ["camera.fixture_lift", "Лифт холл", "idle"],
-        ["camera.fixture_parking_1", "Паркинг 6031", "idle"],
-        ["camera.fixture_parking_2", "Паркинг 6033", "idle"],
-        ["camera.parking_6048", "Паркинг 6048", "idle"],
+        ["camera.fixture_courtyard_1", "Courtyard fixture 1", "unavailable"],
+        ["camera.fixture_courtyard_2", "Courtyard fixture 2", "idle"],
+        ["camera.fixture_lobby", "Lobby fixture", "idle"],
+        ["camera.fixture_parking_1", "Parking fixture 1", "idle"],
+        ["camera.fixture_parking_2", "Parking fixture 2", "idle"],
+        ["camera.fixture_parking_c", "Parking fixture C", "idle"],
       ];
       fixture.surveillance_entities = ordinary.map(row => row[0]);
       for (const [entityId, name, state] of ordinary) {
@@ -2005,17 +2010,25 @@ async function main() {
         requests: [], sockets: [], doorNonces: [], homeIntents: [], fixture, callId,
         failSession: true, failMute: true,
       };
-      // Android intents are an out-of-process boundary. Desktop Chromium can
-      // swallow trusted pointer input while an unsupported external protocol
-      // is pending. Assert the exact navigation request without invoking it.
+      // Regression sentinel: the public integration must not request a
+      // native application launch, even when a host return races a call.
       window.addEventListener("comelit-panel-home-request", event => {
         window.__panel.homeIntents.push(event.detail?.url);
         event.preventDefault();
       });
+      if (telegramFixture) {
+        const events = {};
+        window.Telegram = {WebApp: {initData: "fixture-init", isActive: true, ready() {}, expand() {}, close() {
+          window.__panel.telegramClosed = true;
+        }, onEvent(name, callback) { events[name] = callback; }}};
+        window.__panel.telegramEvents = events;
+      }
       window.fetch = async (url, options) => {
         window.__panel.requests.push([url.split("/miniapp/")[1], options?.body ?? null]);
         const ok = data => ({ok: true, json: async () => data});
         const forbidden = {ok: false, status: 403, json: async () => ({})};
+        if (telegramFixture && url.endsWith("/miniapp/session")) return ok({});
+        if (telegramFixture && url.includes("/miniapp/panel/")) throw new Error("Panel endpoint forbidden");
         if (url.endsWith("/panel/session")) {
           if (window.__panel.failSession) {
             window.__panel.failSession = false;
@@ -2119,7 +2132,8 @@ async function main() {
           });
         },
       }});
-    }, {...panelFixture, action_nonce: "fixture-nonce"});
+    };
+    await panelPage.evaluate(installCompactFixture, {...panelFixture, action_nonce: "fixture-nonce"});
     await panelPage.addScriptTag({path: viewerPath});
     await panelPage.addScriptTag({path: cardPath});
     await panelPage.addScriptTag({path: hostPath});
@@ -2160,7 +2174,7 @@ async function main() {
     await panelCard.waitFor({state: "detached"});
     await panelPage.waitForFunction(() => document.getElementById("startupStatus").textContent.includes("Запрос возврата отправлен"));
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.homeIntents), []);
-    assert.match(await panelPage.locator("#startupStatus").textContent(), /HomeHabit/);
+    assert.match(await panelPage.locator("#startupStatus").textContent(), /Запрос возврата отправлен/);
     assert.deepEqual(await panelPage.evaluate(() => window.__panel.requests.filter(
       ([endpoint]) => ["panel/session", "bootstrap", "panel/home"].includes(endpoint))), [
       ["panel/session", "{}"], ["panel/session", "{}"], ["bootstrap", null], ["panel/home", "{}"],
@@ -2172,13 +2186,12 @@ async function main() {
       window.__panel.sockets = [];
     });
 
-    // The local Android intent is not available in desktop Chromium.
-    // Restore the test page to the foreground before simulating Android resume.
+    // Restore the retained page to the foreground, simulating host resume.
     await panelPage.bringToFront();
     await panelPage.evaluate(() => {
       delete document.hidden;
       document.dispatchEvent(new Event("visibilitychange"));
-      // Fully can deliver both signals for the same foreground.
+      // The host can deliver both signals for the same foreground.
       window.dispatchEvent(new Event("focus"));
     });
     await panelCard.waitFor();
@@ -2190,7 +2203,7 @@ async function main() {
     await panelPage.evaluate(async () => {
       const {fixture, callId} = window.__panel;
       fixture.states[callId] = {state: "ringing",
-        attributes: {event_id: "ring-after-homehabit", panel: "entrance", media_attached: true}};
+        attributes: {event_id: "ring-after-host-return", panel: "entrance", media_attached: true}};
       await document.querySelector("#comelitCard")._hass.refreshComelitState();
     });
     const wallMute = panelCard.locator("[data-wall-mute]");
@@ -2469,8 +2482,8 @@ async function main() {
     await panelCard.locator("[data-wall-cameras]").click();
     await openPanelViewer(8, true);
     assert.equal(await panelCard.locator(".wall-camera-grid [data-camera]").count(), 6);
-    assert.equal(await panelCard.locator('[data-camera="camera.fixture_dvor_1"]').isDisabled(), true);
-    assert.equal(await panelCard.locator('[data-camera="camera.fixture_dvor_2"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await panelCard.locator('[data-camera="camera.fixture_courtyard_1"]').isDisabled(), true);
+    assert.equal(await panelCard.locator('[data-camera="camera.fixture_courtyard_2"]').getAttribute("aria-pressed"), "true");
     assert.equal(await panelCard.locator('[data-camera="camera.not_allowlisted"]').count(), 0);
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer.panelSurveillance && !window.__panel.viewer.wallPanel), true);
     const promptsBeforeCams = await panelPage.evaluate(() => window.__panel.requests.filter(([ep])=>ep==="getUserMedia").length);
@@ -2562,7 +2575,7 @@ async function main() {
       window.__panel.sockets[10].emit({type:"error",code:"source_not_h264_rtsp"});
     });
     await panelPage.waitForFunction(()=>window.__panel.resolveHelpers);
-    await panelCard.locator('[data-camera="camera.fixture_lift"]').click();
+    await panelCard.locator('[data-camera="camera.fixture_lobby"]').click();
     await openPanelViewer(11,true);
     await panelPage.evaluate(()=>{
       window.__panel.resolveHelpers({createCardElement:()=>{throw new Error("stale fallback must not be constructed")}});
@@ -2622,7 +2635,7 @@ async function main() {
       ["fixture-nonce", "fixture-next-nonce", "repaired-nonce"]);
 
     // Ring beginning between idle Home click and the backend admission must
-    // restore the visible viewer without relying on Fully focus/visibility.
+    // restore the visible viewer without relying on host focus/visibility.
     await panelPage.evaluate(call => {
       window.__panel.fixture.states["camera.comelit_entrance"].state = "idle";
       window.__panel.raceHome = call;
@@ -2713,6 +2726,179 @@ async function main() {
     });
     assert.deepEqual(narrowLayout, {width: 320, stacked: true});
     await checkLayout(panelPage, "320px HA Card at 1024×480");
+
+    // Default, authenticated Telegram Mini App: same compact UI, independent
+    // of panel credentials and raw device transport. No media is real.
+    const phone = await browser.newPage({viewport: {width: 390, height: 844}});
+    const phoneUrl = "https://telegram.fixture/api/comelit/miniapp";
+    await phone.route(phoneUrl, route => route.fulfill({status:200, contentType:"text/html", body:"<!doctype html>"}));
+    await phone.goto(phoneUrl);
+    await phone.bringToFront();
+    await phone.setContent(`<!doctype html><html data-host="telegram">
+      <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+      <body>${panelBody}</body></html>`);
+    await phone.addStyleTag({path: path.join(path.dirname(hostPath), "styles.css")});
+    await phone.evaluate(installCompactFixture, {...panelFixture, action_nonce:"fixture-nonce", __host:"telegram"});
+    await phone.evaluate(() => {
+      Object.defineProperty(document, "hidden", {configurable:true, value:true});
+      document.hasFocus = () => false;
+    });
+    await phone.addScriptTag({path: viewerPath});
+    await phone.addScriptTag({path: cardPath});
+    await phone.addScriptTag({path: hostPath});
+    const phoneCard = phone.locator("#comelitCard");
+    await phone.locator("#startupStatus.ready").waitFor({state:"attached"});
+    assert.equal(await phone.evaluate(() => window.__panel.sockets.length), 0);
+    await phone.evaluate(() => {
+      delete document.hidden;
+      document.hasFocus = () => true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await phone.waitForFunction(() => window.__panel.sockets[0]?.sent.length === 1);
+    assert.deepEqual(await phone.evaluate(() => ({
+      auth: window.__panel.requests.filter(([ep]) => ep.endsWith("session")),
+      mic: window.__panel.captureOptions || [], speaker: window.__panel.contexts || 0,
+    })), {auth:[["session", '{"init_data":"fixture-init"}']], mic:[], speaker:0});
+    await phone.evaluate(() => {
+      Telegram.WebApp.isActive = false;
+      window.__panel.telegramEvents.deactivated();
+      Telegram.WebApp.isActive = true;
+      window.__panel.telegramEvents.activated();
+    });
+    await phone.waitForFunction(() => window.__panel.sockets[0].readyState === 3);
+    await phone.evaluate(() => document.getElementById("comelitCard")._hass.refreshComelitState());
+    assert.equal(await phone.evaluate(() => window.__panel.sockets.length), 1, "resume cannot rearm initial preview");
+    await phoneCard.locator("[data-wall-retry]").click();
+    await phone.waitForFunction(() => window.__panel.sockets[1]?.sent.length === 1);
+    await phone.evaluate(async () => {
+      const {fixture, callId} = window.__panel;
+      fixture.states[callId] = {state:"ringing", attributes:{event_id:"phone-ring",panel:"entrance",media_attached:true}};
+      await document.getElementById("comelitCard")._hass.refreshComelitState();
+    });
+    await phone.waitForFunction(() => window.__panel.sockets[2]?.sent.length === 1);
+    await phone.evaluate(() => {
+      const viewer = document.getElementById("comelitCard")._intercomViewerElement;
+      window.__panel.viewer = viewer;
+      const frame = Object.assign(document.createElement("canvas"), {
+        width:640, height:360, displayWidth:640, displayHeight:360, close() {},
+      });
+      const ctx = frame.getContext("2d"); ctx.fillStyle="#345267"; ctx.fillRect(0,0,640,360);
+      viewer._drawFrame(frame);
+      window.__panel.sockets[2].emit({type:"intercom_media_ready",hangup:true,audio:1,talk:true,call_phase:"ringing"});
+    });
+    assert.equal(await phoneCard.locator("[data-wall-mute]").isHidden(), true);
+    assert.equal(await phoneCard.locator("[data-mic]").isHidden(), true);
+    for (const [width, height] of [[390,844],[480,480],[844,390]]) {
+      await phone.setViewportSize({width,height});
+      await checkLayout(phone, `compact Telegram ${width}×${height}`, true);
+      assert.deepEqual(await phoneCard.evaluate(card => {
+        const left = card.shadowRoot.querySelector(".wall-left").getBoundingClientRect();
+        const controls = card.shadowRoot.querySelector(".wall-side").getBoundingClientRect();
+        const viewer = card._intercomViewerElement;
+        return {bottom:controls.top >= left.bottom, right:controls.left >= left.right,
+          sameViewer:viewer === window.__panel.viewer, sameSocket:viewer.liveSocket === window.__panel.sockets[2],
+          panelProfile:viewer.wallPanel, socketCount:window.__panel.sockets.length};
+      }), {bottom:height>width,right:width>=height,sameViewer:true,sameSocket:true,panelProfile:false,socketCount:3});
+    }
+    await phoneCard.locator("[data-answer]").click();
+    await phone.waitForFunction(() => window.__panel.resolveMic);
+    await phone.evaluate(() => window.__panel.resolveMic());
+    await phone.waitForFunction(() => window.__panel.tracks?.length === 1 && !window.__panel.tracks[0].enabled);
+    assert.deepEqual(await phone.evaluate(() => window.__panel.captureOptions), [{audio:{echoCancellation:true}}]);
+    assert.deepEqual(await phone.evaluate(() => window.__panel.sockets[2].sent.filter(x=>x.type==="audio")), []);
+    await phone.evaluate(async () => {
+      const {fixture,callId,sockets} = window.__panel;
+      fixture.states[callId].state="in_call";
+      await document.getElementById("comelitCard")._hass.refreshComelitState();
+      sockets[2].emit({type:"audio",v:1,tx:true,binding:4,call_phase:"in_call"});
+      sockets[2].emit({type:"answer_result",accepted:true});
+    });
+    await phone.waitForFunction(() => window.__panel.sockets[2].sent.some(x=>x.action==="claim"));
+    await phone.evaluate(() => {
+      window.__panel.sockets[2].emit({type:"audio",v:1,tx:true,binding:4,mic:"ready",rx:"ready",subscribed:true,call_phase:"in_call"});
+    });
+    await phone.waitForFunction(() => window.__panel.tracks[0].enabled);
+    assert.equal(await phoneCard.locator("[data-listen]").getAttribute("aria-pressed"), "true");
+    assert.equal(await phone.evaluate(() => window.__panel.viewer._audioContext.sampleRate), 44100);
+    await phone.evaluate(() => {
+      const {viewer} = window.__panel;
+      viewer._micProcessor.onaudioprocess({playbackTime:0, inputBuffer:{
+        getChannelData:()=>new Float32Array(2048).fill(0.25),
+      }});
+    });
+    await phone.waitForFunction(() => window.__panel.sockets[2].binary?.length);
+    assert.equal(await phone.evaluate(() => window.__panel.sockets[2].binary.every(row =>
+      row.frame[0] === 0xa1 && row.frame.length === 321)), true);
+    await phoneCard.locator("[data-mic]").click();
+    assert.equal(await phoneCard.locator("[data-listen]").getAttribute("aria-pressed"), "true");
+    await phone.evaluate(() => {
+      Telegram.WebApp.isActive = false;
+      document.getElementById("comelitCard").shadowRoot.querySelector("[data-hangup]").click();
+      document.getElementById("comelitCard")._hass.comelitCompactClose();
+      Telegram.WebApp.isActive = true;
+    });
+    assert.equal(await phone.evaluate(() => window.__panel.sockets[2].sent.some(x=>x.type==="app_exit")), false);
+    await phoneCard.locator("[data-hangup]").click();
+    await phone.waitForFunction(() => window.__panel.sockets[2].sent.some(x=>x.type==="app_exit"));
+    assert.deepEqual(await phone.evaluate(() => ({
+      closed:!!window.__panel.telegramClosed,
+      exits:window.__panel.sockets[2].sent.filter(x=>x.type==="app_exit").length,
+      panelAccess:window.__panel.requests.filter(([ep])=>ep.startsWith("panel/")).length,
+    })), {closed:false,exits:1,panelAccess:0});
+    await phone.evaluate(() => window.__panel.sockets[2].emit({type:"app_exit_result",released:true}));
+    await phone.waitForFunction(() => window.__panel.telegramClosed);
+    await phone.close();
+
+    // SDK close can fail without emitting deactivated. Both active
+    // WebCodecs and pending legacy fallback must be stopped synchronously.
+    for (const pendingLegacy of [false, true]) {
+      const camPage = await browser.newPage({viewport:{width:390,height:844}});
+      await camPage.route(phoneUrl, route => route.fulfill({status:200,contentType:"text/html",body:"<!doctype html>"}));
+      await camPage.goto(phoneUrl);
+      await camPage.bringToFront();
+      await camPage.setContent(`<!doctype html><html data-host="telegram"><body>${panelBody}</body></html>`);
+      await camPage.addStyleTag({path:path.join(path.dirname(hostPath),"styles.css")});
+      await camPage.evaluate(installCompactFixture, {...panelFixture, action_nonce:"fixture-nonce", __host:"telegram"});
+      await camPage.addScriptTag({path:viewerPath});
+      await camPage.addScriptTag({path:cardPath});
+      await camPage.addScriptTag({path:hostPath});
+      await camPage.waitForFunction(() => window.__panel.sockets[0]?.sent.length === 1);
+      const camCard = camPage.locator("#comelitCard");
+      await camCard.locator("[data-wall-cameras]").click();
+      await camPage.waitForFunction(() => window.__panel.sockets[1]?.sent.length === 1);
+      await camPage.evaluate(() => {
+        Telegram.WebApp.close = () => {
+          window.__panel.closeAttempted = true;
+          throw new Error("SDK close unavailable");
+        };
+      });
+      if (pendingLegacy) {
+        await camPage.evaluate(() => {
+          window.loadCardHelpers = () => new Promise(resolve => {window.__panel.resolveHelpers = resolve;});
+          window.__panel.sockets[1].emit({type:"error",code:"source_not_h264_rtsp"});
+        });
+        await camPage.waitForFunction(() => window.__panel.resolveHelpers);
+      }
+      await camCard.locator("[data-wall-home]").click();
+      await camPage.waitForFunction(() => window.__panel.closeAttempted);
+      const closed = await camPage.evaluate(() => ({
+        socket:window.__panel.sockets[1].readyState,
+        viewer:!!document.getElementById("comelitCard")._viewerElement,
+        mount:document.getElementById("comelitCard").shadowRoot.querySelector("#viewer").children.length,
+      }));
+      assert.deepEqual(closed,{socket:3,viewer:false,mount:0});
+      if (pendingLegacy) {
+        await camPage.evaluate(async () => {
+          window.__panel.resolveHelpers({createCardElement() {window.__panel.legacyMounted = true;}});
+          for (let i=0;i<5;i++) await Promise.resolve();
+        });
+        assert.equal(await camPage.evaluate(() => !!window.__panel.legacyMounted),false);
+      }
+      assert.equal(await camPage.locator("#exitMiniApp").isEnabled(),true);
+      await camPage.close();
+    }
+    console.log("COMPACT_TELEGRAM=PASS");
 
     }
     console.log("webcodecs mock canary: PASS");

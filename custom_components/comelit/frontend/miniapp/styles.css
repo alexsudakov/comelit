@@ -120,10 +120,14 @@ ha-card {
   .miniapp-shell { width: min(100%, 1120px); }
 }
 
-/* Wall-call layout has its own app chrome and no Telegram changes. */
-html[data-host="panel"].wall-call-active, html[data-host="panel"].wall-call-active body {
+/* The common Mini App layout has its own app chrome. */
+html.wall-call-active, html.wall-call-active body {
   background: #192330;
 }
-html[data-host="panel"].wall-call-active .miniapp-shell { width: 100%; padding: 0; }
-html[data-host="panel"].wall-call-active .panel-actions,
-html[data-host="panel"].wall-call-active .startup-status { display: none; }
+html.wall-call-active .miniapp-shell { width: 100%; padding: 0; }
+html.wall-call-active .panel-actions,
+html.wall-call-active:not(.miniapp-exiting) .startup-status,
+html.wall-call-active .miniapp-exit:not([data-exit-recovery]) { display: none; }
+/* Recovery after an ambiguous terminal result remains visible and actionable. */
+html.miniapp-exiting.wall-call-active .startup-status { display: block; }
+html.miniapp-exiting.wall-call-active .miniapp-exit[data-exit-recovery] { display: block; }
