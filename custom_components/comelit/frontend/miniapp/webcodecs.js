@@ -289,23 +289,29 @@
       return Boolean(this._running && (this._finishAppExit || (this._hangupAttempted && !this._hangupSettled)));
     }
 
-    _panelAudioAllowed() {
+    get _compactControls() {
+      // Direct panel fixtures also exercise the compatibility profile. The
+      // shared Mini App must never select that profile just to render controls.
+      return this.compactControls === true || this.wallPanel === true;
+    }
+
+    _compactAudioAllowed() {
       // A manual preview has its own existing native binding and no Ring ID.
       // Never interpret idle as permission on a viewer attached to a call.
-      return this.wallPanel && (this.eventId ? this._callPhase === "in_call" :
+      return this._compactControls && (this.eventId ? this._callPhase === "in_call" :
         this._callPhase === null || this._callPhase === "idle");
     }
 
     get wallRejoinSafe() {
-      return Boolean(this.wallPanel && this.eventId &&
+      return Boolean(this._compactControls && this.eventId &&
         (this._callPhase === null || this._callPhase === undefined || this._callPhase === "ringing") &&
         !this._answerAttempted && !this._hangupAttempted && !this._appExitPromise);
     }
 
     wallControlState() {
-      if (!this.wallPanel) return {};
+      if (!this._compactControls) return {};
       const current = this._audioCurrent(this.liveSocket);
-      const active = this._panelAudioAllowed();
+      const active = this._compactAudioAllowed();
       const stage = this._panelAnswerAudio;
       const rxRequested = Boolean(this._audioListening || (stage && !stage.rxDone));
       const listening = Boolean(this._audioListenSocket && this._audioListenSocket === this.liveSocket &&
@@ -345,7 +351,7 @@
       }
     }
 
-    // A deliberate PanelPRO Answer authorizes duplex audio; no request is
+    // A deliberate Mini App Answer authorizes duplex audio; no request is
     // made by Ring, video preview, remote Answer, or a reconnect. Prepare
     // browser permissions in the gesture, but do not claim or transmit until
     // the same socket's affirmative Answer, in_call phase and fresh binding.
@@ -381,7 +387,7 @@
         // tracks remain disabled, with no processor or transport claim.
         const devices = navigator.mediaDevices;
         if (!devices?.getUserMedia) throw new Error("microphone_unavailable");
-        devices.getUserMedia({audio: panelMicConstraints()}).then(stream => {
+        devices.getUserMedia({audio: this.wallPanel ? panelMicConstraints() : {echoCancellation: true}}).then(stream => {
           if (this._panelAnswerAudio !== stage || stage.txDone || !this._audioCurrent(socket)) {
             for (const track of stream.getTracks()) track.stop();
             return;
@@ -467,7 +473,7 @@
           this._hangupAttempted || this._presentationBlocked || document.hidden) return;
       this._answerAttempted = true;
       this._answerMessage = "Запрос ответа…";
-      if (this.wallPanel) this._preparePanelAnswerAudio(socket);
+      if (this._compactControls) this._preparePanelAnswerAudio(socket);
       try {
         socket.send(JSON.stringify({type: "answer"}));
       } catch (_) {
@@ -482,7 +488,7 @@
       if (phase === "answering") this._answerMessage = "Подключение разговора…";
       if (phase === "in_call" || phase === "ending") this._answerMessage = "";
       if (phase === "error") this._answerMessage = "Ответ на вызов не подтверждён.";
-      if (this.wallPanel && (this.eventId ? ["ending", "idle", "error"].includes(phase) : phase !== "idle")) this._stopAudio();
+      if (this._compactControls && (this.eventId ? ["ending", "idle", "error"].includes(phase) : phase !== "idle")) this._stopAudio();
     }
 
     _requestHangup() {
@@ -542,7 +548,7 @@
     _audioCurrent(socket) {
       return Boolean(socket && socket === this.liveSocket && this._running &&
         this.isConnected && !this._presentationBlocked && !this._hangupAttempted && !document.hidden &&
-        this._hass?.comelitHostActive?.() !== false && (!this.wallPanel || this._hass?.comelitStateFresh === true));
+        this._hass?.comelitHostActive?.() !== false && (!this._compactControls || this._hass?.comelitStateFresh === true));
     }
 
     _audioCommand(action, socket = this.liveSocket) {
@@ -584,7 +590,7 @@
 
     async _listenAudio() {
       const socket = this.liveSocket;
-      if (!this._audioAvailable || !this._audioCurrent(socket) || (this.wallPanel && !this._panelAudioAllowed())) return;
+      if (!this._audioAvailable || !this._audioCurrent(socket) || (this._compactControls && !this._compactAudioAllowed())) return;
       if (this._audioListening) {
         this._stopPlayback();
         return;
@@ -615,7 +621,7 @@
     async _toggleMic(prepared = null) {
       const socket = this.liveSocket;
       if (!this._audioCurrent(socket) || !this._audioTx || this._micBinding === null ||
-          (this.wallPanel && !this._panelAudioAllowed()) ||
+          (this._compactControls && !this._compactAudioAllowed()) ||
           (prepared && (prepared.socket !== socket || prepared.binding !== this._micBinding ||
             prepared.context !== this._audioContext || this._audioStream || this._micState === "pending"))) {
         for (const track of prepared?.stream?.getTracks() || []) track.stop();
@@ -626,7 +632,7 @@
         this._micState = mute ? "muted" : "pending";
         this._micAwaitingReady = !mute;
         this._resetMicFrame?.();
-        for (const track of this._audioStream.getAudioTracks()) track.enabled = !mute;
+        for (const track of this._audioStream.getAudioTracks()) track.enabled = !mute && !this._compactControls;
         if (!this._audioCommand(mute ? "mute" : "unmute", socket)) {
           this._stopMic("Связь с микрофоном потеряна.");
         }
@@ -655,6 +661,7 @@
           for (const track of stream.getTracks()) track.stop();
           return;
         }
+        if (this._compactControls) for (const track of stream.getAudioTracks()) track.enabled = false;
         this._audioStream = stream;
         if (!await resumed || context.state !== "running") throw new Error("audio_unavailable");
         if (request !== this._audioRequest || !this._audioCurrent(socket)) {
@@ -677,7 +684,7 @@
         if (request !== this._audioRequest || stream !== this._audioStream ||
             context !== this._audioContext || context.state !== "running" || !this._audioCurrent(socket) ||
             !this._audioTx || binding !== this._micBinding ||
-            (this.wallPanel && !this._panelAudioAllowed())) {
+            (this._compactControls && !this._compactAudioAllowed())) {
           worklet?.port.close();
           if (stream === this._audioStream) this._stopMic();
           else for (const track of stream.getTracks()) track.stop();
@@ -809,7 +816,7 @@
       // queue and pace the unsent frames instead. Native still owns RTP pacing.
       const panelCurrent = () => this._audioStream === stream &&
         this._micProcessor === processor && this._audioContext === context &&
-        context.state === "running" && this._panelAudioAllowed() &&
+        context.state === "running" && this._compactAudioAllowed() &&
         this._audioTx && this._micBinding === binding && binding !== null &&
         this._audioCurrent(socket) && ["ready", "active"].includes(this._micState);
       const schedule = () => {
@@ -1021,7 +1028,7 @@
       if (!this._audioListening || context?.state !== "running" ||
           this._audioListenSocket !== socket || !this._audioCurrent(socket)) return;
       if (this.wallPanel) {
-        if (this._panelAudioAllowed()) this._queuePanelAudio(data, context, socket);
+        if (this._compactAudioAllowed()) this._queuePanelAudio(data, context, socket);
         return;
       }
       const now = context.currentTime;
@@ -1069,7 +1076,7 @@
       const {context, socket, queue} = state;
       if (this._audioContext !== context || this._audioListenSocket !== socket ||
           context.state !== "running" || !this._audioListening ||
-          !this._audioCurrent(socket) || !this._panelAudioAllowed()) {
+          !this._audioCurrent(socket) || !this._compactAudioAllowed()) {
         this._stopPlayback();
         return;
       }
@@ -1205,7 +1212,7 @@
       const bindingChanged = binding !== this._micBinding;
       this._micBinding = binding;
       this._audioTx = message.tx === true && binding !== null;
-      if (this.wallPanel && this._audioListenSocket && this._audioListening && message.subscribed !== undefined) {
+      if (this._compactControls && this._audioListenSocket && this._audioListening && message.subscribed !== undefined) {
         this._wallRxConfirmed = message.subscribed === true && message.rx === "ready";
       }
       if (this._audioListenSocket && this._audioListening && message.rx === "unavailable") {
@@ -1224,7 +1231,7 @@
                  this._micAwaitingReady) {
         this._micAwaitingReady = false;
         this._micState = "ready";
-        if (this.wallPanel) for (const track of this._audioStream.getAudioTracks()) track.enabled = true;
+        if (this._compactControls) for (const track of this._audioStream.getAudioTracks()) track.enabled = true;
         this._panelMicWorkletSetEnabled?.(true);
         this._micMessage = "Микрофон готов";
       } else if (this._audioStream && message.mic === "muted" && this._micState === "muted") {
@@ -1423,7 +1430,7 @@
         const name = this._cameraName(camera);
         return `<option value="${entityId}" ${entityId === this._selected ? "selected" : ""}>${name}</option>`;
       }).join("");
-      if (this._embedded && (this.wallPanel || this.panelSurveillance)) {
+      if (this._embedded && (this._compactControls || this.panelSurveillance)) {
         this.shadowRoot.innerHTML = `<style>:host {display:block;position:relative;width:100%;height:100%;min-height:0} canvas {display:block;width:100%;height:100%;object-fit:contain;background:#080e16;border-radius:12px} [data-wall-video-status] {position:absolute;inset:0;display:grid;place-items:center;padding:12px;text-align:center;color:#b7c5d5;font-size:15px;pointer-events:none} [data-wall-video-status][hidden] {display:none}</style><canvas data-canvas width="1280" height="720"></canvas><span data-wall-video-status role="status">Подключение камеры…</span>`;
         this._rendered = true;
         this._syncControls();
@@ -1554,7 +1561,7 @@
     }
 
     _syncControls() {
-      if (this.wallPanel) this.dispatchEvent(new CustomEvent("comelit-wall-controls"));
+      if (this._compactControls) this.dispatchEvent(new CustomEvent("comelit-wall-controls"));
       const audio = this.shadowRoot?.querySelector("[data-audio-controls]");
       if (audio) {
         audio.hidden = !this._running || !this._audioAvailable;
@@ -1776,13 +1783,13 @@
         return;
       }
       if (message.type === "answer_result" && this._answerAttempted) {
-        if (this.wallPanel && this._panelAnswerAudio) {
+        if (this._compactControls && this._panelAnswerAudio) {
           if (message.accepted === true) {
             this._panelAnswerAudio.accepted = true;
             this._commitPanelAnswerAudio();
           } else {
             this._cancelPanelAnswerAudio();
-            this._answerMessage = "Ответ на этой панели не подтверждён.";
+            this._answerMessage = "Ответ в этом приложении не подтверждён.";
           }
           this._syncControls();
         }

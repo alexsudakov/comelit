@@ -54,14 +54,14 @@ def test_reopen_waits_for_the_media_manager_to_confirm_the_release():
 
     # Normal preview re-arming comes only from authoritative state updates,
     # never a fixed delay or blind retry. The one timer is scoped to a
-    # positively identified PanelPRO Ring, not a normal preview reopen.
+    # positively identified compact Mini App Ring, not a normal preview reopen.
     before, wall_retry = card.split("  _scheduleWallRejoin(eventId) {", 1)
     retry, after = wall_retry.split("\n  }", 1)
     assert "setTimeout" not in before + after
     assert retry.count("setTimeout(") == 1
 
 
-def test_panel_rejoin_timer_is_bounded_and_only_opens_an_admitted_current_ring():
+def test_compact_rejoin_timer_is_bounded_and_only_opens_an_admitted_current_ring():
     card = _card()
     viewer = (ROOT / "custom_components/comelit/frontend/miniapp/webcodecs.js").read_text(encoding="utf-8")
     guard = card.split("_wallRejoinCurrent(eventId) {", 1)[1].split("\n  }", 1)[0]
@@ -88,7 +88,7 @@ def test_panel_rejoin_timer_is_bounded_and_only_opens_an_admitted_current_ring()
     assert "this._cancelWallRejoin()" in opened
 
     safety = viewer.split("get wallRejoinSafe() {", 1)[1].split("\n    }", 1)[0]
-    for condition in ("this.wallPanel", "this.eventId", 'this._callPhase === "ringing"',
+    for condition in ("this._compactControls", "this.eventId", 'this._callPhase === "ringing"',
                       "!this._answerAttempted", "!this._hangupAttempted", "!this._appExitPromise"):
         assert condition in safety
     assert "viewer.wallRejoinSafe" in card

@@ -320,8 +320,10 @@ async function verifyPanelWorklet() {
 
 async function verifyPanelAnswerAndPreview() {
   const drain = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
-  function answerFixture() {
-    const f = fixture(16000);
+  function answerFixture(wallPanel = true) {
+    const f = fixture(wallPanel ? 16000 : 44100);
+    f.viewer.wallPanel = wallPanel;
+    f.viewer.compactControls = true;
     f.viewer._stopMic("", false);
     Object.assign(f.viewer, {_audioListening: false, _audioListenSocket: null, _callPhase: "ringing",
       _answerAttempted: false, _audioAvailable: true, _audioTx: false, _micBinding: null});
@@ -334,9 +336,9 @@ async function verifyPanelAnswerAndPreview() {
     }, addEventListener() {}, getSettings() { return {sampleRate: 16000, channelCount: 1}; }};
     const stream = {getTracks: () => [track], getAudioTracks: () => [track]};
     f.browser.navigator = {mediaDevices: {getUserMedia(options) {
-      assert.equal(JSON.stringify(options), JSON.stringify({audio: {
+      assert.equal(JSON.stringify(options), JSON.stringify({audio: wallPanel ? {
         echoCancellation: false, noiseSuppression: false, autoGainControl: false
-      }}));
+      } : {echoCancellation: true}}));
       prompts++;
       return new Promise((ok, no) => {resolve = ok; reject = no;});
     }}};
@@ -346,8 +348,8 @@ async function verifyPanelAnswerAndPreview() {
       phase: (binding = null) => f.viewer._audioStatus({call_phase: "in_call", tx: binding !== null, binding}),
     };
   }
-  {
-    const f = answerFixture();
+  for (const wallPanel of [true, false]) {
+    const f = answerFixture(wallPanel);
     assert.equal(f.prompts(), 0);
     f.viewer.wallAction("answer");
     assert.equal(f.prompts(), 1);
@@ -431,18 +433,18 @@ async function verifyPanelAnswerAndPreview() {
   const call = {state:"idle", eventId:null, mediaAttached:false};
   let ready = true, count = 0;
   const card = Object.assign(Object.create(Card.prototype), {
-    isConnected:true, _hass:{comelitStateFresh:true, comelitPanelPreviewEpoch:1},
+    isConnected:true, _hass:{comelitStateFresh:true, comelitPreviewEpoch:1},
     _wallPreviewEpochUsed:null, _wallPreviewTabRequested:false,
     _callPresentation:()=>call, _wallIdlePreviewReady:()=>ready,
     _toggleEntrance() {count++; this._maybeOpenWallPreview();},
   });
   card._maybeOpenWallPreview(); card._maybeOpenWallPreview();
   assert.equal(count, 1, "one launch including reentry/poll");
-  card._hass.comelitPanelPreviewEpoch=2;
+  card._hass.comelitPreviewEpoch=2;
   call.state="ringing"; call.eventId="ring"; card._maybeOpenWallPreview();
   Object.assign(call,{state:"idle",eventId:null}); card._maybeOpenWallPreview();
   assert.equal(count, 1, "Ring terminal must not reopen an idle preview");
-  card._hass.comelitPanelPreviewEpoch=3; document.hidden=true; card._maybeOpenWallPreview();
+  card._hass.comelitPreviewEpoch=3; document.hidden=true; card._maybeOpenWallPreview();
   assert.equal(count, 1);
   document.hidden=false; ready=false; card._maybeOpenWallPreview();
   assert.equal(count, 1);
