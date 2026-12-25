@@ -467,6 +467,46 @@ async function verifyPanelAnswerAndPreview() {
     assert.equal(mounted, 0, "blur during the authorization refresh cannot mount a preview");
     document.hasFocus = () => true;
   }
+  // Telegram's scoped native foreground replaces unreliable Android DOM
+  // focus only for its own compact host. All post-await admission still
+  // rejects hidden, deactivated, stale and superseded Call state.
+  for (const scenario of ["active","deactivated","hidden","stale","ring"]) {
+    let finishRead, mounted=0, active=true;
+    document.hasFocus=()=>false;
+    const call={state:"idle",eventId:null,mediaAttached:false};
+    const c=Object.assign(Object.create(Card.prototype),{
+      isConnected:true,_wallLayout:true,_hass:{comelitStateFresh:true,
+        comelitHostForeground:()=>active,comelitHostActive:()=>active,
+        refreshComelitState:()=>new Promise(resolve=>{finishRead=resolve;})},
+      _entranceResumeGeneration:0,_intercomViewerGeneration:0,
+      _intercomModel:()=>({}),_canOpenEntrance:()=>true,
+      _cameraPresentation:()=>({channelState:"idle",entityId:"camera.fixture"}),
+      _callPresentation:()=>({...call}),_updateDynamicState(){},_mountIntercomViewer(){mounted++;},
+    });
+    const pending=c._toggleEntrance();
+    if(scenario==="deactivated") active=false;
+    if(scenario==="hidden") document.hidden=true;
+    if(scenario==="stale") c._hass.comelitStateFresh=false;
+    if(scenario==="ring") Object.assign(call,{state:"ringing",eventId:"ring",mediaAttached:true});
+    finishRead({});await pending;
+    assert.equal(mounted,scenario==="active"?1:0,scenario);
+    document.hidden=false;
+  }
+  {
+    let moduleReady,active=true,closed=0;
+    const target={textContent:""},intent={eventId:null};
+    const c=Object.assign(Object.create(Card.prototype),{
+      _wallLayout:true,_hass:{comelitStateFresh:true,comelitHostForeground:()=>active,comelitHostActive:()=>active},
+      _entranceIntent:intent,_entranceIntentMatches:()=>true,shadowRoot:{querySelector:()=>target},
+      _loadEntranceWebCodecs:()=>new Promise(resolve=>{moduleReady=resolve;}),
+      endEntranceViewing(){closed++;},_updateDynamicState(){},
+    });
+    const pending=c._mountIntercomViewer();
+    active=false;moduleReady();await pending;
+    assert.equal(closed,1,"deactivation during module loading must prevent mount");
+  }
+  document.hasFocus=()=>true;
+  console.log("TELEGRAM_FOREGROUND=PASS native active no DOM focus, deactivation/hidden/stale/ring/read/module guards; Panel focus preserved");
   console.log("PANEL_ANSWER_PREVIEW=PASS epoch, gesture, ACK/phase/binding, disabled track, cancellation, denial");
 }
 

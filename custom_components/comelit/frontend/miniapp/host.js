@@ -1850,11 +1850,28 @@
   // and its legacy capture/transport profile. Keep the explicit diagnostic UI.
   const compactMode = panelMode || !webcodecsDebug;
   let telegramLaunchEligible = !panelMode && compactMode;
-  let telegramForegroundSeen = !document.hidden && document.hasFocus() &&
-    telegram?.isActive !== false;
+  let telegramDeactivated = false;
+  const telegramActive = () => !telegramDeactivated && telegram?.isActive !== false;
+  const telegramNativeForeground = () => telegramActive() && !document.hidden &&
+    telegram?.isActive === true;
+  const telegramForeground = () => telegramActive() && !document.hidden &&
+    (telegramNativeForeground() || document.hasFocus());
+  // Observe genuine foreground before authentication too: a subsequent
+  // background/resume during bootstrap is not an initial opening.
+  let telegramForegroundSeen = telegramForeground();
+  function retireTelegramPreview() {
+    telegramLaunchEligible = false;
+    if (hass) hass.comelitPreviewEpoch = null;
+  }
+  function observeTelegramCall(states) {
+    const call = panelCall(states);
+    if (call && ((call.state !== "idle" && !["unknown", "unavailable"].includes(call.state)) ||
+        call.attributes?.event_id || call.attributes?.media_attached === true)) retireTelegramPreview();
+  }
   function telegramPreviewEpoch() {
-    if (!telegramLaunchEligible || document.hidden || !document.hasFocus() ||
-        telegram?.isActive === false) return null;
+    // Native Android Telegram may be visibly active without DOM focus. An
+    // older SDK without isActive retains the focus gate for automatic launch.
+    if (!telegramLaunchEligible || !telegramForeground()) return null;
     telegramForegroundSeen = true;
     return 1;
   }
@@ -2032,24 +2049,29 @@
     refresh() {
       setFatal("Сессия Mini App завершена. Закройте окно и откройте «Домофон» снова.");
     },
-    isActive: () => telegram?.isActive !== false,
+    isActive: telegramActive,
     visibility() {
       const invalidate = () => {
-        if (telegramForegroundSeen) telegramLaunchEligible = false;
+        if (telegramForegroundSeen) retireTelegramPreview();
         if (hass) hass.comelitPreviewEpoch = null;
       };
       const foreground = () => {
-        if (document.hidden || !document.hasFocus() || !hostAdapter.isActive()) return;
+        if (!telegramForeground()) return;
         telegramForegroundSeen = true;
-        if (hass && telegramLaunchEligible) refreshState({fresh: true}).catch(() => {});
+        if (!hass || !telegramLaunchEligible) return;
+        // Do not supersede a fresh state read started by the card itself.
+        // The next completed authoritative snapshot publishes this epoch.
+        if (hass.comelitPreviewEpoch !== 1) refreshState().catch(() => {});
       };
       telegram?.onEvent?.("deactivated", () => {
         // Initial SDK activation can lag document startup. Only retire a
         // launch once an actual visible foreground has been observed.
+        telegramDeactivated = true;
         invalidate();
         card._onEntrancePageHide?.();
       });
       telegram?.onEvent?.("activated", () => {
+        telegramDeactivated = false;
         card._onEntrancePageShow?.();
         foreground();
       });
@@ -2061,7 +2083,11 @@
         telegramLaunchEligible = false;
         invalidate();
       });
-      window.addEventListener("blur", invalidate);
+      window.addEventListener("blur", () => {
+        // Android may blur the HTML document while its native Mini App is
+        // still active. Real visibility/SDK deactivation is handled above.
+        if (!telegramNativeForeground()) invalidate();
+      });
       window.addEventListener("focus", foreground);
     },
     close() { telegram.close(); },
@@ -2139,6 +2165,7 @@
   }
 
   function buildHassAdapter() {
+    if (!panelMode) observeTelegramCall(bootstrap.states);
     return {
       states: bootstrap.states || {},
       comelitMiniApp: true,
@@ -2156,6 +2183,14 @@
         message: panelMuteStatus.textContent,
       }) : undefined,
       comelitHostActive: hostAdapter.isActive,
+      // Only the authenticated Telegram host may substitute native
+      // visibility for DOM focus. Older SDKs still allow an explicit tap
+      // while visible, but cannot autoarm a preview without focus.
+      ...(panelMode ? {} : {
+        comelitHostForeground: () => telegramActive() && !document.hidden,
+        comelitHostNativeForeground: telegramNativeForeground,
+        comelitRetirePreview: retireTelegramPreview,
+      }),
       comelitStateFresh: true,
       refreshComelitState: () => refreshState({fresh: true}),
       callWS: async (message) => {
@@ -2236,7 +2271,10 @@
           panelMute.textContent = "Выключить звонок";
         }
       }
-      if (!panelMode) hass.comelitPreviewEpoch = telegramPreviewEpoch();
+      if (!panelMode) {
+        observeTelegramCall(hass.states);
+        hass.comelitPreviewEpoch = telegramPreviewEpoch();
+      }
       card.hass = hass;
       startupStatus.classList.add("ready");
     }

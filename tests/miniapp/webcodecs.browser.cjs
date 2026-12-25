@@ -1852,31 +1852,58 @@ async function main() {
     await toggle.click();
     await page.evaluate(() => window.__previewState.resolve(11, "ready"));
     await page.waitForFunction(index => window.__webcodecs.sockets[index + 1]?.sent.length === 1, hostBase);
-    const liveResume = await page.evaluate(async index => {
+    // A positive SDK property alone is not an activation event. The host
+    // explicitly latches deactivation; a real activated event starts exactly
+    // one fresh resume read, whose response controls the retained viewer.
+    const liveResumeRead = await page.evaluate(async index => {
       const card = document.querySelector("#comelitCard");
       const viewer = card._intercomViewerElement;
       const socket = window.__webcodecs.sockets[index + 1];
+      const fixture = window.__previewState;
       socket.emitText({type: "intercom_media_ready", viewer_activity: true});
       window.Telegram.WebApp.isActive = false;
-      window.__previewState.events.deactivated();
+      fixture.events.deactivated();
       const blocked = viewer._presentationBlocked;
+      const before = fixture.responses.length;
       window.Telegram.WebApp.isActive = true;
-      const resumed = card._resumeEntrance();
-      window.__previewState.resolve(12, "ready", true);
-      await resumed;
-      return blocked && !viewer._presentationBlocked && viewer.liveSocket === socket;
+      await card._resumeEntrance(); // Missing activated event cannot admit media.
+      if (fixture.responses.length !== before || !viewer._presentationBlocked)
+        throw new Error("Resume admitted without SDK activated event");
+      fixture.events.activated();
+      return {before,blocked};
     }, hostBase);
-    assert.equal(liveResume, true);
-    const retiredResume = await page.evaluate(async () => {
-      const card = document.querySelector("#comelitCard");
-      const socket = card._intercomViewerElement.liveSocket;
-      window.__previewState.events.deactivated();
-      const resumed = card._resumeEntrance();
-      window.__previewState.resolve(13, "ready"); // Native owner is already gone.
-      await resumed;
-      return !card._intercomViewerOpen && socket.readyState === WebSocket.CLOSED;
+    assert.equal(liveResumeRead.blocked, true);
+    await page.waitForFunction(index => typeof window.__previewState.responses[index] === "function",liveResumeRead.before);
+    await page.evaluate(index => {
+      const fixture = window.__previewState;
+      if (fixture.responses.length !== index + 1) throw new Error("Overlapping foreground reads");
+      fixture.resolve(index,"ready",true);
+    },liveResumeRead.before);
+    await page.waitForFunction(() => !document.querySelector("#comelitCard")._entranceResuming);
+    assert.equal(await page.evaluate(index => {
+      const viewer=document.querySelector("#comelitCard")._intercomViewerElement;
+      return !!viewer && !viewer._presentationBlocked && viewer.liveSocket===window.__webcodecs.sockets[index+1];
+    },hostBase),true);
+    const retiredRead = await page.evaluate(() => {
+      const fixture = window.__previewState;
+      const before=fixture.responses.length;
+      window.Telegram.WebApp.isActive=false;
+      fixture.events.deactivated();
+      window.Telegram.WebApp.isActive=true;
+      fixture.events.activated();
+      return before;
     });
-    assert.equal(retiredResume, true);
+    await page.waitForFunction(index => typeof window.__previewState.responses[index] === "function",retiredRead);
+    await page.evaluate(index => {
+      const fixture=window.__previewState;
+      if (fixture.responses.length !== index + 1) throw new Error("Overlapping foreground reads");
+      fixture.resolve(index,"ready"); // Native owner is already gone.
+    },retiredRead);
+    await page.waitForFunction(() => !document.querySelector("#comelitCard")._entranceResuming);
+    assert.equal(await page.evaluate(index => {
+      const card=document.querySelector("#comelitCard");
+      return !card._intercomViewerOpen && window.__webcodecs.sockets[index+1].readyState===WebSocket.CLOSED;
+    },hostBase),true);
     assert.equal(await toggle.isDisabled(), false);
     assert.equal(await page.evaluate(() => window.__webcodecs.sockets.length), hostBase + 2);
 
@@ -1895,7 +1922,9 @@ async function main() {
           return originalTimeout(callback, delay, ...args);
         };
         if (foreground) {
+          window.Telegram.WebApp.isActive=false;
           fixture.events.deactivated();
+          window.Telegram.WebApp.isActive=true;
           fixture.events.activated();
           return fixture.responses.length - 1;
         }
@@ -2742,6 +2771,7 @@ async function main() {
     await phone.evaluate(() => {
       Object.defineProperty(document, "hidden", {configurable:true, value:true});
       document.hasFocus = () => false;
+      Telegram.WebApp.isActive = false;
     });
     await phone.addScriptTag({path: viewerPath});
     await phone.addScriptTag({path: cardPath});
@@ -2751,15 +2781,22 @@ async function main() {
     assert.equal(await phone.evaluate(() => window.__panel.sockets.length), 0);
     await phone.evaluate(() => {
       delete document.hidden;
-      document.hasFocus = () => true;
+      // Native activation may arrive after visibility and never give the
+      // document DOM focus. Simulate Android Telegram precisely.
       document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("focus"));
+      Telegram.WebApp.isActive = true;
+      window.__panel.telegramEvents.activated();
     });
     await phone.waitForFunction(() => window.__panel.sockets[0]?.sent.length === 1);
     assert.deepEqual(await phone.evaluate(() => ({
       auth: window.__panel.requests.filter(([ep]) => ep.endsWith("session")),
       mic: window.__panel.captureOptions || [], speaker: window.__panel.contexts || 0,
     })), {auth:[["session", '{"init_data":"fixture-init"}']], mic:[], speaker:0});
+    await phone.setViewportSize({width:844,height:390});
+    await phone.evaluate(() => window.dispatchEvent(new Event("blur")));
+    assert.equal(await phone.evaluate(() => window.__panel.sockets[0].readyState),1,
+      "native-active DOM blur/orientation may not tear down the preview");
+    await phone.setViewportSize({width:390,height:844});
     await phone.evaluate(() => {
       Telegram.WebApp.isActive = false;
       window.__panel.telegramEvents.deactivated();
@@ -2769,6 +2806,34 @@ async function main() {
     await phone.waitForFunction(() => window.__panel.sockets[0].readyState === 3);
     await phone.evaluate(() => document.getElementById("comelitCard")._hass.refreshComelitState());
     assert.equal(await phone.evaluate(() => window.__panel.sockets.length), 1, "resume cannot rearm initial preview");
+    // A manual retry must not admit an idle preview if real deactivation
+    // races the authoritative state read, even though DOM focus is irrelevant.
+    await phone.evaluate(() => {
+      const fetch = window.fetch;
+      let held = false;
+      window.fetch = async (url,options) => {
+        if (!held && url.endsWith("/state") && document.getElementById("comelitCard")._entranceChecking) {
+          held = true;
+          const response = await fetch(url,options);
+          return new Promise(resolve => {window.__panel.resolvePreviewState = () => resolve(response);});
+        }
+        return fetch(url,options);
+      };
+    });
+    await phoneCard.locator("[data-wall-retry]").click();
+    await phone.waitForFunction(() => window.__panel.resolvePreviewState);
+    await phone.evaluate(() => {
+      Telegram.WebApp.isActive = false;
+      window.__panel.telegramEvents.deactivated();
+      window.__panel.resolvePreviewState();
+    });
+    await phone.evaluate(() => new Promise(resolve => setTimeout(resolve,0)));
+    assert.equal(await phone.evaluate(() => window.__panel.sockets.length),1);
+    await phone.evaluate(() => {
+      Telegram.WebApp.isActive = true;
+      window.__panel.telegramEvents.activated();
+    });
+    await phone.evaluate(() => document.getElementById("comelitCard")._hass.refreshComelitState());
     await phoneCard.locator("[data-wall-retry]").click();
     await phone.waitForFunction(() => window.__panel.sockets[1]?.sent.length === 1);
     await phone.evaluate(async () => {
@@ -2920,6 +2985,97 @@ async function main() {
     await phone.evaluate(() => window.__panel.sockets[2].emit({type:"app_exit_result",released:true}));
     await phone.waitForFunction(() => window.__panel.telegramClosed);
     await phone.close();
+
+    // A visible new Telegram document with no DOM focus reproduces the
+    // Android report. Old SDKs without isActive instead expose a manual
+    // affordance; an initial Ring must retire even an unpublished epoch.
+    for (const mode of ["native-active","legacy-sdk","initial-ring","pre-bootstrap-resume","post-bootstrap-resume"]) {
+      const launchPage = await browser.newPage({viewport:{width:390,height:844}});
+      await launchPage.route(phoneUrl, route => route.fulfill({status:200,contentType:"text/html",body:"<!doctype html>"}));
+      await launchPage.goto(phoneUrl);
+      await launchPage.bringToFront();
+      await launchPage.setContent(`<!doctype html><html data-host="telegram"><body>${panelBody}</body></html>`);
+      await launchPage.addStyleTag({path:path.join(path.dirname(hostPath),"styles.css")});
+      await launchPage.evaluate(installCompactFixture,{...panelFixture,action_nonce:"fixture-nonce",__host:"telegram"});
+      await launchPage.evaluate(mode => {
+        document.hasFocus=()=>false;
+        if (mode==="legacy-sdk") delete Telegram.WebApp.isActive;
+        if (mode.endsWith("bootstrap-resume")) {
+          const fetch=window.fetch;
+          window.fetch=async (url,options)=>{
+            const response=await fetch(url,options);
+            if (!url.endsWith("/bootstrap")) return response;
+            return new Promise(resolve=>{window.__panel.resolveBootstrap=()=>resolve(response);});
+          };
+        }
+        if (mode==="initial-ring") {
+          Telegram.WebApp.isActive=false;
+          const {fixture,callId} = window.__panel;
+          fixture.states[callId]={state:"ringing",attributes:{event_id:"initial-ring",panel:"entrance",media_attached:true}};
+        }
+      },mode);
+      await launchPage.addScriptTag({path:viewerPath});
+      await launchPage.addScriptTag({path:cardPath});
+      await launchPage.addScriptTag({path:hostPath});
+      if (mode.endsWith("bootstrap-resume")) {
+        await launchPage.waitForFunction(() => window.__panel.resolveBootstrap);
+        await launchPage.evaluate(mode => {
+          // Known active foreground is lost while the authenticated launch
+          // snapshot is pending; neither order of resume/bootstrap can rearm.
+          Telegram.WebApp.isActive=false;
+          window.__panel.telegramEvents.deactivated();
+          Object.defineProperty(document,"hidden",{configurable:true,value:true});
+          document.dispatchEvent(new Event("visibilitychange"));
+          if (mode==="pre-bootstrap-resume") {
+            delete document.hidden;
+            Telegram.WebApp.isActive=true;
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.__panel.telegramEvents.activated();
+          }
+          window.__panel.resolveBootstrap();
+        },mode);
+      }
+      await launchPage.locator("#startupStatus.ready").waitFor({state:"attached"});
+      if (mode==="post-bootstrap-resume") {
+        await launchPage.evaluate(() => {
+          delete document.hidden;
+          Telegram.WebApp.isActive=true;
+          document.dispatchEvent(new Event("visibilitychange"));
+          window.__panel.telegramEvents.activated();
+        });
+        await launchPage.evaluate(() => document.getElementById("comelitCard")._hass.refreshComelitState());
+      }
+      const launchCard=launchPage.locator("#comelitCard");
+      if (mode==="native-active") {
+        await launchPage.waitForFunction(() => window.__panel.sockets[0]?.sent.length===1);
+      } else {
+        assert.equal(await launchPage.evaluate(() => window.__panel.sockets.length),0);
+        if (mode==="initial-ring") {
+          await launchPage.evaluate(async () => {
+            const {fixture,callId} = window.__panel;
+            fixture.states[callId]={state:"idle",attributes:{media_attached:false}};
+            await document.getElementById("comelitCard")._hass.refreshComelitState();
+            Telegram.WebApp.isActive=true;
+            window.__panel.telegramEvents.activated();
+          });
+          await launchPage.evaluate(() => document.getElementById("comelitCard")._hass.refreshComelitState());
+          assert.equal(await launchPage.evaluate(() => window.__panel.sockets.length),0,"initial Ring consumed the unpublished epoch");
+        }
+        await launchCard.locator("[data-wall-retry]").waitFor();
+        assert.match(await launchCard.locator("#intercom-viewer").textContent(),/Нажмите/);
+        await launchCard.locator("[data-wall-retry]").click();
+        await launchPage.waitForFunction(() => window.__panel.sockets[0]?.sent.length===1);
+      }
+      assert.equal(await launchPage.evaluate(() => window.__panel.captureOptions?.length||0),0);
+      await launchCard.locator("[data-wall-cameras]").click();
+      await launchPage.waitForFunction(() => window.__panel.sockets[1]?.sent.length===1);
+      await launchCard.locator("[data-wall-intercom]").click();
+      await launchPage.waitForFunction(() => window.__panel.sockets[2]?.sent.length===1);
+      assert.equal(await launchPage.evaluate(() => window.__panel.sockets[0].readyState===3 && window.__panel.sockets[1].readyState===3),true);
+      assert.equal(await launchPage.evaluate(() => window.__panel.captureOptions?.length||0),0);
+      await launchPage.close();
+    }
+    console.log("TELEGRAM_NATIVE_FOREGROUND=PASS");
 
     // SDK close can fail without emitting deactivated. Both active
     // WebCodecs and pending legacy fallback must be stopped synchronously.
