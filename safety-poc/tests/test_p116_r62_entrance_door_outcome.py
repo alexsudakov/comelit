@@ -75,6 +75,18 @@ class P116R62EntranceDoorOutcomeTests(unittest.TestCase):
             )
         )
 
+    def test_preview_time_single_requires_its_own_commit_and_one_write(self) -> None:
+        common = dict(state="UNKNOWN_OUTCOME", existing_ctpp_reused=True,
+                      door_path="PREVIEW_TIME_SINGLE")
+        self.assertTrue(door_outcome.door_one_shot_sequence_sent(
+            **common, write_count=1, preview_time_sequence_committed=True))
+        self.assertFalse(door_outcome.door_one_shot_sequence_sent(
+            **common, write_count=1, call_time_sequence_committed=True))
+        self.assertFalse(door_outcome.door_one_shot_sequence_sent(
+            **common, write_count=1, preview_time_sequence_committed=False))
+        self.assertFalse(door_outcome.door_one_shot_sequence_sent(
+            **common, write_count=5, preview_time_sequence_committed=True))
+
     def test_partial_write_is_not_complete_transmission(self) -> None:
         self.assertFalse(
             door_outcome.door_one_shot_sequence_sent(

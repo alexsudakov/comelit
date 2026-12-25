@@ -26,7 +26,7 @@ def transform(source: str) -> str:
         ("#include <errno.h>", "#include <errno.h>\n#include <fcntl.h>"),
         ('#define RUN_DIR     "/run/comelit-p2p"',
          '#ifndef RUN_DIR\n#define RUN_DIR     "/run/comelit-p2p"\n#endif'),
-        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P139_AUDIO,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_P136_CALL_RELEASE,\n    P12_TX_P139_ANSWER,\n    P12_TX_R54_INVITE_ACK,"),
+        ("    P12_TX_R54_INVITE_ACK,", "    P12_TX_PREVIEW,\n    P12_TX_PREVIEW_DOOR,\n    P12_TX_PREVIEW_RELEASE_ACK,\n    P12_TX_PREVIEW_CONTROL_ACK,\n    P12_TX_P139_AUDIO,\n    P12_TX_P134_CALL_ACK,\n    P12_TX_P136_CALL_RELEASE,\n    P12_TX_P139_ANSWER,\n    P12_TX_R54_INVITE_ACK,"),
         ("static unsigned r42_attempted_call_generation = 0;",
          """static unsigned r42_attempted_call_generation = 0;
 static gboolean p128_reserve(void);
@@ -148,6 +148,7 @@ r42_media_profile(guint16 channel)
             return TRUE; /* Keep this transaction's first OPEN eligible. */
         if (!r54_trigger_r42_media_open"""),
         ("static void\np12_tx_completed(P12TxKind kind)",
+         "static void v4_door_set_deadline(void);\n"
          "static gboolean p12_parse_control_response(const guint8 *, guint, guint16,\n"
          "    guint16, gboolean, guint16 *, guint16 *);\n\n"
          + PREVIEW.read_text(encoding="utf-8") + "\n\n"
@@ -155,6 +156,14 @@ r42_media_profile(guint16 channel)
         ("        case P12_TX_R54_INVITE_ACK:\n",
          """        case P12_TX_PREVIEW:
             preview_tx_completed();
+            break;
+
+        case P12_TX_PREVIEW_DOOR:
+            if (!preview_door_tx_completed()) {
+                failed = TRUE;
+                if (loop)
+                    g_main_loop_quit(loop);
+            }
             break;
 
         case P12_TX_PREVIEW_RELEASE_ACK:
@@ -523,6 +532,101 @@ p80_try_forward_wrapped_rtp("""),
     if source.count(legacy_stop_result) != 2:
         raise ValueError("P128 protocol STOP result anchors changed")
     source = source.replace(legacy_stop_result, "")
+
+    # Extend the trusted internal target vocabulary without accepting a
+    # generation from any public API; only the runtime can write this file.
+    source = replace(source,
+        "static V4DoorTarget v4_door_target = V4_DOOR_TARGET_NONE;",
+        """static V4DoorTarget v4_door_target = V4_DOOR_TARGET_NONE;
+static guint64 v4_door_requested_preview_generation;""")
+    source = replace(source,
+        "    V4DoorTarget target = V4_DOOR_TARGET_NONE;",
+        """    V4DoorTarget target = V4_DOOR_TARGET_NONE;
+    v4_door_requested_preview_generation = 0;""")
+    source = replace(source,
+        '    else if (g_strcmp0(value, "gate") == 0)\n        target = V4_DOOR_TARGET_GATE;',
+        """    else if (g_strcmp0(value, "gate") == 0)
+        target = V4_DOOR_TARGET_GATE;
+    else if (g_str_has_prefix(value, "entrance-preview:")) {
+        const gchar *digits = value + sizeof("entrance-preview:") - 1;
+        guint64 generation = 0;
+        gboolean valid = *digits >= '1' && *digits <= '9';
+        for (; valid && *digits; ++digits) {
+            if (*digits < '0' || *digits > '9' ||
+                generation > (~(guint64)0 - (guint64)(*digits - '0')) / 10u)
+                valid = FALSE;
+            else
+                generation = generation * 10u + (guint64)(*digits - '0');
+        }
+        if (valid && generation) {
+            target = V4_DOOR_TARGET_ENTRANCE;
+            v4_door_requested_preview_generation = generation;
+        }
+    }""")
+    source = replace(source,
+        "    g_r66_call_time_door_selected = r66_call_time_door_eligible();",
+        """    if (v4_door_target == V4_DOOR_TARGET_ENTRANCE &&
+        (preview_door_context() || v4_door_requested_preview_generation)) {
+        v4_door_stage = V4_DOOR_SENDING;
+        v4_door_writes_sent = 0;
+        v4_door_send_started = FALSE;
+        v4_door_set_deadline();
+        if (!v4_door_requested_preview_generation ||
+            v4_door_requested_preview_generation != preview.generation ||
+            !preview_door_ready()) {
+            printf("V4_DOOR_REJECT_STAGE=PREVIEW_NOT_READY\\n");
+            v4_door_emit_result("REJECTED_NOT_READY");
+            v4_door_reset();
+            return G_SOURCE_CONTINUE;
+        }
+        printf("V4_DOOR_COMMAND_ACCEPTED=true\\n");
+        printf("V4_DOOR_TARGET=entrance\\n");
+        printf("V4_DOOR_EXISTING_CTPP_REUSED=true\\n");
+        fflush(stdout);
+        if (!preview_door_queue()) {
+            v4_door_emit_result(v4_door_send_started ? "UNKNOWN_OUTCOME" : "FAILED_SAFE");
+            preview_door_reset();
+            if (v4_door_send_started) {
+                p116_record_failure(P116_FAILURE_DOOR_WRITE, P116_PHASE_LISTENER_READY);
+                failed = TRUE;
+                if (loop)
+                    g_main_loop_quit(loop);
+                return G_SOURCE_REMOVE;
+            }
+            v4_door_reset();
+        }
+        return G_SOURCE_CONTINUE;
+    }
+    g_r66_call_time_door_selected = r66_call_time_door_eligible();""")
+    source = replace(source,
+        "    v4_door_signal_pending = 0;\n\n    v4_door_target = v4_door_read_target();",
+        """    v4_door_signal_pending = 0;
+
+    if (preview_door_generation) {
+        (void)v4_door_read_target(); /* Consume only; never alter in-flight target. */
+        printf("V4_PREVIEW_TIME_DOOR_OVERLAP_REJECTED=true\\n");
+        fflush(stdout);
+        return G_SOURCE_CONTINUE;
+    }
+    v4_door_target = v4_door_read_target();""")
+    source = replace(source,
+        """    if (pseudotcp_graceful_stop_started)
+        return G_SOURCE_REMOVE;
+    if (v4_door_stage != V4_DOOR_IDLE &&
+        v4_door_deadline_us""",
+        """    if (pseudotcp_graceful_stop_started)
+        return G_SOURCE_REMOVE;
+    if (preview_door_waiting && g_get_monotonic_time() >= preview_door_settle_until)
+        preview_door_emit_settle_result();
+    if (v4_door_stage != V4_DOOR_IDLE &&
+        v4_door_deadline_us""")
+    source = replace(source,
+        "        if (g_r66_call_time_door_waiting_ack) {",
+        """        if (preview_door_waiting) {
+            preview_door_emit_settle_result();
+            return G_SOURCE_REMOVE;
+        }
+        if (g_r66_call_time_door_waiting_ack) {""")
 
     # A new explicit action may still use the ordinary listener Door path.
     # A call-time write must not interleave with the stopped owner's sequence.

@@ -6976,3 +6976,170 @@ def test_av_independent_only_authenticated_opted_in_entrance_degrades(monkeypatc
         assert not owner.audio_listeners
 
     asyncio.run(run())
+
+
+def test_door_preview_context_is_bounded_exact_owner_diagnostic_only():
+    runtime_mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_door_preview_diagnostics"
+    )._load_component_module(str(ROOT), "runtime")
+    async def run():
+        runtime = runtime_mod.ComelitRingRuntime(None, None, entry=None, device_uuid="", vip_token="", oauth=None)
+        process = types.SimpleNamespace(returncode=None)
+        other = types.SimpleNamespace(returncode=None)
+        runtime._process = process
+        assert runtime._door_preview_context(process) == "NONE"
+        owner = runtime_mod.NativeMediaReservation(process, 1)
+        runtime._preview_owner = owner
+        assert runtime._door_preview_context(process) == "STARTING"
+        owner.ready = True
+        assert runtime._door_preview_context(process) == "STARTING"
+        owner.opened.set()
+        assert runtime._door_preview_context(process) == "ACTIVE"
+        assert runtime._door_preview_context(other) == "FOREIGN"
+        owner.revoke_readiness()
+        assert runtime._door_preview_context(process) == "STOPPING"
+        owner.finish(released=False)
+        assert runtime._door_preview_context(process) == "UNCERTAIN"
+        owner.finish(released=True)
+        assert runtime._door_preview_context(process) == "NONE"
+    asyncio.run(run())
+
+
+def test_door_preview_target_file_is_internal_exact_and_single_scope(monkeypatch, tmp_path):
+    runtime_mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_door_preview_target_file"
+    )._load_component_module(str(ROOT), "runtime")
+    target = tmp_path / "door-target"
+    monkeypatch.setattr(runtime_mod, "_RUN_DIR", tmp_path)
+    monkeypatch.setattr(runtime_mod, "_DOOR_TARGET_FILE", target)
+    runtime_mod._write_door_target("entrance", 42)
+    assert target.read_text() == "entrance-preview:42\n"
+    assert target.stat().st_mode & 0o777 == 0o600
+    runtime_mod._remove_door_target()
+    for door, generation in [("gate", 42), ("entrance", True),
+                             ("entrance", 0), ("entrance", 2**64),
+                             ("entrance-preview:42", None)]:
+        with pytest.raises(runtime_mod.ComelitRingRuntimeError):
+            runtime_mod._write_door_target(door, generation)
+        assert not target.exists()
+    runtime_mod._write_door_target("entrance")
+    assert target.read_text() == "entrance\n"
+    runtime_mod._write_door_target("gate")
+    assert target.read_text() == "gate\n"
+    runtime_mod._remove_door_target()
+
+
+@pytest.mark.parametrize("phase", ["runtime_lock", "readiness", "target_write", "supervisor_lock"])
+@pytest.mark.parametrize("change", ["active_lost", "active_rebound", "idle_became_active", "process_replaced"])
+def test_door_preview_intent_does_not_follow_new_owner(monkeypatch, phase, change):
+    loader = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_door_preview_intent_race"
+    )._load_component_module
+    runtime_mod = loader(str(ROOT), "runtime")
+    supervisor_mod = loader(str(ROOT), "supervisor")
+    signals = []
+    def unexpected_signal(*args):
+        signals.append(args)
+        pytest.fail("Door must not signal after its original intent changed")
+    monkeypatch.setattr(runtime_mod, "os", types.SimpleNamespace(kill=unexpected_signal))
+
+    async def run():
+        jobs = []
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        events = []
+
+        async def executor(fn, *args):
+            jobs.append((fn, args))
+            if phase == "target_write" and fn is runtime_mod._write_door_target:
+                entered.set()
+                await release.wait()
+
+        hass = types.SimpleNamespace(
+            async_add_executor_job=executor,
+            bus=types.SimpleNamespace(async_fire=lambda *args: events.append(args)),
+        )
+        runtime = runtime_mod.ComelitRingRuntime(hass, None, entry=None, device_uuid="", vip_token="", oauth=None)
+        process = types.SimpleNamespace(returncode=None, pid=1)
+        runtime._process = process
+        runtime._listener_ready.set()
+        runtime._task = asyncio.get_running_loop().create_future()
+
+        def owner_for(process, generation):
+            owner = runtime_mod.NativeMediaReservation(process, generation)
+            owner.ready = True
+            owner.opened.set()
+            return owner
+
+        owner = owner_for(process, 1)
+        if change != "idle_became_active":
+            runtime._preview_owner = owner
+
+        async def ready(*, timeout):
+            assert timeout == 30
+            if phase == "readiness":
+                entered.set()
+                await release.wait()
+            return True
+
+        runtime.async_wait_ready = ready
+        if phase == "runtime_lock":
+            lock = runtime._door_lock
+            await lock.acquire()
+            task = asyncio.create_task(runtime.async_open_door("entrance"))
+        elif phase == "supervisor_lock":
+            supervisor = supervisor_mod.ComelitRuntimeSupervisor(hass, runtime, entry=None)
+            supervisor._state = supervisor_mod.LISTENER_STATE_READY
+            lock = supervisor._lifecycle_lock
+            await lock.acquire()
+            task = asyncio.create_task(supervisor.async_open_entrance_door(None))
+        else:
+            lock = None
+            task = asyncio.create_task(runtime.async_open_door("entrance"))
+
+        try:
+            if lock is not None:
+                # The task reaches a real contended asyncio.Lock only after
+                # synchronously capturing its intent.
+                await asyncio.sleep(0)
+                assert not task.done()
+            else:
+                await asyncio.wait_for(entered.wait(), timeout=1)
+
+            if change == "active_lost":
+                owner.finish(released=True)
+            elif change == "active_rebound":
+                runtime._preview_owner = owner_for(process, 2)
+            elif change == "idle_became_active":
+                runtime._preview_owner = owner_for(process, 1)
+            else:
+                runtime._process = types.SimpleNamespace(returncode=None, pid=2)
+                runtime._preview_owner = owner_for(runtime._process, 1)
+
+            if lock is not None:
+                lock.release()
+            release.set()
+            result = await asyncio.wait_for(task, timeout=1)
+            assert result["state"] == "FAILED_SAFE"
+            assert not result["one_shot_sequence_sent"] and not result["physical_effect_asserted"]
+            assert not signals
+            assert runtime._door_result_future is None
+            if phase == "target_write":
+                expected_args = ("entrance",) if change == "idle_became_active" else ("entrance", 1)
+                assert jobs == [
+                    (runtime_mod._write_door_target, expected_args),
+                    (runtime_mod._remove_door_target, ()),
+                ]
+            else:
+                assert jobs == []
+            assert len(events) == 1
+        finally:
+            if lock is not None and lock.locked():
+                lock.release()
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            runtime._task.cancel()
+
+    asyncio.run(run())

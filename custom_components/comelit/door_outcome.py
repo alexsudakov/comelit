@@ -3,6 +3,7 @@ from __future__ import annotations
 DOOR_ONE_SHOT_WRITE_COUNT = 5
 CALL_TIME_DOOR_WRITE_COUNT = 1
 CALL_TIME_DOOR_PATH = "CALL_TIME_SINGLE"
+PREVIEW_TIME_DOOR_PATH = "PREVIEW_TIME_SINGLE"
 _DOOR_SEQUENCE_SENT_STATES = frozenset({"ACKED", "UNKNOWN_OUTCOME"})
 
 
@@ -13,6 +14,7 @@ def door_one_shot_sequence_sent(
     existing_ctpp_reused: object,
     door_path: object = None,
     call_time_sequence_committed: object = None,
+    preview_time_sequence_committed: object = None,
 ) -> bool:
     """Return whether one validated Door TX profile left HA locally.
 
@@ -40,6 +42,11 @@ def door_one_shot_sequence_sent(
         return (
             write_count == CALL_TIME_DOOR_WRITE_COUNT
             and call_time_sequence_committed is True
+        )
+    if door_path == PREVIEW_TIME_DOOR_PATH:
+        return (
+            write_count == CALL_TIME_DOOR_WRITE_COUNT
+            and preview_time_sequence_committed is True
         )
 
     return False

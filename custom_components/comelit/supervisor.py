@@ -465,6 +465,11 @@ class ComelitRuntimeSupervisor:
     ) -> dict[str, object]:
         """Open Entrance through the current exclusive connection owner."""
         _LOGGER.warning("DOOR_DISPATCH_REQUESTED door=%s", DOOR_ENTRANCE)
+        # Preserve the caller's connection/preview intent across this outer
+        # lifecycle await as well as the runtime's inner one-shot lock.
+        media_paused_at_entry = self._media_paused
+        capture = getattr(self._runtime, "capture_entrance_door_intent", None)
+        preview_intent = capture() if callable(capture) and not media_paused_at_entry else None
         await self._async_acquire_door_lifecycle_lock(DOOR_ENTRANCE)
         try:
             if self._attached_stop_recovery_required:
@@ -473,6 +478,9 @@ class ComelitRuntimeSupervisor:
                     DOOR_ENTRANCE,
                 )
                 self._raise_if_attached_stop_recovery_blocked()
+            if self._media_paused != media_paused_at_entry:
+                _LOGGER.warning("DOOR_DISPATCH_REJECT_REASON=MEDIA_NOT_READY door=%s", DOOR_ENTRANCE)
+                raise RuntimeError("media_door_not_ready")
             if self._media_paused:
                 if media_transport is None or not media_transport.active:
                     _LOGGER.warning(
@@ -492,6 +500,10 @@ class ComelitRuntimeSupervisor:
                 )
                 raise RuntimeError("listener_not_ready")
             _LOGGER.warning("DOOR_DISPATCH_OWNER=LISTENER door=%s", DOOR_ENTRANCE)
+            if preview_intent is not None:
+                return await self._runtime.async_open_door(
+                    DOOR_ENTRANCE, event_id=event_id, preview_intent=preview_intent
+                )
             return await self._runtime.async_open_door(DOOR_ENTRANCE, event_id=event_id)
         finally:
             self._lifecycle_lock.release()

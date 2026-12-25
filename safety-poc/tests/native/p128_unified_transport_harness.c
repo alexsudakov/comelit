@@ -336,6 +336,94 @@ open_preview(const char *start)
 }
 
 static void
+preview_door_press_target(const char *target)
+{
+    /* This file is in the isolated harness RUN_DIR ".". No signal or real
+     * network calls: the exact native tick and writer run against mocks. */
+    assert(g_file_set_contents(V4_DOOR_TARGET_FILE, target, -1, NULL));
+    v4_door_signal_pending = 1;
+    assert(v4_door_tick_cb(NULL) == G_SOURCE_CONTINUE);
+    assert(access(V4_DOOR_TARGET_FILE, F_OK) != 0);
+}
+
+static void
+preview_door_press(void)
+{
+    preview_door_press_target("entrance-preview:1");
+}
+
+static void
+check_preview_door(void)
+{
+    unsigned before = sends;
+    preview_door_press_target("entrance-preview:1");
+    assert(sends == before && v4_door_stage == V4_DOOR_IDLE);
+    assert(open_preview("open 1\n"));
+    before = sends;
+    preview_door_press_target("entrance");
+    preview_door_press_target("entrance-preview:2");
+    preview_door_press_target("entrance-preview:18446744073709551616");
+    assert(sends == before && v4_door_stage == V4_DOOR_IDLE);
+    preview.refresh_pending = TRUE;
+    preview_door_press();
+    assert(sends == before && v4_door_stage == V4_DOOR_IDLE);
+    preview.refresh_pending = FALSE;
+
+    /* A short write cannot commit the transaction cursor. */
+    preview.sequence = 255;
+    guint8 ack = preview.ack;
+    partial_next_write = 7;
+    preview_door_press();
+    assert(p12_tx_pending && p12_tx_kind == P12_TX_PREVIEW_DOOR &&
+        preview.sequence == 255 && sends == before &&
+        preview_door_generation == preview.generation);
+    /* A second native signal, even if manually present, cannot reset or queue. */
+    preview_door_press();
+    assert(p12_tx_pending && preview.sequence == 255 && sends == before &&
+        v4_door_stage == V4_DOOR_SENDING);
+    block_write = FALSE;
+    assert(p12_flush_tx());
+    assert(sends == before + 1 && !p12_tx_pending && preview.sequence == 0 &&
+        v4_door_writes_sent == 1 && preview_door_waiting);
+    assert(sent_length == 8 + R66_CALL_TIME_DOOR_PACKET_LEN);
+    assert(read_le32(sent_frame + 4) == v4_ctpp_channel_id);
+    assert(r35_read_be16(sent_frame + 10) == preview.connection);
+    assert(sent_frame[12] == 255 && sent_frame[13] == ack);
+    assert(r35_read_be16(sent_frame + 14) == R66_CALL_TIME_DOOR_INNER_LEN);
+    assert(r35_read_be16(sent_frame + 16) == R66_CALL_TIME_DOOR_OPCODE);
+    assert(memcmp(sent_frame + 18, preview_peer, 10) == 0);
+    assert(memcmp(sent_frame + 36, preview_local, 10) == 0);
+    assert(sent_frame[28] == R66_CALL_TIME_DOOR_RELAY_ENTRANCE);
+    preview_door_press();
+    assert(sends == before + 1 && preview_door_waiting && preview.sequence == 0);
+    time_us = preview_door_settle_until;
+    assert(v4_door_tick_cb(NULL) == G_SOURCE_CONTINUE);
+    assert(v4_door_stage == V4_DOOR_IDLE && !preview_door_generation);
+    /* A separate manual operation advances the newly committed cursor. */
+    preview_door_press();
+    assert(sends == before + 2 && preview.sequence == 1 && preview_door_waiting);
+    time_us = preview_door_settle_until;
+    assert(v4_door_tick_cb(NULL) == G_SOURCE_CONTINUE);
+    assert(v4_door_stage == V4_DOOR_IDLE);
+    preview.stop_requested = TRUE;
+    preview_door_press();
+    assert(sends == before + 2 && v4_door_stage == V4_DOOR_IDLE);
+    preview.stop_requested = FALSE;
+    /* Stale completion is a bounded unknown, and never advances a different
+     * owner cursor or falls back to the standalone profile. */
+    partial_next_write = 7;
+    preview_door_press();
+    assert(p12_tx_pending && preview_door_generation);
+    ++preview.sequence; /* Model a stale cursor while write is incomplete. */
+    guint8 stale = preview.sequence;
+    block_write = FALSE;
+    (void)p12_flush_tx();
+    assert(sends == before + 3 && preview.sequence == stale &&
+        failed && !preview_door_generation);
+    printf("PREVIEW_DOOR_HARNESS=PASS\n");
+}
+
+static void
 check_preview_control_ack(void)
 {
     const guint8 connect[2] = {0, 0x0c};
@@ -840,7 +928,8 @@ main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 &&
         (strcmp(argv[1], "attached") == 0 || strcmp(argv[1], "reconnect") == 0 ||
-         strcmp(argv[1], "normal-close") == 0 || strcmp(argv[1], "rotation") == 0)));
+         strcmp(argv[1], "normal-close") == 0 || strcmp(argv[1], "rotation") == 0 ||
+         strcmp(argv[1], "preview-door") == 0)));
     int pipe_ends[2];
     assert(pipe(pipe_ends) == 0);
     if (pipe_ends[0] != STDIN_FILENO) {
@@ -876,6 +965,11 @@ main(int argc, char **argv)
     v4_listener_ready = TRUE;
     v4_ctpp_channel_id = 77;
     p12_stage = P12_STAGE_V4_LISTEN_RING;
+
+    if (argc == 2 && strcmp(argv[1], "preview-door") == 0) {
+        check_preview_door();
+        return 0;
+    }
 
     if (argc == 2 && strcmp(argv[1], "rotation") == 0) {
         p136_check_rotation();
