@@ -122,6 +122,7 @@
       this._terminalNotified = false;
       this._socket = null;
       this._decoder = null;
+      this._videoGeneration = 0;
       this._running = false;
       this._runGeneration = 0;
       this._presentationBlocked = false;
@@ -295,6 +296,71 @@
       return this.compactControls === true || this.wallPanel === true;
     }
 
+    get _independentVideo() {
+      return this._compactControls && this._embedded && this._hass?.comelitMiniApp === true &&
+        this._selectedCamera()?.kind === "intercom_entrance";
+    }
+
+    _videoFailure(reason, notifyServer = true) {
+      const socket = this.liveSocket;
+      if (!this._independentVideo || !this._videoIndependentAdmitted ||
+          this._stats.intercomMediaReadyAt === null || !this._audioAvailable || !socket)
+        return this._stop(["startup_timeout", "decode_backlog"].includes(reason) ? reason : this._attachedTerminalReason(reason), true);
+      if (this._videoFailed) return;
+      this._videoFailed = true;
+      this._videoRetryPending = false;
+      this._stats.error = reason;
+      if (notifyServer) {
+        try { socket.send(JSON.stringify({type:"video_pause"})); }
+        catch (_) { this._stop("ws_error", true); return; }
+      }
+      ++this._videoGeneration;
+      if (this._timer) clearTimeout(this._timer);
+      this._timer = null;
+      const decoder = this._decoder;
+      this._decoder = null;
+      if (decoder && decoder.state !== "closed") decoder.close();
+      this._pendingBinary.length = this._pendingReceives.length = this._pendingDecodeStarts.length = 0;
+      this._backlogSince = null;
+      this._clearCanvas();
+      const status = this.shadowRoot?.querySelector("[data-wall-video-status]");
+      if (status) status.textContent = "Видео недоступно";
+      this._syncControls();
+    }
+
+    _armVideoTimeout(socket, delay = EMBEDDED_STARTUP_TIMEOUT_MS) {
+      if (this._timer) clearTimeout(this._timer);
+      this._timer = setTimeout(() => {
+        this._timer = null;
+        if (socket !== this._socket || !this._running) return;
+        const elapsed = performance.now() - this._videoLastDecodedAt;
+        if (Number.isFinite(this._videoLastDecodedAt) && elapsed < EMBEDDED_STARTUP_TIMEOUT_MS) {
+          this._armVideoTimeout(socket, Math.max(1, EMBEDDED_STARTUP_TIMEOUT_MS - elapsed));
+          return;
+        }
+        this._videoFailure("startup_timeout");
+      }, delay);
+    }
+
+    async retryVideo() {
+      const socket = this.liveSocket;
+      if (!this._videoFailed || !this._audioCurrent(socket) || !this._independentVideo) return;
+      this._videoFailed = false;
+      this._videoLastDecodedAt = null;
+      this._videoWaitingKey = true;
+      this._videoRetryPending = true;
+      const generation = ++this._videoRetryGeneration;
+      this._clearCanvas();
+      const status = this.shadowRoot?.querySelector("[data-wall-video-status]");
+      if (status) status.textContent = "Ожидаем видео…";
+      this._armVideoTimeout(socket);
+      this._syncControls();
+      try { socket.send(JSON.stringify({type:"video_retry", generation})); }
+      catch (_) { this._stop("ws_error", true); }
+      // No decoder or buffered frame is admitted until the server confirms
+      // this generation immediately before its first resumed random access AU.
+    }
+
     _compactAudioAllowed() {
       // A manual preview has its own existing native binding and no Ring ID.
       // Never interpret idle as permission on a viewer attached to a call.
@@ -322,6 +388,7 @@
         hangup: Boolean(this.eventId) && current && this._hangupAvailable, listen: current && active && this._audioAvailable,
         mic: current && active && ((this._audioTx && this._micBinding !== null) || this._micState === "pending" || stagedMic),
         listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: this._micState === "pending" || stagedMic,
+        videoRetry: current && this._independentVideo && this._videoFailed,
         message: [this._answerMessage, this._hangupMessage,
           this._audioRxMessage && !["Звук включён", "Ожидаем аудио…"].includes(this._audioRxMessage) ? this._audioRxMessage : "",
           this._micMessage && !["Микрофон готов", "Микрофон включён", "Микрофон выключен"].includes(this._micMessage) ? this._micMessage : ""
@@ -1643,7 +1710,7 @@
       if (!entityId) {
         return;
       }
-      if (!("VideoDecoder" in globalThis) || !("EncodedVideoChunk" in globalThis)) {
+      if (!this._independentVideo && (!("VideoDecoder" in globalThis) || !("EncodedVideoChunk" in globalThis))) {
         this._stats = this._newStats();
         this._stats.error = "webcodecs_unavailable";
         const reason = this._attachedTerminalReason("webcodecs_unavailable");
@@ -1674,6 +1741,14 @@
       this._pendingDecodeStarts = [];
       this._pendingBinary = [];
       this._helloReceived = false;
+      this._videoFailed = false;
+      this._videoIndependentAdmitted = false;
+      this._videoRetryGeneration = 0;
+      this._videoRetryPending = false;
+      this._videoLastDecodedAt = null;
+      this._videoWaitingKey = false;
+      this._videoConfig = null;
+      this._videoGeneration = 0;
       this._stats.startedAt = performance.now();
       const result = this.shadowRoot?.querySelector("[data-result]");
       if (result) {
@@ -1688,7 +1763,7 @@
         this._timer = setTimeout(() => {
           if (this._running && !this._stats.firstDecodedAt) {
             this._stats.error = "startup_timeout";
-            this._stop("startup_timeout", true);
+            this._videoFailure("startup_timeout");
           }
         }, EMBEDDED_STARTUP_TIMEOUT_MS);
       } else {
@@ -1706,6 +1781,7 @@
             this._selectedCamera()?.kind === "intercom_entrance") {
           path += "?decoder_seed=idr-v1";
         }
+        if (this._independentVideo) path += (path.includes("?") ? "&" : "?") + "av_independent=1";
         if (this._selectedCamera()?.kind === "intercom_entrance" && !this._hass.comelitMiniApp) {
           const endpoint = `/api/comelit/entrance/${encodeURIComponent(entityId)}/webcodecs`;
           const signed = await this._hass.callWS({
@@ -1763,6 +1839,76 @@
           this._handleBinary(event.data);
         }
       };
+    }
+
+    _readDecoderSeed(message) {
+      if (!Object.prototype.hasOwnProperty.call(message, "decoder_seed")) return null;
+      if (!(this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel && this.eventId &&
+          this._selectedCamera()?.kind === "intercom_entrance" && this._stats.attachedWebCodecs) ||
+          typeof message.decoder_seed !== "string" ||
+          message.decoder_seed.length > Math.ceil(MAX_DECODER_SEED_BYTES / 3) * 4)
+        throw new Error("invalid_decoder_seed");
+      const seed = Uint8Array.from(atob(message.decoder_seed), c => c.charCodeAt(0));
+      if (!seed.length || seed.length > MAX_DECODER_SEED_BYTES) throw new Error("invalid_decoder_seed");
+      return seed;
+    }
+
+    async _configureVideo(config, seed, socket) {
+      const generation = ++this._videoGeneration;
+      const hasSeed = seed !== null;
+      let decoder;
+      try {
+        const support = await VideoDecoder.isConfigSupported(config);
+        if (socket !== this._socket || generation !== this._videoGeneration) return;
+        if (!support.supported) {
+          this._stats.unsupported = true;
+          this._stats.error = "codec_unsupported";
+          this._videoFailure("codec_unsupported");
+          return;
+        }
+        decoder = new VideoDecoder({
+          output: (frame) => {
+            if (socket === this._socket && decoder === this._decoder &&
+                !(hasSeed && frame.timestamp === DECODER_SEED_TIMESTAMP)) {
+              this._drawFrame(frame);
+            } else {
+              frame.close();
+            }
+          },
+          error: () => {
+            if (socket !== this._socket || decoder !== this._decoder) return;
+            this._stats.error = "decoder_error";
+            this._videoFailure("decoder_error");
+          },
+        });
+        this._decoder = decoder;
+        decoder.configure(config);
+      } catch (_) {
+        if (socket !== this._socket || generation !== this._videoGeneration) return;
+        this._stats.unsupported = true;
+        this._stats.error = "codec_unsupported";
+        this._videoFailure("codec_unsupported");
+        return;
+      }
+      if (seed) {
+        try {
+          // Do not wait for seed output or flush: Android may buffer the
+          // single IDR and flush would require a new true key picture.
+          decoder.decode(new EncodedVideoChunk({
+            type: "key", timestamp: DECODER_SEED_TIMESTAMP, data: seed,
+          }));
+          seed = null;
+        } catch (_) {
+          this._stats.error = "decoder_error";
+          this._videoFailure("decoder_error");
+          return;
+        }
+      }
+      for (const data of this._pendingBinary.splice(0)) {
+        this._handleBinary(data);
+      }
+      this._refreshCounters();
+      return;
     }
 
     async _handleText(raw, socket) {
@@ -1828,82 +1974,19 @@
         };
         // A seed is a real historical IDR from this same attached call, not a
         // frame for display. Only the opted-in panel path may consume it.
-        let seed = null;
-        if (Object.prototype.hasOwnProperty.call(message, "decoder_seed")) {
-          try {
-            if (!(this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel && this.eventId &&
-                this._selectedCamera()?.kind === "intercom_entrance" &&
-                this._stats.attachedWebCodecs) ||
-                typeof message.decoder_seed !== "string" ||
-                message.decoder_seed.length > Math.ceil(MAX_DECODER_SEED_BYTES / 3) * 4) {
-              throw new Error("invalid_decoder_seed");
-            }
-            seed = Uint8Array.from(atob(message.decoder_seed), c => c.charCodeAt(0));
-            if (!seed.length || seed.length > MAX_DECODER_SEED_BYTES) {
-              throw new Error("invalid_decoder_seed");
-            }
-          } catch (_) {
-            this._stats.error = "decoder_error";
-            this._stop(this._attachedTerminalReason("decoder_error"), true);
-            return;
-          }
-        }
-        const hasSeed = seed !== null;
-        let decoder;
-        try {
-          const support = await VideoDecoder.isConfigSupported(config);
-          if (socket !== this._socket) return;
-          if (!support.supported) {
-            this._stats.unsupported = true;
-            this._stats.error = "codec_unsupported";
-            this._stop(this._attachedTerminalReason("codec_unsupported"), true);
-            return;
-          }
-          decoder = new VideoDecoder({
-            output: (frame) => {
-              if (socket === this._socket && decoder === this._decoder &&
-                  !(hasSeed && frame.timestamp === DECODER_SEED_TIMESTAMP)) {
-                this._drawFrame(frame);
-              } else {
-                frame.close();
-              }
-            },
-            error: () => {
-              if (socket !== this._socket || decoder !== this._decoder) return;
-              this._stats.error = "decoder_error";
-              this._stop(this._attachedTerminalReason("decoder_error"), true);
-            },
-          });
-          this._decoder = decoder;
-          decoder.configure(config);
-        } catch (_) {
-          if (socket !== this._socket) return;
-          this._stats.unsupported = true;
-          this._stats.error = "codec_unsupported";
-          this._stop(this._attachedTerminalReason("codec_unsupported"), true);
+        let seed;
+        try { seed = this._readDecoderSeed(message); }
+        catch (_) {
+          this._stats.error = "decoder_error";
+          this._stop(this._attachedTerminalReason("decoder_error"), true);
           return;
         }
-        if (seed) {
-          try {
-            // Do not wait for seed output or flush: Android may buffer the
-            // single IDR and flush would require a new true key picture.
-            decoder.decode(new EncodedVideoChunk({
-              type: "key", timestamp: DECODER_SEED_TIMESTAMP, data: seed,
-            }));
-            seed = null;
-          } catch (_) {
-            this._stats.error = "decoder_error";
-            this._stop(this._attachedTerminalReason("decoder_error"), true);
-            return;
-          }
-        }
-        for (const data of this._pendingBinary.splice(0)) {
-          this._handleBinary(data);
-        }
-        this._refreshCounters();
+        this._videoConfig = config;
+        if (!this._videoFailed && !this._videoRetryPending) await this._configureVideo(config, seed, socket);
         return;
       }
       if (message.type === "intercom_media_ready") {
+        this._videoIndependentAdmitted = this._independentVideo && message.av_independent === true;
         this._audioAvailable = this._embedded && message.audio === 1;
         if (this._audioAvailable && typeof message.audio_scope === "string" &&
             /^[ap][0-9]{1,20}$/.test(message.audio_scope)) {
@@ -1932,6 +2015,8 @@
           this._stats.sourceKind = "comelit_entrance_rtp";
         }
         this._setStatus("Comelit media готова");
+        if (this._independentVideo && (!("VideoDecoder" in globalThis) || !("EncodedVideoChunk" in globalThis)))
+          this._videoFailure("webcodecs_unavailable");
         return;
       }
       if (message.type === "source_open") {
@@ -1956,6 +2041,29 @@
         this._setStatus("Сессия завершается");
         return;
       }
+      if (message.type === "video_retry_ready" && this._videoIndependentAdmitted) {
+        if (!this._videoRetryPending || message.generation !== this._videoRetryGeneration) return;
+        if (!this._videoConfig || !this._helloReceived) {
+          this._stop("protocol_mismatch", true);
+          return;
+        }
+        let seed;
+        try { seed = this._readDecoderSeed(message); }
+        catch (_) {
+          this._stop(this._attachedTerminalReason("decoder_error"), true);
+          return;
+        }
+        this._videoRetryPending = false;
+        await this._configureVideo(this._videoConfig, seed, socket);
+        return;
+      }
+      if (message.type === "video_unavailable" && this._videoIndependentAdmitted) {
+        if ((message.generation ?? 0) !== this._videoRetryGeneration) return;
+        // A pause acknowledgement may arrive after an explicit local retry.
+        // That acknowledgement never represents a new source failure.
+        if (message.code !== "video_paused") this._videoFailure("source_open_failed", false);
+        return;
+      }
       if (message.type === "error") {
         this._stats.error = String(message.code || "ws_error");
         if (this._stats.error === "session_cleanup_timeout") {
@@ -1972,10 +2080,8 @@
     }
 
     _handleBinary(data) {
-      if (!this._decoder) {
-        if (this._running && this._pendingBinary.length < 16) {
-          this._pendingBinary.push(data);
-        }
+      if (!this._independentVideo && !this._decoder) {
+        if (this._running && this._pendingBinary.length < 16) this._pendingBinary.push(data);
         return;
       }
       let parsed;
@@ -1985,6 +2091,15 @@
         this._stats.error = error instanceof Error ? error.message : "malformed_frame";
         this._stop(this._stats.error, true);
         return;
+      }
+      if (this._videoFailed || this._videoRetryPending) return;
+      if (!this._decoder) {
+        if (this._running && this._pendingBinary.length < 16) this._pendingBinary.push(data);
+        return;
+      }
+      if (this._videoWaitingKey) {
+        if (parsed.type !== "key") return;
+        this._videoWaitingKey = false;
       }
       const now = performance.now();
       if (!this._stats.firstBinaryAt) {
@@ -2035,7 +2150,7 @@
         }));
       } catch (_) {
         this._stats.error = "decoder_error";
-        this._stop(this._attachedTerminalReason("decoder_error"), true);
+        this._videoFailure("decoder_error");
         return;
       }
       this._stats.maxDecodeQueue = Math.max(
@@ -2059,18 +2174,24 @@
       if (performance.now() - this._backlogSince > BACKLOG_STALL_MS) {
         this._stats.backlogStop = true;
         this._stats.error = "BACKLOG_STOP=true";
-        this._stop("decode_backlog", true);
+        this._videoFailure("decode_backlog");
       }
     }
 
     _drawFrame(frame) {
       const now = performance.now();
-      if (!this._stats.firstDecodedAt) {
-        this._stats.firstDecodedAt = now;
-        if (this._embedded && this._timer) {
-          clearTimeout(this._timer);
-          this._timer = null;
-        }
+      if (!this._stats.firstDecodedAt) this._stats.firstDecodedAt = now;
+      if (this._videoIndependentAdmitted && this._stats.error) {
+        this._stats.error = null;
+        this._stats.unsupported = false;
+      }
+      if (this._videoIndependentAdmitted) {
+        const firstAfterStart = !Number.isFinite(this._videoLastDecodedAt);
+        this._videoLastDecodedAt = now;
+        if (firstAfterStart || !this._timer) this._armVideoTimeout(this._socket);
+      } else if (this._embedded && this._timer) {
+        clearTimeout(this._timer);
+        this._timer = null;
       }
       const canvas = this.shadowRoot?.querySelector("[data-canvas]");
       const context = canvas?.getContext("2d");

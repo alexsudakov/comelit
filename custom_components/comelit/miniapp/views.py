@@ -1027,6 +1027,17 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             maxsize=webcodecs_mod.WEBCODECS_MAX_QUEUE_UNITS + 4
         )
 
+        # Only the authenticated Mini App entrance route may opt in. Admission
+        # still requires the original exact native owner and viewer lease.
+        av_requested = (
+            expires_at is not None and target.kind == "entrance"
+            and getattr(request, "query", {}).get("av_independent") == "1"
+        )
+        av_independent = False
+        video_state = "streaming"
+        video_retry_count = 0
+        video_generation = 0
+        video_needs_key = False
         audio_owner = None
         audio_listening = False
         audio_listen_failed = False
@@ -1063,8 +1074,29 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 return False
             return True
 
+        def independent_current() -> bool:
+            if (
+                not audio_current() or entrance_lease.native_owner is not audio_owner
+                or audio_owner.inactive.is_set() or audio_owner.finished.is_set()
+                or audio_owner.stopping or audio_owner.released
+                or audio_owner.audio_command is None or entrance_lease.call_handoff
+            ):
+                return False
+            if attached_webcodecs:
+                return owner is audio_owner
+            try:
+                manager, transport = self.controller._webcodecs_entrance_runtime()
+            except MiniAppOperationError:
+                return False
+            return (
+                manager is entrance_lease.manager and transport is entrance_lease.transport
+                and getattr(transport, "preview_owner", None) is audio_owner
+                and manager.active and transport.active
+            )
+
         def panel_audio_current(binding: int) -> bool:
-            return (not audio_muted and audio_current()
+            return (not audio_muted
+                    and (independent_current() if av_independent else audio_current())
                     and audio_owner.audio_mic is websocket
                     and audio_owner.audio_mic_enabled
                     and audio_owner.audio_tx_revision == binding)
@@ -1299,6 +1331,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         WSMsgType.ERROR,
                     }:
                         break
+                    if av_independent and not exit_queued and not independent_current():
+                        audio_revoke(detach=True, cause="scope_or_authorization_lost")
+                        await queue.put(("error", "intercom_media_ended"))
+                        return
                     if audio_owner is not None and message.type == WSMsgType.BINARY:
                         data = message.data
                         if panel_pacer is not None and data[:1] == b"\xa2":
@@ -1341,6 +1377,20 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 if not exit_queued and set(action) == expected_keys:
                                     audio_control(action["action"], action.get("binding"))
                                 continue
+                        if av_independent and action == {"type": "video_pause"}:
+                            if not exit_queued:
+                                await queue.put(("video_pause", "video_pause"))
+                            continue
+                        if (
+                            av_independent and isinstance(action, dict)
+                            and set(action) == {"type", "generation"}
+                            and action["type"] == "video_retry"
+                            and type(action["generation"]) is int
+                            and 0 < action["generation"] <= 0x7FFFFFFF
+                        ):
+                            if not exit_queued:
+                                await queue.put(("video_retry", action["generation"]))
+                            continue
                         if action == {"type": "viewer_active"} and activity_required:
                             now = time.monotonic()
                             # Late activity must not revive an expired lease or
@@ -1500,12 +1550,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     if getattr(native_owner, "audio_command", None) is not None:
                         audio_owner = native_owner
                         audio_owner.audio_listeners.add(audio_notify)
+                    av_independent = av_requested and independent_current()
                     log_event("intercom_media_ready")
                     if not await send_json(
                         {
                             "type": "intercom_media_ready",
                             "server_elapsed_ms": webcodecs_mod.monotonic_ms(started),
                             **({"viewer_activity": True} if activity_required else {}),
+                            **({"av_independent": True} if av_independent else {}),
                             **({"hangup": True} if attached_webcodecs else {}),
                             **({"call_phase": audio_owner.call_phase}
                                if attached_webcodecs and audio_owner else {}),
@@ -1553,7 +1605,21 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         await queue.put(
                             ("source_open", webcodecs_mod.monotonic_ms(started))
                         )
-                        async for unit in unit_source:
+                        iterator = unit_source.__aiter__()
+                        while True:
+                            generation_at_read = video_generation
+                            was_streaming = video_state == "streaming"
+                            try:
+                                unit = await anext(iterator)
+                            except StopAsyncIteration:
+                                break
+                            # Drain paused RTP and reject a read crossing a
+                            # pause/retry boundary, including blocked old reads.
+                            if av_independent and (
+                                not was_streaming or video_state != "streaming"
+                                or generation_at_read != video_generation
+                            ):
+                                continue
                             if not first_source_packet_queued:
                                 first_source_packet_queued = True
                                 await queue.put(
@@ -1583,7 +1649,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     )
                                 )
                                 return
-                            await queue.put(unit)
+                            queued_item = (
+                                ("video_unit", (generation_at_read, unit))
+                                if av_independent else unit
+                            )
+                            await queue.put(queued_item)
                             queued_units += 1
                             queued_bytes += size
                     except asyncio.CancelledError:
@@ -1600,6 +1670,17 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             )
                         ):
                             await queue.put(("handoff_exit", code))
+                            return
+                        # Only bounded, known local video-source failures can
+                        # degrade. Protocol violations, handoff, unexpected
+                        # exceptions and native-output failures stay terminal.
+                        if (
+                            av_independent
+                            and code in {"source_open_failed", "source_not_h264_sdp",
+                                         "source_dependency_missing"}
+                            and not isinstance(exc.__cause__, webcodecs_mod.WebCodecsProtocolError)
+                        ):
+                            await queue.put(("video_error", "source_unavailable"))
                             return
                         if attached_webcodecs:
                             detail = (
@@ -1641,6 +1722,11 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             )
                             await queue.put(("handoff_exit", "source_open_failed"))
                             return
+                        elif av_independent and isinstance(exc, TimeoutError):
+                            # A bounded local PyAV read timeout is video-only
+                            # when the native owner guard still succeeds.
+                            await queue.put(("video_error", "source_unavailable"))
+                            return
                         else:
                             if attached_webcodecs:
                                 attached_source_diagnostic("unexpected_source_exception")
@@ -1660,8 +1746,20 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             )
                         )
                     finally:
-                        if unit_source is not None:
-                            await unit_source.aclose()
+                        try:
+                            if av_independent and send_source_eof:
+                                # Notify before potentially slow retirement;
+                                # retry remains blocked until the owner joins.
+                                send_source_eof = False
+                                await queue.put(("video_error", "source_unavailable"))
+                        finally:
+                            if unit_source is not None:
+                                try:
+                                    await unit_source.aclose()
+                                except Exception:
+                                    if av_independent:
+                                        await queue.put(("unexpected_error", "source_open_failed"))
+                                    raise
                         if send_source_eof:
                             await queue.put(("eos", "source_eof"))
 
@@ -1708,6 +1806,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 source_task = self.controller.hass.async_create_task(produce_units())
                 duration = max(0.0, effective_deadline() - time.monotonic())
                 codec: str | None = None
+                hello_codec: str | None = None
                 sequence = 0
                 send_origin_ns: int | None = None
 
@@ -1734,8 +1833,85 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 attached_source_diagnostic("current_owner_guard_failed")
                                 await close_with_error("attached_webcodecs_transport_closed")
                                 break
+                            if av_independent and not exit_queued and not independent_current():
+                                await close_with_error("intercom_media_ended")
+                                break
+                            if isinstance(item, tuple) and item[0] == "video_unit":
+                                _, (item_generation, item) = item
+                                if item_generation != video_generation:
+                                    queued_units = max(0, queued_units - 1)
+                                    queued_bytes = max(0, queued_bytes - len(item.payload))
+                                    continue
                             if isinstance(item, tuple):
                                 kind, code = item
+                                if kind in {"video_pause", "video_retry", "video_error"}:
+                                    # The receive watcher already admitted an
+                                    # explicit exit; queued video-only work
+                                    # cannot reopen/ack a departing viewer.
+                                    if exit_queued:
+                                        continue
+                                    if not independent_current():
+                                        await close_with_error("intercom_media_ended")
+                                        break
+                                    if kind == "video_retry":
+                                        if code != video_generation + 1 or video_state == "streaming":
+                                            await close_with_error("invalid_webcodecs_command")
+                                            break
+                                        video_generation = int(code)
+                                    if kind == "video_error":
+                                        video_state = "failed"
+                                        video_needs_key = True
+                                        if not await send_json({
+                                            "type": "video_unavailable", "code": "source_unavailable",
+                                            "generation": video_generation,
+                                        }):
+                                            break
+                                    elif kind == "video_pause":
+                                        if video_state == "streaming":
+                                            video_state = "paused"
+                                            video_needs_key = True
+                                    elif video_state == "paused":
+                                        video_state = "streaming"
+                                        video_needs_key = True
+                                    elif video_state == "failed":
+                                        # Retry exactly this admitted SDP output,
+                                        # only after the previous reader retired.
+                                        # Never reacquire the registry/native lease.
+                                        if video_retry_count >= 3:
+                                            retry_error = "retry_limit"
+                                        elif (
+                                            source_task is None or not source_task.done()
+                                            or (source_owner_finished is not None
+                                                and not source_owner_finished.done())
+                                        ):
+                                            retry_error = "retry_not_ready"
+                                        elif source_task.cancelled() or source_task.exception() is not None:
+                                            await close_with_error("source_open_failed")
+                                            break
+                                        elif (
+                                            str(entrance_lease.local_sdp_path) != source
+                                            or (attached_webcodecs and (
+                                                self.controller.attached_webcodecs_owner(event_id) is not audio_owner
+                                                or not entrance_lease.activation_task.done()
+                                                or entrance_lease.activation_task.cancelled()
+                                                or entrance_lease.activation_task.exception() is not None
+                                            ))
+                                            or (not attached_webcodecs and not entrance_lease.transport.local_sdp_ready)
+                                        ):
+                                            retry_error = "retry_not_ready"
+                                        else:
+                                            retry_error = None
+                                            video_retry_count += 1
+                                            video_state = "streaming"
+                                            video_needs_key = True
+                                            source_owner_finished = None
+                                            source_task = self.controller.hass.async_create_task(produce_units())
+                                        if retry_error is not None and not await send_json({
+                                            "type": "video_unavailable", "code": retry_error,
+                                            "generation": video_generation,
+                                        }):
+                                            break
+                                    continue
                                 if kind == "audio":
                                     audio_queued = False
                                     if not audio_current():
@@ -1938,6 +2114,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             assert isinstance(item, webcodecs_mod.H264AccessUnit)
                             queued_units = max(0, queued_units - 1)
                             queued_bytes = max(0, queued_bytes - len(item.payload))
+                            if av_independent and (video_state != "streaming" or exit_queued):
+                                continue
                             if not first_source_logged:
                                 first_source_logged = True
                                 log_event("first_source_packet")
@@ -1956,6 +2134,26 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 )
                                 if sequence == 0 and not keyframe:
                                     continue
+                            retry_seed = None
+                            if av_independent and video_needs_key:
+                                keyframe = webcodecs_mod.is_attached_random_access_unit(item.payload)
+                                if not keyframe:
+                                    continue
+                                if panel_session is not None and not webcodecs_mod.has_idr(item.payload):
+                                    # WebView107 cannot initialize from recovery
+                                    # SEI alone. Only the current attached owner's
+                                    # compatible IDR seed may prime a fresh decoder.
+                                    if (
+                                        not attached_webcodecs
+                                        or request.query.get("decoder_seed") != "idr-v1"
+                                        or not independent_current()
+                                    ):
+                                        continue
+                                    retry_seed = webcodecs_mod.compatible_decoder_seed(
+                                        entrance_lease.decoder_seed(), item.payload
+                                    )
+                                    if retry_seed is None:
+                                        continue
                             if codec is None:
                                 sps, _pps = webcodecs_mod.split_sps_pps(item.payload)
                                 codec = webcodecs_mod.derive_avc1_codec_from_sps(
@@ -1968,7 +2166,20 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     else "source_open_failed"
                                 )
                                 break
+                            if av_independent and hello_codec is not None and codec != hello_codec:
+                                # A different codec cannot be decoded using
+                                # the immutable hello configuration.
+                                video_state = "paused"
+                                video_needs_key = True
+                                codec = hello_codec
+                                if not await send_json({
+                                    "type": "video_unavailable", "code": "source_unavailable",
+                                    "generation": video_generation,
+                                }):
+                                    break
+                                continue
                             if sequence == 0:
+                                hello_codec = codec
                                 hello_payload = {
                                     "type": "hello",
                                     "protocol": webcodecs_mod.WEBCODECS_PROTOCOL_VERSION,
@@ -1988,6 +2199,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     # Old clients never opt in; old servers ignore the query.
                                     if (
                                         panel_session is not None
+                                        and video_generation == 0
                                         and request.query.get("decoder_seed") == "idr-v1"
                                         and not webcodecs_mod.has_idr(item.payload)
                                         and entrance_lease is not None
@@ -2006,6 +2218,29 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                         _LOGGER.info("attached_panel_decoder_seed=%s", "provided" if seed is not None else "unavailable")
                                 if not await send_json(hello_payload):
                                     break
+                            if av_independent and exit_queued:
+                                continue
+                            if av_independent and video_needs_key and video_generation:
+                                if not independent_current():
+                                    await close_with_error("intercom_media_ended")
+                                    break
+                                # Ordered same-WSS acknowledgement: the next
+                                # binary is this generation's proven random-access
+                                # picture. No second hello or reset sequence.
+                                retry_ready = {
+                                    "type": "video_retry_ready",
+                                    "generation": video_generation,
+                                }
+                                if retry_seed is not None:
+                                    retry_ready["decoder_seed"] = str(base64.b64encode(retry_seed), "ascii")
+                                if not await send_json(retry_ready):
+                                    break
+                                if exit_queued:
+                                    continue
+                                if not independent_current():
+                                    await close_with_error("intercom_media_ended")
+                                    break
+                            video_needs_key = False
                             sequence += 1
                             send_now_ns = time.monotonic_ns()
                             if send_origin_ns is None:
