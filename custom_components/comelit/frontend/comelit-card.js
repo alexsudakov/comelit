@@ -1317,11 +1317,12 @@ class ComelitCard extends HTMLElement {
       .wall-grid { display: grid; grid-template-columns: var(--wall-columns); grid-template-rows: var(--wall-rows);
         gap: 12px; min-height: 0; }
       .wall-left { display: grid; grid-template-rows: minmax(0, 1fr) auto 96px; gap: 6px; min-width: 0; min-height: 0; }
-      .wall-video { display: grid; min-height: 0; background: #080e16; border-radius: 16px; overflow: hidden; }
+      .wall-video { display: grid; min-height: 0; background: #080e16; border-radius: 16px; overflow: hidden; isolation: isolate; }
       .wall-video #intercom-viewer { grid-area: 1 / 1; min-height: 0; display: grid; align-items: center; justify-items: center;
+        position: relative; z-index: 0;
         color: #b7c5d5; font-size: 15px; text-align: center; }
       .wall-video miniapp-webcodecs-viewer { width: 100%; height: 100%; min-height: 0; }
-      .wall-retry { grid-area: 1 / 1; align-self: end; justify-self: center; margin: 6px; }
+      .wall-retry { grid-area: 1 / 1; align-self: end; justify-self: center; margin: 6px; position: relative; z-index: 1; }
       .wall-access { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; min-height: 0; }
       .wall-side { display: flex; flex-direction: var(--wall-controls-direction); min-height: 0; min-width: 0;
         gap: 8px; background: #263444; padding: 7px; border-radius: 18px; }

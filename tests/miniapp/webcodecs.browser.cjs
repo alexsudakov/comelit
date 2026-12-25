@@ -2851,6 +2851,18 @@ async function main() {
       };
       window.EncodedVideoChunk = class { constructor(init) { Object.assign(this,init); } };
     });
+    // The viewer remains mounted underneath the retry affordance. Verify
+    // real hit testing (not just visibility/enabled) in every compact shape.
+    for (const [width,height] of [[390,844],[480,480],[844,390]]) {
+      await phone.setViewportSize({width,height});
+      assert.equal(await phoneCard.evaluate(card => {
+        const retry = card.shadowRoot.querySelector("[data-wall-retry]");
+        const bounds = retry.getBoundingClientRect();
+        const target = card.shadowRoot.elementFromPoint(bounds.left + bounds.width/2,
+          bounds.top + bounds.height/2);
+        return !!card._intercomViewerElement?.isConnected && !!target && retry.contains(target);
+      }), true, `retry must receive actual tap above live viewer at ${width}×${height}`);
+    }
     await phoneCard.locator("[data-wall-retry]").click();
     await phone.evaluate(() => {
       const packet = new ArrayBuffer(42);
