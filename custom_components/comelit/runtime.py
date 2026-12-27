@@ -2163,6 +2163,29 @@ class ComelitRingRuntime:
         owner = self.attached_media_owner if scope[0] == "a" else self.preview_media_owner
         if owner is None or owner.process is not process or owner.audio_scope != scope:
             return
+        if key == "P139_AUDIO_RX_DIAG":
+            # Attached-only, fixed scalar payload. Keep scope internal and do
+            # not treat diagnostic records as authorization or media events.
+            if scope[0] != "a" or len(payload) > 256:
+                return
+            fields = payload.split(" ")
+            if len(fields) != 21 or fields[0] not in {"pre", "pending", "bound"}:
+                return
+            counters, offsets, max_gap = fields[1:17], fields[17:20], fields[20]
+            if (not all(_audio_counter(v) and int(v) <= 1_000_000_000 for v in counters)
+                    or not all(v == "-1" or (_audio_counter(v) and int(v) <= 1_000_000_000)
+                               for v in offsets)
+                    or not _audio_counter(max_gap) or int(max_gap) > 1_000_000_000):
+                return
+            _LOGGER.info(
+                "Comelit attached RX diagnostic phase=%s seen=%s shape=%s stage=%s wrong_channel=%s "
+                "stale=%s rate_drop=%s ssrc_drop=%s duplicate=%s reordered=%s accepted=%s "
+                "ipc_blocked=%s ipc_failed=%s ipc_ok=%s seq_holes=%s ts_mismatch=%s burst=%s "
+                "first_ingress_ms=%s first_accept_ms=%s first_ipc_ms=%s max_ingress_gap_ms=%s "
+                "python_ipc_total=%d",
+                fields[0], *counters, *offsets, max_gap, owner.audio_ipc_rx_frames,
+            )
+            return
         if key == "P139_AUDIO_RX":
             if (owner.stopping or owner.app_exit_requested or owner.audio_rx != "ready"
                     or len(payload) != 2 * _AUDIO_SAMPLES):

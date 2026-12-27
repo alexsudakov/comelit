@@ -7143,3 +7143,31 @@ def test_door_preview_intent_does_not_follow_new_owner(monkeypatch, phase, chang
             runtime._task.cancel()
 
     asyncio.run(run())
+
+
+
+def test_attached_rx_diagnostic_is_scoped_bounded_and_scalar_only(caplog):
+    mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_ring_rx_diagnostic_fixture"
+    )._load_component_module(str(ROOT), "runtime")
+    process = object()
+    owner = types.SimpleNamespace(process=process, audio_scope="a7", audio_ipc_rx_frames=2)
+    runtime = types.SimpleNamespace(
+        _process=process, _preview_control_process=process,
+        attached_media_owner=owner, preview_media_owner=None,
+    )
+    good = "P139_AUDIO_RX_DIAG=a7 pre 4 0 0 0 0 1 0 1 0 2 0 0 2 0 0 1 0 0 0 20"
+    with caplog.at_level(logging.INFO, logger=mod._LOGGER.name):
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good)
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("a7", "a8"))
+        mod.ComelitRingRuntime._observe_audio(runtime, object(), good)
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("pre", "private"))
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good + " 1")
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("pre 4", "pre 1000000001"))
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("0 0 0 20", "0 0 -2 20"))
+    rows = [r.getMessage() for r in caplog.records if "Comelit attached RX diagnostic" in r.getMessage()]
+    assert len(rows) == 1
+    assert "phase=pre seen=4" in rows[0] and "rate_drop=1" in rows[0]
+    assert "ipc_ok=2" in rows[0] and "python_ipc_total=2" in rows[0]
+    assert "a7" not in rows[0]
+    assert owner.audio_ipc_rx_frames == 2

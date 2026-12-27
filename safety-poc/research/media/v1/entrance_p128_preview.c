@@ -556,6 +556,13 @@ typedef struct {
     guint8 data[P139_SAMPLES];
 } P139TxFrame;
 
+/* Bounded observation only; never consulted by admission, RX pacing or TX. */
+typedef struct {
+    guint seen, shape, stage, channel, stale, rate, ssrc, duplicate, reordered;
+    guint accepted, ipc_blocked, ipc_failed, ipc_ok, seq_holes, ts_mismatch, burst;
+    gint64 first_ingress, first_accept, first_ipc, last_ingress, max_gap;
+} P139RxObservation;
+
 static struct {
     guint64 generation;
     gboolean attached;
@@ -568,6 +575,11 @@ static struct {
     gboolean received;
     guint packets;
     gint64 next_report;
+    P139RxObservation observation[3];
+    gint64 observation_start, observation_next_report;
+    gboolean observation_sequence_valid;
+    guint32 observation_ssrc, observation_timestamp;
+    guint16 observation_sequence;
 } p139_rx;
 
 static struct {
@@ -639,6 +651,89 @@ p139_tx_current(void)
 }
 
 static void
+p139_observation_add(guint *counter, guint amount)
+{
+    *counter = MIN(1000000000u, *counter + MIN(amount, 1000000000u));
+}
+
+static int
+p139_observation_offset(gint64 time)
+{
+    return !time || time < p139_rx.observation_start ? -1 :
+        (int)MIN(1000000000LL, (time - p139_rx.observation_start) / 1000);
+}
+
+static P139RxObservation *
+p139_observation_current(void)
+{
+    if (!p139_rx.attached || !p139_rx.observation_start ||
+        !p139_media_current(TRUE, p139_rx.generation))
+        return NULL;
+    guint phase = p134_current.answer_phase == ANSWER_NONE ? 0u :
+        p134_current.answer_phase == ANSWER_BOUND ? 2u : 1u;
+    return &p139_rx.observation[phase];
+}
+
+/* Observe original RTP before pacing/sequence rejection, only for the
+ * negotiated current channel. Unsigned subtraction handles RTP wrap.
+ * Do not change any original RX decision or export SSRC/sequence/timestamp. */
+static void
+p139_observation_ingress(P139RxObservation *o, const guint8 *packet, gint64 now)
+{
+    if (!o) return;
+    if (!o->first_ingress) o->first_ingress = now;
+    if (o->last_ingress && now >= o->last_ingress) {
+        gint64 gap = now - o->last_ingress;
+        o->max_gap = MAX(o->max_gap, gap);
+        if (gap < P139_FRAME_US / 2) p139_observation_add(&o->burst, 1);
+    }
+    o->last_ingress = now;
+    guint32 ssrc, timestamp = ((guint32)packet[12] << 24) |
+        ((guint32)packet[13] << 16) | ((guint32)packet[14] << 8) | packet[15];
+    memcpy(&ssrc, packet + 16, sizeof(ssrc));
+    guint16 seq = r35_read_be16(packet + 10);
+    guint16 delta = seq - p139_rx.observation_sequence;
+    if (p139_rx.observation_sequence_valid) {
+        if (ssrc != p139_rx.observation_ssrc || !delta || delta >= 0x8000u)
+            return;
+        p139_observation_add(&o->seq_holes, delta - 1u);
+        if ((guint32)(timestamp - p139_rx.observation_timestamp) !=
+            (guint32)delta * P139_SAMPLES)
+            p139_observation_add(&o->ts_mismatch, 1);
+    }
+    p139_rx.observation_sequence_valid = TRUE;
+    p139_rx.observation_ssrc = ssrc;
+    p139_rx.observation_sequence = seq;
+    p139_rx.observation_timestamp = timestamp;
+}
+
+/* Best effort fixed records (< PIPE_BUF); no synchronous logging on each
+ * packet and no effect on existing RTP/IPC if an observation is lost. */
+static void
+p139_observation_report(gint64 now)
+{
+    if (!p139_rx.attached || !p139_rx.observation_start) return;
+    p139_rx.observation_next_report = now + P139_REPORT_US;
+    const char *phases[] = {"pre", "pending", "bound"};
+    for (guint i = 0; i < G_N_ELEMENTS(phases); ++i) {
+        const P139RxObservation *o = &p139_rx.observation[i];
+        struct pollfd output = { .fd = STDOUT_FILENO, .events = POLLOUT };
+        if (poll(&output, 1, 0) <= 0 || !(output.revents & POLLOUT)) return;
+        char line[512];
+        int n = snprintf(line, sizeof(line),
+            "P139_AUDIO_RX_DIAG=a%llu %s %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %d %d %d %lld\n",
+            (unsigned long long)p139_rx.generation, phases[i],
+            o->seen, o->shape, o->stage, o->channel, o->stale, o->rate, o->ssrc,
+            o->duplicate, o->reordered, o->accepted, o->ipc_blocked, o->ipc_failed,
+            o->ipc_ok, o->seq_holes, o->ts_mismatch, o->burst,
+            p139_observation_offset(o->first_ingress), p139_observation_offset(o->first_accept),
+            p139_observation_offset(o->first_ipc),
+            (long long)MIN(1000000000LL, o->max_gap / 1000));
+        if (n > 0 && (size_t)n < sizeof(line)) (void)write(STDOUT_FILENO, line, (size_t)n);
+    }
+}
+
+static void
 p139_report_rx_count(void)
 {
     printf("P139_AUDIO_RX_COUNT=%c%llu %u\n", p139_rx.attached ? 'a' : 'p',
@@ -665,6 +760,8 @@ p139_rx_state(P139RxStage stage, const char *reason)
         p139_report_rx_count();
     p139_rx.stage = stage;
     p139_report_rx_state(p139_rx.attached, p139_rx.generation, stage, reason);
+    if (stage == AUDIO_RX || stage == AUDIO_FAILED)
+        p139_observation_report(g_get_monotonic_time());
 }
 
 static void
@@ -920,6 +1017,9 @@ static void
 p139_audio_drive(gint64 now)
 {
     gboolean rx_current = p139_media_current(p139_rx.attached, p139_rx.generation);
+    if (rx_current && p139_rx.attached && p139_rx.stage == AUDIO_RX &&
+        now >= p139_rx.observation_next_report)
+        p139_observation_report(now);
     if (!p139_tx_current()) {
         p139_tx.count = 0;
         if (p139_tx.attached_generation)
@@ -1123,28 +1223,54 @@ p139_receive_audio(const guint8 *packet, guint len)
         !p139_media_current(p139_rx.attached, p139_rx.generation))
         return FALSE;
     /* Negotiated conversation audio is separate from legacy loopback outputs. */
+    P139RxObservation *o = p139_observation_current();
+    if (o) p139_observation_add(&o->seen, 1);
     if (len != 20 + P139_SAMPLES || packet[0] != 0 || packet[1] != 6 ||
         packet[6] || packet[7] || packet[8] != 0x80 ||
         p139_rx.stage != AUDIO_RX || channel != p139_rx.channel ||
-        !p139_media_current(p139_rx.attached, p139_rx.generation))
+        !p139_media_current(p139_rx.attached, p139_rx.generation)) {
+        if (o) {
+            if (len != 20 + P139_SAMPLES || packet[0] != 0 || packet[1] != 6 ||
+                packet[6] || packet[7] || packet[8] != 0x80)
+                p139_observation_add(&o->shape, 1);
+            else if (p139_rx.stage != AUDIO_RX) p139_observation_add(&o->stage, 1);
+            else if (channel != p139_rx.channel) p139_observation_add(&o->channel, 1);
+            else p139_observation_add(&o->stale, 1);
+        }
         return TRUE;
+    }
     gint64 now = g_get_monotonic_time();
-    if (now < p139_rx.next_rx)
+    p139_observation_ingress(o, packet, now);
+    if (now < p139_rx.next_rx) {
+        if (o) p139_observation_add(&o->rate, 1);
         return TRUE;
+    }
     guint32 ssrc;
     memcpy(&ssrc, packet + 16, sizeof(ssrc));
     guint16 sequence = r35_read_be16(packet + 10);
     guint16 delta = sequence - p139_rx.sequence;
-    if (p139_rx.received && (p139_rx.ssrc != ssrc || !delta || delta >= 0x8000u))
+    if (p139_rx.received && (p139_rx.ssrc != ssrc || !delta || delta >= 0x8000u)) {
+        if (o) {
+            if (p139_rx.ssrc != ssrc) p139_observation_add(&o->ssrc, 1);
+            else if (!delta) p139_observation_add(&o->duplicate, 1);
+            else p139_observation_add(&o->reordered, 1);
+        }
         return TRUE;
+    }
     p139_rx.received = TRUE;
     p139_rx.ssrc = ssrc;
     p139_rx.sequence = sequence;
     p139_rx.next_rx = now + P139_FRAME_US / 2;
     ++p139_rx.packets;
+    if (o) {
+        p139_observation_add(&o->accepted, 1);
+        if (!o->first_accept) o->first_accept = now;
+    }
     struct pollfd output = { .fd = STDOUT_FILENO, .events = POLLOUT };
-    if (poll(&output, 1, 0) <= 0 || !(output.revents & POLLOUT))
+    if (poll(&output, 1, 0) <= 0 || !(output.revents & POLLOUT)) {
+        if (o) p139_observation_add(&o->ipc_blocked, 1);
         return TRUE;
+    }
     char line[384];
     int prefix = snprintf(line, sizeof(line), "P139_AUDIO_RX=%c%llu ",
         p139_rx.attached ? 'a' : 'p', (unsigned long long)p139_rx.generation);
@@ -1155,7 +1281,13 @@ p139_receive_audio(const guint8 *packet, guint len)
     }
     line[prefix + P139_SAMPLES * 2] = '\n';
     /* This fixed record fits within PIPE_BUF and stdout has a single writer. */
-    (void)write(STDOUT_FILENO, line, prefix + P139_SAMPLES * 2 + 1);
+    ssize_t written = write(STDOUT_FILENO, line, prefix + P139_SAMPLES * 2 + 1);
+    if (o) {
+        if (written == prefix + P139_SAMPLES * 2 + 1) {
+            p139_observation_add(&o->ipc_ok, 1);
+            if (!o->first_ipc) o->first_ipc = now;
+        } else p139_observation_add(&o->ipc_failed, 1);
+    }
     if (now >= p139_rx.next_report) {
         p139_report_rx_count();
         p139_rx.next_report = now + P139_REPORT_US;
@@ -2773,6 +2905,7 @@ p139_audio_command(const char *line)
             p139_rx.generation = generation;
             p139_rx.attached = attached;
             p139_rx.stage = AUDIO_REQUESTED;
+            if (attached) p139_rx.observation_start = g_get_monotonic_time();
             p139_rx.deadline = g_get_monotonic_time() +
                 P12_STEP_TIMEOUT_SECONDS * (gint64)G_USEC_PER_SEC;
         }
