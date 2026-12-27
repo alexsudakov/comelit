@@ -22,6 +22,9 @@ _LEGACY_MAX_SECONDS = 20
 _MAX_SECONDS = 30
 _MAX_VIDEO_BYTES = 48 * 1024 * 1024
 _MAX_ANCHORS = 8
+_MAX_VIDEO_AUDIT_PACKETS = 2000
+_RECORDING_PHASES = ("pre_request", "pending", "bound", "unknown")
+_MAX_TIMING_MS = 2_147_483_647
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -29,6 +32,24 @@ _LOGGER = logging.getLogger(__name__)
 class VideoAnchor:
     segment: Any
     start: float
+
+
+@dataclass
+class _ArrivalStats:
+    frames: int = 0
+    first_ms: int = -1
+    last_ms: int = -1
+    max_gap_ms: int = 0
+    reanchors: int = 0
+
+    def observe(self, offset_ms: int, reanchored: bool) -> None:
+        if self.first_ms < 0:
+            self.first_ms = offset_ms
+        if self.last_ms >= 0:
+            self.max_gap_ms = max(self.max_gap_ms, offset_ms - self.last_ms)
+        self.last_ms = offset_ms
+        self.frames += 1
+        self.reanchors += int(reanchored)
 
 
 class RingAudioCapture:
@@ -53,6 +74,10 @@ class RingAudioCapture:
         self.next_at: float | None = None
         self.video_finished_at: float | None = None
         self.active = False
+        # Recording-only, accepted PCM callback timing; not native ingress,
+        # RTP timing or an estimate of dropped network packets.
+        self._arrivals = {phase: _ArrivalStats() for phase in _RECORDING_PHASES}
+        self._observability_reported = False
 
     def permitted(self) -> bool:
         if self.revoked:
@@ -64,6 +89,7 @@ class RingAudioCapture:
             pass
         self.revoked = True
         self.frames.clear()
+        self._arrivals.clear()
         return False
 
     def start(self) -> bool:
@@ -96,12 +122,50 @@ class RingAudioCapture:
         # gaps larger than jitter, and never compress or extend the capture.
         received_start = max(self.started, now - _SAMPLES / _RATE)
         at = self.next_at
-        if at is None or received_start - at > 0.10:
+        reanchored = at is not None and received_start - at > 0.10
+        if at is None or reanchored:
             at = received_start
         if at >= self.deadline:
             return
         self.frames.append((at, pcm))
         self.next_at = at + _SAMPLES / _RATE
+        # Observability must not affect media or the existing arrival clock.
+        try:
+            phase = getattr(self.owner, "call_phase", None)
+            requested = getattr(self.owner, "answer_requested", None)
+            if phase == "in_call":
+                key = "bound"
+            elif requested is True:
+                key = "pending"
+            elif requested is False and phase == "ringing":
+                key = "pre_request"
+            else:
+                key = "unknown"
+            offset_ms = max(0, min(self.seconds * 1000, round((now - self.started) * 1000)))
+            self._arrivals[key].observe(offset_ms, reanchored)
+        except Exception:
+            pass
+
+    def report_observability(self) -> None:
+        """One bounded summary; absent phases have explicit zero counts.
+
+        Offsets are relative to this capture admission, not Ring or RTP time.
+        'pending' starts at the accepted backend Answer request, while 'bound'
+        requires the owner's in_call state. No media or native identifiers.
+        """
+        if self._observability_reported:
+            return
+        self._observability_reported = True
+        if not self.permitted():
+            return
+        for phase in _RECORDING_PHASES:
+            stats = self._arrivals[phase]
+            _LOGGER.info(
+                "Comelit ring audio capture_timing phase=%s frames=%d first_ms=%d "
+                "last_ms=%d max_gap_ms=%d reanchors=%d",
+                phase, stats.frames, stats.first_ms, stats.last_ms,
+                stats.max_gap_ms, stats.reanchors,
+            )
 
     def observe_segments(self, stream: Any, path: Path) -> None:
         """Observe only the existing recording/HLS outputs; do not start a stream."""
@@ -222,6 +286,79 @@ def _video_packets_match(original: list[VideoPacketIdentity], output: list[Video
     return True
 
 
+def _bounded_ms(delta: Fraction) -> int:
+    return min(_MAX_TIMING_MS, max(0, round(delta * 1000)))
+
+
+class _SourceVideoTiming:
+    """Bounded packet-time observations, not a decoded-frame loss estimate."""
+
+    def __init__(self) -> None:
+        self.packets = 0
+        self.pts_missing = 0
+        self.dts_missing = 0
+        self.pts_backwards = 0
+        self.dts_nonincreasing = 0
+        self.duration_invalid = 0
+        self.duration_max_ms = 0
+        self.dts_max_gap_ms = 0
+        self._pts: list[Fraction] = []
+        self._last_dts: Fraction | None = None
+
+    def observe(self, packet: Any) -> None:
+        if self.packets >= _MAX_VIDEO_AUDIT_PACKETS:
+            return
+        self.packets += 1
+        try:
+            tick = Fraction(packet.time_base)
+            if tick <= 0:
+                raise ValueError("invalid tick")
+        except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+            self.pts_missing += 1
+            self.dts_missing += 1
+            self.duration_invalid += 1
+            return
+        if packet.pts is None:
+            self.pts_missing += 1
+        else:
+            pts = packet.pts * tick
+            if self._pts and pts < self._pts[-1]:
+                # Demux order differs from display order for B-frames.
+                self.pts_backwards += 1
+            self._pts.append(pts)
+        if packet.dts is None:
+            self.dts_missing += 1
+        else:
+            dts = packet.dts * tick
+            if self._last_dts is not None:
+                delta = dts - self._last_dts
+                if delta <= 0:
+                    self.dts_nonincreasing += 1
+                else:
+                    self.dts_max_gap_ms = max(self.dts_max_gap_ms, _bounded_ms(delta))
+            self._last_dts = dts
+        if packet.duration is None or packet.duration <= 0:
+            self.duration_invalid += 1
+        else:
+            self.duration_max_ms = max(self.duration_max_ms, _bounded_ms(packet.duration * tick))
+
+    def report(self, status: str) -> None:
+        display_order = sorted(set(self._pts))
+        max_pts_gap_ms = max(
+            (_bounded_ms(b - a) for a, b in zip(display_order, display_order[1:])),
+            default=0,
+        )
+        _LOGGER.info(
+            "Comelit ring video source_timing status=%s packets=%d pts_missing=%d "
+            "dts_missing=%d pts_duplicate=%d pts_backwards=%d dts_nonincreasing=%d "
+            "pts_max_gap_ms=%d dts_max_gap_ms=%d duration_invalid=%d duration_max_ms=%d",
+            status, self.packets, self.pts_missing, self.dts_missing,
+            len(self._pts) - len(display_order), self.pts_backwards,
+            self.dts_nonincreasing, max_pts_gap_ms, self.dts_max_gap_ms,
+            self.duration_invalid, self.duration_max_ms,
+        )
+
+
 def _audit_source_video(av: Any, path: Path) -> None:
     """Decode the local source once; log only counts, never decoded imagery.
 
@@ -230,20 +367,34 @@ def _audit_source_video(av: Any, path: Path) -> None:
     corrupted H.264. No re-encoding or reconstruction of missing frames.
     """
     frames = corrupt = errors = 0
+    timing = _SourceVideoTiming()
+    status = "unavailable"
     try:
         with av.open(str(path), mode="r") as source:
+            if len(source.streams.video) != 1:
+                return
             video = source.streams.video[0]
+            if video.codec_context.name != "h264":
+                return
             if video.width * video.height > 1920 * 1080:
+                status = "skipped_resolution"
                 _LOGGER.info("Comelit ring video source_audit=skipped_resolution")
                 return
             video.codec_context.thread_count = 1
             with av.logging.Capture(local=True) as messages:
                 for packet in source.demux(video=0):
+                    if packet.size:
+                        if timing.packets >= _MAX_VIDEO_AUDIT_PACKETS:
+                            status = "bounded"
+                            _LOGGER.info("Comelit ring video source_audit=bounded frames=%d corrupt=%d", frames, corrupt)
+                            return
+                        timing.observe(packet)
                     try:
                         for frame in packet.decode():
                             frames += 1
                             corrupt += int(bool(frame.is_corrupt))
                             if frames > 1000:
+                                status = "bounded"
                                 _LOGGER.info("Comelit ring video source_audit=bounded frames=%d corrupt=%d", frames, corrupt)
                                 return
                     except Exception:
@@ -254,10 +405,17 @@ def _audit_source_video(av: Any, path: Path) -> None:
                                     if any(mark in str(message).lower() for mark in (
                                         "error while decoding", "corrupted macroblock",
                                         "out of range intra", "invalid nal", "concealing")))
+            status = "complete"
             _LOGGER.info("Comelit ring video source_audit=complete frames=%d corrupt=%d errors=%d decoder_warnings=%d",
                          frames, corrupt, errors, logged_errors)
     except Exception:
+        status = "unavailable"
         _LOGGER.info("Comelit ring video source_audit=unavailable frames=%d corrupt=%d errors=%d", frames, corrupt, errors)
+    finally:
+        try:
+            timing.report(status)
+        except Exception:
+            pass
 
 
 def _segment_fingerprint(av: Any, segment: Any) -> tuple[bytes, ...]:
@@ -311,10 +469,17 @@ def stage_ring_audio(path: Path, capture: RingAudioCapture) -> str | StagedRingA
     Run in an executor after the original HA recorder finished. No audio files
     are produced; a failed/ambiguous mux always leaves the original intact.
     """
-    if not capture.frames:
-        return "no_rx"
-    if not capture.anchors:
-        return "no_video_anchor"
+    if not capture.frames or not capture.anchors:
+        # Same completed, already-authorised source MP4, same bounded audit
+        # worker. No RX/anchor must still leave the original video untouched.
+        outcome = "no_rx" if not capture.frames else "no_video_anchor"
+        try:
+            if 0 < path.stat().st_size <= _MAX_VIDEO_BYTES:
+                import av
+                _audit_source_video(av, path)
+        except Exception:
+            pass
+        return outcome
     staged: Path | None = None
     keep_staged = False
     try:

@@ -19,6 +19,8 @@ class Owner:
     def __init__(self):
         self.audio_listeners = set()
         self.ready = True
+        self.answer_requested = False
+        self.call_phase = "ringing"
         self.listen_calls = 0
         self.stopping = False
 
@@ -303,3 +305,99 @@ def test_nonempty_source_packet_without_timestamp_fails_closed(tmp_path, monkeyp
     monkeypatch.setattr(av, "open", lambda *a, **k: Source())
     assert ring.stage_ring_audio(path, cap) == "video_invalid"
     assert path.read_bytes() == b"original retained"
+
+
+def test_recording_timing_is_observational_and_scoped_by_answer_request(caplog):
+    import logging
+    cap, owner, clock, current = new_capture()
+    assert cap.start()
+    pcm = bytes(320)
+    clock[0] = 100.02
+    cap.receive(pcm)
+    clock[0] = 100.06  # small missing-frame gap is still smoothed by legacy policy
+    cap.receive(pcm)
+    owner.answer_requested = True
+    # Until CONNECT/BOUND, owner.call_phase can still be ringing.
+    clock[0] = 100.08
+    cap.receive(pcm)
+    owner.call_phase = "in_call"
+    clock[0] = 100.10
+    cap.receive(pcm)
+    clock[0] = 100.30
+    cap.receive(pcm)
+    current[0] = False
+    clock[0] = 100.32
+    cap.receive(pcm)
+    current[0] = True
+    cap.close()
+    assert [round(t - 100, 2) for t, _ in cap.frames] == [0, .02, .04, .06, .28]
+    # No new frames or raw samples in diagnostic output; one row per phase.
+    with caplog.at_level(logging.INFO):
+        cap.report_observability()
+        cap.report_observability()
+    rows = [r.message for r in caplog.records if "capture_timing" in r.message]
+    assert len(rows) == 4
+    assert "phase=pre_request frames=2 first_ms=20 last_ms=60 max_gap_ms=40 reanchors=0" in rows[0]
+    assert "phase=pending frames=1 first_ms=80 last_ms=80 max_gap_ms=0 reanchors=0" in rows[1]
+    assert "phase=bound frames=2 first_ms=100 last_ms=300 max_gap_ms=200 reanchors=1" in rows[2]
+    assert "phase=unknown frames=0 first_ms=-1 last_ms=-1 max_gap_ms=0 reanchors=0" in rows[3]
+
+
+def test_empty_rx_summary_and_consent_revocation(caplog):
+    import logging
+    cap, owner, clock, _ = new_capture()
+    assert cap.start()
+    cap.close()
+    with caplog.at_level(logging.INFO):
+        cap.report_observability()
+    rows = [r.message for r in caplog.records if "capture_timing" in r.message]
+    assert len(rows) == 4 and all("frames=0 first_ms=-1" in row for row in rows)
+    caplog.clear()
+    cap, owner, clock, _ = new_capture()
+    assert cap.start()
+    clock[0] = 100.02
+    cap.receive(bytes(320))
+    cap.consent = lambda: False
+    cap.close()
+    with caplog.at_level(logging.INFO):
+        cap.report_observability()
+    assert cap.revoked and not cap.frames and not cap._arrivals
+    assert not any("capture_timing" in r.message for r in caplog.records)
+
+
+def test_source_timing_observes_display_and_decode_order_without_raw_values(caplog):
+    import logging
+    timing = ring._SourceVideoTiming()
+    tick = Fraction(1, 1000)
+    # PTS reordered by decode order, duplicate, large display gap and missing values.
+    for pts, dts, duration in [(0, 0, 40), (80, 40, 40), (40, 80, 40),
+                               (80, 80, 0), (200, 200, 40), (None, None, None)]:
+        timing.observe(SimpleNamespace(time_base=tick, pts=pts, dts=dts, duration=duration))
+    with caplog.at_level(logging.INFO):
+        timing.report("complete")
+    row = next(r.message for r in caplog.records if "source_timing" in r.message)
+    assert "packets=6 pts_missing=1 dts_missing=1 pts_duplicate=1 pts_backwards=1" in row
+    assert "dts_nonincreasing=1 pts_max_gap_ms=120 dts_max_gap_ms=120" in row
+    assert "duration_invalid=2 duration_max_ms=40" in row
+    for _ in range(ring._MAX_VIDEO_AUDIT_PACKETS):
+        timing.observe(SimpleNamespace(time_base=tick, pts=200, dts=200, duration=40))
+    assert timing.packets == ring._MAX_VIDEO_AUDIT_PACKETS
+    assert len(timing._pts) <= ring._MAX_VIDEO_AUDIT_PACKETS
+
+
+def test_audit_completed_video_even_with_no_rx_preserves_original(tmp_path, caplog):
+    import logging
+    av = pytest.importorskip("av")
+    path = tmp_path / "recording.mp4"
+    make_video(av, path)
+    original = path.read_bytes()
+    cap, _, _, _ = new_capture()
+    assert cap.start()
+    cap.close()
+    with caplog.at_level(logging.INFO):
+        assert ring.stage_ring_audio(path, cap) == "no_rx"
+    assert path.read_bytes() == original
+    assert not list(tmp_path.glob(".ring-audio-*"))
+    assert any("source_audit=complete" in r.message and "corrupt=0" in r.message
+               for r in caplog.records)
+    assert any("source_timing status=complete packets=" in r.message for r in caplog.records)

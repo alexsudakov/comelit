@@ -403,6 +403,11 @@ class HAStreamMediaProvider:
                     _LOGGER.warning("Comelit ring audio outcome=anchor_observation_failed")
                 finally:
                     capture.close()
+                try:
+                    capture.report_observability()
+                except Exception:
+                    # Optional statistics must never change recorder outcome.
+                    pass
             if watcher is not None:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
