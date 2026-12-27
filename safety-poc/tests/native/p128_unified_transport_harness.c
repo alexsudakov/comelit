@@ -1599,7 +1599,7 @@ main(int argc, char **argv)
             probe[8] = 0x80; probe[9] = 8; probe[19] = 1;
             const guint16 seqs[] = {65535, 0, 1, 1, 0, 3};
             const guint32 stamps[] = {0xffffffa0u, 0x40u, 0xe0u, 0xe0u, 0x40u, 0x221u};
-            for (guint i = 0; i < G_N_ELEMENTS(seqs); ++i) {
+            for (guint i = 0; i < sizeof(seqs) / sizeof(seqs[0]); ++i) {
                 if (i) time_us += i == 1 ? 1000 : 20000;
                 probe[10] = seqs[i] >> 8; probe[11] = seqs[i] & 255;
                 probe[12] = stamps[i] >> 24; probe[13] = (stamps[i] >> 16) & 255;

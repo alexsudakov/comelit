@@ -653,14 +653,17 @@ p139_tx_current(void)
 static void
 p139_observation_add(guint *counter, guint amount)
 {
-    *counter = MIN(1000000000u, *counter + MIN(amount, 1000000000u));
+    if (*counter >= 1000000000u) return;
+    guint room = 1000000000u - *counter;
+    *counter += amount > room ? room : amount;
 }
 
 static int
 p139_observation_offset(gint64 time)
 {
-    return !time || time < p139_rx.observation_start ? -1 :
-        (int)MIN(1000000000LL, (time - p139_rx.observation_start) / 1000);
+    if (!time || time < p139_rx.observation_start) return -1;
+    gint64 ms = (time - p139_rx.observation_start) / 1000;
+    return (int)(ms > 1000000000LL ? 1000000000LL : ms);
 }
 
 static P139RxObservation *
@@ -684,7 +687,7 @@ p139_observation_ingress(P139RxObservation *o, const guint8 *packet, gint64 now)
     if (!o->first_ingress) o->first_ingress = now;
     if (o->last_ingress && now >= o->last_ingress) {
         gint64 gap = now - o->last_ingress;
-        o->max_gap = MAX(o->max_gap, gap);
+        if (gap > o->max_gap) o->max_gap = gap;
         if (gap < P139_FRAME_US / 2) p139_observation_add(&o->burst, 1);
     }
     o->last_ingress = now;
@@ -715,11 +718,12 @@ p139_observation_report(gint64 now)
     if (!p139_rx.attached || !p139_rx.observation_start) return;
     p139_rx.observation_next_report = now + P139_REPORT_US;
     const char *phases[] = {"pre", "pending", "bound"};
-    for (guint i = 0; i < G_N_ELEMENTS(phases); ++i) {
+    for (guint i = 0; i < sizeof(phases) / sizeof(phases[0]); ++i) {
         const P139RxObservation *o = &p139_rx.observation[i];
         struct pollfd output = { .fd = STDOUT_FILENO, .events = POLLOUT };
         if (poll(&output, 1, 0) <= 0 || !(output.revents & POLLOUT)) return;
         char line[512];
+        gint64 gap_ms = o->max_gap / 1000;
         int n = snprintf(line, sizeof(line),
             "P139_AUDIO_RX_DIAG=a%llu %s %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %d %d %d %lld\n",
             (unsigned long long)p139_rx.generation, phases[i],
@@ -728,7 +732,7 @@ p139_observation_report(gint64 now)
             o->ipc_ok, o->seq_holes, o->ts_mismatch, o->burst,
             p139_observation_offset(o->first_ingress), p139_observation_offset(o->first_accept),
             p139_observation_offset(o->first_ipc),
-            (long long)MIN(1000000000LL, o->max_gap / 1000));
+            (long long)(gap_ms > 1000000000LL ? 1000000000LL : gap_ms));
         if (n > 0 && (size_t)n < sizeof(line)) (void)write(STDOUT_FILENO, line, (size_t)n);
     }
 }
