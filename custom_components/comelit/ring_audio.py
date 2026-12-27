@@ -418,6 +418,34 @@ def _audit_source_video(av: Any, path: Path) -> None:
             pass
 
 
+def _audit_source_packet_timing(av: Any, path: Path) -> None:
+    """Cheap demux-only fallback for completed clips without usable RX/anchor.
+
+    Never introduce a decoder pass in the former fast video-only path.
+    """
+    timing = _SourceVideoTiming()
+    status = "packet_only_unavailable"
+    try:
+        with av.open(str(path), mode="r") as source:
+            if len(source.streams.video) != 1 or source.streams.video[0].codec_context.name != "h264":
+                return
+            for packet in source.demux(video=0):
+                if not packet.size:
+                    continue
+                if timing.packets >= _MAX_VIDEO_AUDIT_PACKETS:
+                    status = "packet_only_bounded"
+                    return
+                timing.observe(packet)
+            status = "packet_only_complete"
+    except Exception:
+        pass
+    finally:
+        try:
+            timing.report(status)
+        except Exception:
+            pass
+
+
 def _segment_fingerprint(av: Any, segment: Any) -> tuple[bytes, ...]:
     if not segment.complete or segment.data_size_with_init > _MAX_VIDEO_BYTES:
         return ()
@@ -476,7 +504,7 @@ def stage_ring_audio(path: Path, capture: RingAudioCapture) -> str | StagedRingA
         try:
             if 0 < path.stat().st_size <= _MAX_VIDEO_BYTES:
                 import av
-                _audit_source_video(av, path)
+                _audit_source_packet_timing(av, path)
         except Exception:
             pass
         return outcome

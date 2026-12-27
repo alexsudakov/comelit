@@ -398,6 +398,5 @@ def test_audit_completed_video_even_with_no_rx_preserves_original(tmp_path, capl
         assert ring.stage_ring_audio(path, cap) == "no_rx"
     assert path.read_bytes() == original
     assert not list(tmp_path.glob(".ring-audio-*"))
-    assert any("source_audit=complete" in r.message and "corrupt=0" in r.message
-               for r in caplog.records)
-    assert any("source_timing status=complete packets=" in r.message for r in caplog.records)
+    assert not any("source_audit=" in r.message for r in caplog.records)
+    assert any("source_timing status=packet_only_complete packets=" in r.message for r in caplog.records)
