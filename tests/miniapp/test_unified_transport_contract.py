@@ -479,3 +479,74 @@ def test_new_preview_resets_progress_from_the_previous_session():
         assert transport.last_video_progress_monotonic is None
         assert not transport.video_forwarding
     asyncio.run(scenario())
+
+
+def test_unified_manager_uses_one_runtime_for_two_leases_and_never_pauses_listener():
+    async def scenario():
+        _, transport, runtime, old, calls = _fixture()
+        manager_module = _load_component_module(str(ROOT), "media_session")
+
+        class Listener:
+            attached_media_busy = False
+            preview_transport_ready = True
+            media_paused = False
+            async def async_pause_for_media(self):
+                raise AssertionError("unified preview must never pause the persistent listener")
+            async def async_resume_after_media(self):
+                raise AssertionError("unified preview must never resume another listener")
+            async def async_cancel_listener_recovery_for_media(self):
+                raise AssertionError("unified preview must not cancel listener recovery")
+
+        manager = manager_module.ComelitMediaSessionManager(
+            Listener(), transport, requires_listener_pause=False,
+        )
+        try:
+            a = await manager.async_acquire(panel="entrance", reason="camera")
+            b = await manager.async_acquire(panel="entrance", reason="recording")
+            assert a["active"] and b["active"] and b["listener_paused"] is False
+            assert b["leases"] == {"camera": 1, "recording": 1}
+            assert calls.count("preview") == 1
+            await manager.async_release(reason="camera")
+            assert manager.active and transport.preview_owner is old
+            assert calls.count("stop") == 0
+            status = await manager.async_release(reason="recording")
+            assert status["phase"] == manager_module.MEDIA_PHASE_INACTIVE
+            assert calls.count("stop") == 1
+            assert transport.preview_teardown_confirmed
+        finally:
+            await manager.async_shutdown()
+    asyncio.run(scenario())
+
+
+def test_unified_supervisor_dispatches_explicit_ambiguous_door_once():
+    async def scenario():
+        supervisor_module = _load_component_module(str(ROOT), "supervisor")
+        intent = object()
+        calls = []
+
+        async def unknown_result(door, *, event_id=None, preview_intent=None):
+            calls.append((door, event_id, preview_intent))
+            return {"state": "UNKNOWN_OUTCOME", "physical_effect_asserted": False,
+                    "automatic_retry_allowed": False}
+
+        runtime = SimpleNamespace(
+            running=True, listener_ready=True,
+            capture_entrance_door_intent=lambda: intent,
+            async_open_door=unknown_result,
+        )
+        supervisor = supervisor_module.ComelitRuntimeSupervisor(
+            SimpleNamespace(), runtime, entry=SimpleNamespace(),
+        )
+        supervisor._state = supervisor_module.LISTENER_STATE_READY
+        result = await supervisor.async_open_entrance_door(None, event_id="one-test")
+        assert result["state"] == "UNKNOWN_OUTCOME"
+        assert not result["physical_effect_asserted"] and not result["automatic_retry_allowed"]
+        assert calls == [(supervisor_module.DOOR_ENTRANCE, "one-test", intent)]
+        gate = await supervisor.async_open_gate_door(event_id="gate-test")
+        assert gate["state"] == "UNKNOWN_OUTCOME"
+        assert calls == [
+            (supervisor_module.DOOR_ENTRANCE, "one-test", intent),
+            (supervisor_module.DOOR_GATE, "gate-test", None),
+        ]
+
+    asyncio.run(scenario())
