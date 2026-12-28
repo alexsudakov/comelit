@@ -46,6 +46,7 @@ def _fixture():
     runtime.require_preview_admission = admission
     runtime.request_preview = request
     runtime.async_stop_preview = stop
+    runtime.preview_local_recovery_confirmed = lambda candidate: False
 
     def executor(fn, *args):
         # Deliberately never execute filesystem or device operations.
@@ -135,3 +136,219 @@ def test_rejected_unified_admission_does_not_start_media():
             assert runtime.preview_media_owner is None
             assert not transport.active
     asyncio.run(scenario())
+
+
+def test_runtime_less_production_transport_fails_closed():
+    async def scenario():
+        media, transport, _, _, _ = _fixture()
+        try:
+            media.ComelitEntranceMediaTransport(
+                transport._hass, None, entry=None, device_uuid="",
+                vip_token="", oauth=None, runtime=None,
+            )
+        except TypeError as err:
+            assert "persistent runtime" in str(err)
+        else:
+            raise AssertionError("standalone production transport must not be constructible")
+    asyncio.run(scenario())
+
+
+def test_unconfirmed_unified_stop_preserves_owner_and_blocks_next_start():
+    async def scenario():
+        media, transport, runtime, owner, calls = _fixture()
+        await transport.async_start("entrance")
+        attempts = 0
+
+        async def unconfirmed(which):
+            nonlocal attempts
+            assert which is owner
+            attempts += 1
+            owner.ready = False
+            return False
+
+        runtime.async_stop_preview = unconfirmed
+        try:
+            await transport.async_stop()
+        except media.ComelitMediaTransportError:
+            pass
+        else:
+            raise AssertionError("unconfirmed stop must fail closed")
+        assert transport.preview_owner is owner
+        assert not transport.preview_teardown_confirmed
+        try:
+            await transport.async_start("entrance")
+        except media.ComelitMediaTransportError:
+            pass
+        else:
+            raise AssertionError("unreleased reservation cannot admit another preview")
+        assert calls.count("preview") == 1
+        assert attempts == 1
+    asyncio.run(scenario())
+
+
+def test_failed_dispatch_without_new_reservation_does_not_claim_old_owner():
+    async def scenario():
+        media, transport, runtime, old, _ = _fixture()
+        runtime.preview_media_owner = old
+
+        def rejected(callback, *, expected_process):
+            raise OSError("no new reservation")
+
+        runtime.request_preview = rejected
+        try:
+            await transport.async_start("entrance")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("dispatch failure must propagate")
+        assert runtime.preview_media_owner is old
+        assert transport.preview_owner is None
+        await transport.async_stop()
+        assert runtime.preview_media_owner is old
+        assert not transport.preview_teardown_confirmed
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_preview_sdp_write_remains_tracked_until_cleanup():
+    async def scenario():
+        media, transport, runtime, owner, calls = _fixture()
+        write = asyncio.get_running_loop().create_future()
+        cleaned = []
+        original = transport._hass.async_add_executor_job
+
+        def executor(fn, *args):
+            if fn is media._write_preview_sdp:
+                cleaned.append("write")
+                return write
+            assert fn is media._remove_local_sdp
+            cleaned.append("remove")
+            return original(fn, *args)
+
+        transport._hass.async_add_executor_job = executor
+        start = asyncio.create_task(transport.async_start("entrance"))
+        await asyncio.sleep(0)
+        assert transport._preview_sdp_write is write
+        start.cancel()
+        try:
+            await start
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("cancelled start must propagate")
+        assert not write.cancelled() and transport._preview_sdp_write is write
+        assert "preview" not in calls
+        stop = asyncio.create_task(transport.async_stop())
+        await asyncio.sleep(0)
+        assert not stop.done() and cleaned == ["write"]
+        write.set_result(None)
+        await stop
+        assert cleaned == ["write", "remove"]
+        assert transport._preview_sdp_write is None
+        assert transport._preview_sdp_cleanup is None
+        assert not transport.preview_teardown_confirmed
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_preview_sdp_cleanup_reuses_exact_pending_job():
+    async def scenario():
+        media, transport, runtime, owner, _ = _fixture()
+        await transport.async_start("entrance")
+        cleanup = asyncio.get_running_loop().create_future()
+        original = transport._hass.async_add_executor_job
+        removals = []
+
+        def executor(fn, *args):
+            if fn is media._remove_local_sdp:
+                removals.append(fn)
+                return cleanup
+            return original(fn, *args)
+
+        transport._hass.async_add_executor_job = executor
+        stop = asyncio.create_task(transport.async_stop())
+        await asyncio.sleep(0)
+        assert transport._preview_sdp_cleanup is cleanup
+        stop.cancel()
+        try:
+            await stop
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("cancelled cleanup must propagate")
+        assert not cleanup.cancelled()
+        assert transport.preview_owner is owner
+        assert not transport.preview_teardown_confirmed
+        retry = asyncio.create_task(transport.async_stop())
+        await asyncio.sleep(0)
+        assert len(removals) == 1
+        cleanup.set_result(None)
+        await retry
+        assert len(removals) == 1
+        assert transport.preview_teardown_confirmed
+
+    asyncio.run(scenario())
+
+
+def test_ring_observation_is_scoped_to_the_current_preview_reservation():
+    async def scenario():
+        media, transport, runtime, old, calls = _fixture()
+        old.call_handoff = True
+        await transport.async_start("entrance")
+        assert transport.ring_observed
+        await transport.async_stop()
+        assert not transport.ring_observed
+        # Late evidence on a released reservation cannot attribute a new preview.
+        old.call_handoff = True
+        assert not transport.ring_observed
+
+    asyncio.run(scenario())
+
+
+def test_sdp_readiness_requires_owner_and_running_recovery_shim(tmp_path):
+    async def scenario():
+        media, transport, runtime, owner, _ = _fixture()
+        path = tmp_path / "synthetic.sdp"
+        path.write_text("synthetic loopback-only SDP")
+        owner.ready = False
+        owner.opened.clear()
+        shim = SimpleNamespace(running=True)
+
+        async def start_shim():
+            transport._video_recovery_shim = shim
+
+        transport._async_start_video_recovery_shim = start_shim
+        with patch.object(media, "_MEDIA_LOCAL_SDP_FILE", path):
+            task = asyncio.create_task(transport.async_start("entrance"))
+            # The file exists before the native reservation confirms readiness.
+            for _ in range(10):
+                await asyncio.sleep(0)
+                if runtime.preview_media_owner is owner:
+                    break
+            assert runtime.preview_media_owner is owner and not task.done()
+            assert not transport.local_sdp_ready
+            owner.ready = True
+            owner.opened.set()
+            await task
+            assert transport.local_sdp_ready
+            shim.running = False
+            assert not transport.local_sdp_ready
+    asyncio.run(scenario())
+
+
+def test_preview_sdp_contains_only_local_receive_ports_and_codecs(monkeypatch):
+    media = _load_component_module(str(ROOT), "media_transport")
+    packets = []
+    monkeypatch.setattr(media, "_MEDIA_RUN_DIR", Path("/unused"))
+    monkeypatch.setattr(media.Path, "mkdir", lambda *_a, **_kw: None)
+    monkeypatch.setattr(media, "_atomic_write", lambda path, data: packets.append(data))
+    media._write_preview_sdp()
+    assert len(packets) == 1
+    sdp = packets[0].decode("ascii")
+    assert sdp.count("c=IN IP4 127.0.0.1") == 1
+    assert "m=video 18299 RTP/AVP 99\r\n" in sdp
+    assert "m=audio 18108 RTP/AVP 8\r\n" in sdp
+    assert "a=fmtp:99 packetization-mode=1\r\n" in sdp
+    assert "a=rtpmap:8 PCMA/8000/1\r\n" in sdp
+    assert sdp.count("a=recvonly") == 2
+    assert "a=ssrc" not in sdp

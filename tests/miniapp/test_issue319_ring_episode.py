@@ -919,9 +919,9 @@ def test_wiring_call_sites_are_present_and_lifecycle_never_consults_ledger() -> 
     transport = (ROOT / "custom_components/comelit/media_transport.py").read_text(encoding="utf-8")
     shadow = (ROOT / "custom_components/comelit/ring_shadow.py").read_text(encoding="utf-8")
 
-    # Real production entrypoints that must feed the ledger.
-    assert "self._capture_native_failure(process.returncode)" in transport
-    assert "hook.note_native_exit(returncode)" in transport
+    # Production preview no longer owns the historical ledger.
+    assert "RingEpisodeLedger" not in transport
+    assert "attach_ring_episode" not in transport
     assert 'note_stop_reason("shutdown")' in session
     assert "note_teardown(True)" in session
     assert "note_listener_resume(True)" in session

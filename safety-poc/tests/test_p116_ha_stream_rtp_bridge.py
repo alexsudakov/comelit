@@ -47,7 +47,7 @@ class P116HaStreamRtpBridgeTests(unittest.TestCase):
     def test_t1_sdp_declares_non_interleaved_h264_packetization(self) -> None:
         self.assertIn("a=fmtp:99 packetization-mode=1", self.transport)
         self.assertEqual(self.transport.count("a=fmtp:99"), 1)
-        self.assertIn("_LOCAL_RTP_SDP.encode(\"ascii\")", self.transport)
+        self.assertIn("sdp.encode(\"ascii\")", self.transport)
         self.assertIn('"""v=0\\r', self.transport)
 
     def test_t2_helper_rtp_contract_matches_sdp_ports_payload_types_and_forms(self) -> None:
@@ -91,20 +91,17 @@ class P116HaStreamRtpBridgeTests(unittest.TestCase):
         )
 
     def test_t5_sdp_publication_is_fail_closed_until_ready(self) -> None:
-        self.assertIn("def _write_local_sdp() -> None:", self.transport)
+        self.assertIn("def _write_preview_sdp() -> None:", self.transport)
         self.assertIn("_atomic_write(_MEDIA_LOCAL_SDP_FILE", self.transport)
         self.assertIn("def _remove_local_sdp() -> None:", self.transport)
-        self.assertIn("await self._hass.async_add_executor_job(_remove_local_sdp)", self.transport)
+        self.assertIn("async_add_executor_job(_remove_local_sdp)", self.transport)
         self.assertIn("def local_sdp_ready(self) -> bool:", self.transport)
         self.assertIn("shim.running", self.transport)
         self.assertIn("_MEDIA_LOCAL_SDP_FILE.is_file()", self.transport)
-        run_cycle = self.transport.split("async def _async_run_cycle", 1)[1].split(
-            "async def _async_read_output", 1
-        )[0]
-        self.assertLess(
-            run_cycle.index("active_wait = asyncio.create_task(self._media_active.wait())"),
-            run_cycle.index("await self._hass.async_add_executor_job(_write_local_sdp)"),
-        )
+        preview = self.transport.split("async def _async_start_preview", 1)[1]
+        self.assertLess(preview.index("await asyncio.shield(write)"),
+                        preview.index("self._runtime.request_preview("))
+        self.assertIn("await asyncio.wait_for(owner.opened.wait()", preview)
         self.assertIn("lambda: transport.local_sdp_ready", self.camera)
         self.assertIn("if not ready:\n            return None", self.camera)
 

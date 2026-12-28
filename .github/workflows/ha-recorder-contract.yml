@@ -4,6 +4,11 @@ on:
     paths:
       - "custom_components/comelit/ring_media.py"
       - "custom_components/comelit/ring_audio.py"
+      - "custom_components/comelit/runtime.py"
+      - "custom_components/comelit/attached_media.py"
+      - "custom_components/comelit/media_transport.py"
+      - "custom_components/comelit/media_session.py"
+      - "custom_components/comelit/supervisor.py"
       - "tests/miniapp/tools/ha_recorder_contract.py"
       - ".github/workflows/ha-recorder-contract.yml"
 permissions:

@@ -167,16 +167,9 @@ class P122OnDemandMediaDoorTests(unittest.TestCase):
 
     def test_ha_dispatch_uses_active_media_owner_for_entrance_only(self) -> None:
         self.assertIn("async def async_open_door(", self.transport)
-        self.assertIn("os.kill(process.pid, signal.SIGUSR1)", self.transport)
-        self.assertIn('"path": "ON_DEMAND_MEDIA_SINGLE"', self.transport)
-        self.assertIn('"one_shot_sequence_sent": one_shot_sent', self.transport)
-        self.assertIn('"automatic_retry_allowed": False', self.transport)
-        self.assertIn('"physical_effect_asserted": False', self.transport)
-
-        self.assertIn("media_transport.active", self.button)
+        self.assertIn('return await self._runtime.async_open_door("entrance"', self.transport)
+        self.assertNotIn("os.kill(", self.transport)
         self.assertIn("async_open_entrance_door", self.button)
-        self.assertIn('"ON_DEMAND_MEDIA_SINGLE"', self.button)
-
         self.assertIn("door == DOOR_ENTRANCE", self.init_py)
         self.assertIn("await supervisor.async_open_entrance_door(", self.init_py)
 

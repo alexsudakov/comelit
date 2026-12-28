@@ -216,8 +216,8 @@ class P116R18HlsRuntimeDiagnosticsTests(unittest.TestCase):
         # invariant is that HLS diagnostics do not create another media
         # bootstrap/process and do not own listener lifecycle.
         transport = TRANSPORT.read_text(encoding="utf-8")
-        self.assertEqual(transport.count("async_negotiate_p2p("), 1)
-        self.assertEqual(transport.count("asyncio.create_subprocess_exec("), 1)
+        self.assertEqual(transport.count("async_negotiate_p2p("), 0)
+        self.assertEqual(transport.count("asyncio.create_subprocess_exec("), 0)
         self.assertNotIn("async_pause_for_media", transport)
         self.assertNotIn("async_resume_after_media", transport)
         self.assertEqual(_sha256(NATIVE_BINARY), EXPECTED_NATIVE_SHA256)

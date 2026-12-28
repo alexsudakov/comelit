@@ -23,7 +23,6 @@ class RuntimeReliabilityHardeningTests(unittest.TestCase):
     def test_native_children_use_allowlisted_environment(self) -> None:
         for rel in (
             "custom_components/comelit/runtime.py",
-            "custom_components/comelit/media_transport.py",
         ):
             text = read(rel)
             self.assertIn("def _native_child_env()", text)

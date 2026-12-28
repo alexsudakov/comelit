@@ -55,12 +55,10 @@ class P116R24RecoveryShimStaticLifecycleTests(unittest.TestCase):
         cls.transport = TRANSPORT.read_text(encoding="utf-8")
 
     def test_shim_binds_before_native_helper_launch(self) -> None:
-        cycle = self.transport.split("async def _async_run_cycle", 1)[1].split(
-            "async def _async_read_output", 1
-        )[0]
+        preview = self.transport.split("async def _async_start_preview", 1)[1]
         self.assertLess(
-            cycle.index("await self._async_start_video_recovery_shim()"),
-            cycle.index("process = await asyncio.create_subprocess_exec("),
+            preview.index("await self._async_start_video_recovery_shim()"),
+            preview.index("self._runtime.request_preview("),
         )
 
     def test_local_sdp_video_points_to_ha_facing_port(self) -> None:
@@ -79,7 +77,7 @@ class P116R24RecoveryShimStaticLifecycleTests(unittest.TestCase):
         self.assertGreaterEqual(
             self.transport.count("await self._async_stop_video_recovery_shim()"), 2
         )
-        self.assertIn("finally:\n            self._media_active.clear()", self.transport)
+        self.assertIn("finally:\n            self._cancel_status_notify()", self.transport)
 
     def test_local_sdp_ready_requires_running_shim(self) -> None:
         ready = self.transport.split("def local_sdp_ready", 1)[1].split(
@@ -102,8 +100,8 @@ class P116R24RecoveryShimStaticLifecycleTests(unittest.TestCase):
         self.assertIn("await self._transport.async_start(panel)", session)
 
     def test_no_second_upstream_session_is_introduced(self) -> None:
-        self.assertEqual(self.transport.count("async_negotiate_p2p("), 1)
-        self.assertEqual(self.transport.count("create_subprocess_exec("), 1)
+        self.assertEqual(self.transport.count("async_negotiate_p2p("), 0)
+        self.assertEqual(self.transport.count("create_subprocess_exec("), 0)
 
 
 class P116R24RecoveryShimLoopbackTests(unittest.IsolatedAsyncioTestCase):

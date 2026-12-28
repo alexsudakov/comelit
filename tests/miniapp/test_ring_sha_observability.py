@@ -165,24 +165,6 @@ def test_a1_runtime_target_sha_is_scalar_observable_but_not_collected(caplog):
     assert HEX64 not in repr(instance._native_marker_tail)
 
 
-def test_a2_media_target_sha_is_scalar_observable_but_not_collected(caplog):
-    instance = _media_instance()
-
-    with caplog.at_level(logging.INFO, logger=media_transport.__name__):
-        instance._remember_native_marker(f"V4_RING_RETRANSMIT_SHA256={HEX64.upper()}")
-
-    assert _ring_fingerprint_messages(caplog) == [
-        "Comelit ring fingerprint marker; "
-        f"V4_RING_RETRANSMIT_SHA256={HEX64.upper()}"
-    ]
-    assert instance._native_marker_tail == [
-        "V4_RING_RETRANSMIT_SHA256=<redacted>"
-    ]
-    assert instance._native_protocol_markers == [
-        "V4_RING_RETRANSMIT_SHA256=<redacted>"
-    ]
-    assert HEX64.upper() not in repr(instance._native_marker_tail)
-    assert HEX64.upper() not in repr(instance._native_protocol_markers)
 
 
 def test_a3_target_sha63_is_redacted_without_scalar_log(caplog):
@@ -190,7 +172,6 @@ def test_a3_target_sha63_is_redacted_without_scalar_log(caplog):
 
     with caplog.at_level(logging.INFO):
         assert _remember_runtime(line) == ["V4_RING_FRAME_SHA256=<redacted>"]
-        assert _remember_media(line) == ["V4_RING_FRAME_SHA256=<redacted>"]
 
     assert _ring_fingerprint_messages(caplog) == []
 
@@ -200,7 +181,6 @@ def test_a4_target_sha65_is_redacted_without_scalar_log(caplog):
 
     with caplog.at_level(logging.INFO):
         assert _remember_runtime(line) == ["V4_RING_FRAME_SHA256=<redacted>"]
-        assert _remember_media(line) == ["V4_RING_FRAME_SHA256=<redacted>"]
 
     assert _ring_fingerprint_messages(caplog) == []
 
@@ -210,9 +190,6 @@ def test_a5_target_non_hex_sha64_is_redacted_without_scalar_log(caplog):
 
     with caplog.at_level(logging.INFO):
         assert _remember_runtime(line) == [
-            "V4_RING_RETRANSMIT_SHA256=<redacted>"
-        ]
-        assert _remember_media(line) == [
             "V4_RING_RETRANSMIT_SHA256=<redacted>"
         ]
 
@@ -231,7 +208,6 @@ def test_a6_non_target_hex64_keys_are_redacted_without_scalar_log(caplog):
             key = line.split("=", 1)[0]
             expected = [] if key in {"UNKNOWN_KEY", "TOKEN"} else [f"{key}=<redacted>"]
             assert _remember_runtime(line) == expected
-            assert _remember_media(line) == expected
 
     assert _ring_fingerprint_messages(caplog) == []
 
@@ -250,35 +226,10 @@ def test_a7_existing_bool_int_and_enum_safe_values_still_pass():
     ]
 
 
-def test_a8_runtime_and_media_transport_sha_observability_parity(caplog):
-    lines = [
-        f"V4_RING_FRAME_SHA256={HEX64}",
-        f"V4_RING_RETRANSMIT_SHA256={HEX64.upper()}",
-        f"V4_RING_FRAME_SHA256={HEX64[:-1]}",
-        f"V4_RING_FRAME_SHA256={HEX64}0",
-        f"V4_RING_RETRANSMIT_SHA256={'g' * 64}",
-        f"UNKNOWN_KEY={HEX64}",
-        f"TOKEN={HEX64}",
-        f"V4_RING_DOOR={HEX64}",
-    ]
-
-    with caplog.at_level(logging.INFO):
-        for line in lines:
-            assert _remember_runtime(line) == _remember_media(line)
-
-    assert _ring_fingerprint_messages(caplog) == [
-        f"Comelit ring fingerprint marker; V4_RING_FRAME_SHA256={HEX64}",
-        f"Comelit ring fingerprint marker; V4_RING_FRAME_SHA256={HEX64}",
-        "Comelit ring fingerprint marker; "
-        f"V4_RING_RETRANSMIT_SHA256={HEX64.upper()}",
-        "Comelit ring fingerprint marker; "
-        f"V4_RING_RETRANSMIT_SHA256={HEX64.upper()}",
-    ]
 
 
 def test_a9_sha_marker_retention_shape_and_return_values_are_unchanged():
     runtime_instance = _runtime_instance()
-    media_instance = _media_instance()
 
     assert (
         runtime_instance._remember_native_marker(f"V4_RING_FRAME_SHA256={HEX64}")
@@ -289,16 +240,6 @@ def test_a9_sha_marker_retention_shape_and_return_values_are_unchanged():
     ]
     assert runtime_instance._last_attached_stop_failure_stage is None
 
-    assert (
-        media_instance._remember_native_marker(f"V4_RING_FRAME_SHA256={HEX64}")
-        is None
-    )
-    assert media_instance._native_marker_tail == ["V4_RING_FRAME_SHA256=<redacted>"]
-    assert media_instance._native_protocol_markers == [
-        "V4_RING_FRAME_SHA256=<redacted>"
-    ]
-    assert media_instance._native_protocol_markers_seen_total == 1
-    assert media_instance._native_protocol_markers_evicted == 0
 
 
 def test_b1_runtime_logs_frame_sha_fingerprint_scalar_only(caplog):
@@ -367,18 +308,6 @@ def test_b4_runtime_does_not_log_non_target_keys_with_hex64(caplog):
     assert instance._native_marker_tail == ["V4_RING_DOOR=<redacted>"]
 
 
-def test_b5_media_transport_classifier_logs_and_returns_redacted_marker(caplog):
-    instance = _media_instance()
-
-    with caplog.at_level(logging.INFO, logger=media_transport.__name__):
-        safe_marker = instance._safe_native_marker(
-            f"V4_RING_FRAME_SHA256={HEX64}"
-        )
-
-    assert _ring_fingerprint_messages(caplog) == [
-        f"Comelit ring fingerprint marker; V4_RING_FRAME_SHA256={HEX64}"
-    ]
-    assert safe_marker == ("V4_RING_FRAME_SHA256", "V4_RING_FRAME_SHA256=<redacted>")
 
 
 def test_b6_runtime_fingerprint_log_has_no_tail_or_collection_dump(caplog):
@@ -400,27 +329,6 @@ def test_b6_runtime_fingerprint_log_has_no_tail_or_collection_dump(caplog):
     assert "V4_RING_DOOR" not in log_line
 
 
-def test_b7_media_collections_and_summary_logs_do_not_contain_target_sha(caplog):
-    instance = _media_instance()
-
-    with caplog.at_level(logging.INFO, logger=media_transport.__name__):
-        instance._remember_native_marker(f"V4_RING_FRAME_SHA256={HEX64}")
-        instance._emit_native_success_summary()
-
-    assert instance._native_marker_tail == ["V4_RING_FRAME_SHA256=<redacted>"]
-    assert instance._native_protocol_markers == ["V4_RING_FRAME_SHA256=<redacted>"]
-    assert HEX64 not in repr(instance._native_marker_tail)
-    assert HEX64 not in repr(instance._native_protocol_markers)
-
-    summary_messages = [
-        record.message
-        for record in caplog.records
-        if "safe_native_markers=" in record.message
-        or "protocol_native_markers=" in record.message
-    ]
-    assert summary_messages
-    assert all(HEX64 not in message for message in summary_messages)
-    assert all("<redacted>" in message for message in summary_messages)
 
 
 def test_b8_runtime_tail_after_target_marker_does_not_contain_sha_value():
@@ -442,22 +350,15 @@ def test_c1_ring_probe_values_are_not_retained_in_runtime_or_media_tail(caplog):
         f"V4_RING_PARSE_STATUS={hex_value}",
     ]
     runtime_instance = _runtime_instance()
-    media_instance = _media_instance()
 
     with caplog.at_level(logging.INFO):
         for line in lines:
             runtime_instance._remember_native_marker(line)
-            media_instance._remember_native_marker(line)
-        media_instance._emit_native_success_summary()
 
     assert runtime_instance._native_marker_tail == []
-    assert media_instance._native_marker_tail == []
-    assert media_instance._native_protocol_markers == []
     rendered = "\n".join(
         [
             repr(runtime_instance._native_marker_tail),
-            repr(media_instance._native_marker_tail),
-            repr(media_instance._native_protocol_markers),
             *(record.message for record in caplog.records),
         ]
     )
@@ -484,21 +385,10 @@ def test_c2_ring_probe_markers_do_not_displace_failure_tail_entries():
                     instance._remember_native_marker(line)
         return list(instance._native_marker_tail)
 
-    def media_tail(include_probes: bool) -> list[str]:
-        instance = _media_instance()
-        for index in range(media_transport._MEDIA_NATIVE_MARKER_TAIL_LIMIT + 5):
-            instance._remember_native_marker(f"P116_NATIVE_FAILURE_CODE={index}")
-            if include_probes:
-                for line in probe_lines:
-                    instance._remember_native_marker(line)
-        return list(instance._native_marker_tail)
-
     runtime_with_probes = runtime_tail(include_probes=True)
-    media_with_probes = media_tail(include_probes=True)
 
     assert runtime_with_probes == runtime_tail(include_probes=False)
-    assert media_with_probes == media_tail(include_probes=False)
     assert all("V4_RING_PHASE" not in marker for marker in runtime_with_probes)
-    assert all("V4_RING_PEER_CONNECTION" not in marker for marker in media_with_probes)
+    assert all("V4_RING_PEER_CONNECTION" not in marker for marker in runtime_with_probes)
     assert all("V4_RING_BODY_32_35" not in marker for marker in runtime_with_probes)
-    assert all("V4_RING_PARSE_STATUS" not in marker for marker in media_with_probes)
+    assert all("V4_RING_PARSE_STATUS" not in marker for marker in runtime_with_probes)

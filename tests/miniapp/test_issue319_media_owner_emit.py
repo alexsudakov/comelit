@@ -300,15 +300,6 @@ def test_native_auto_due_defers_only_for_current_attached_viewers_and_warm_lease
     asyncio.run(scenario())
 
 
-def test_legacy_media_reader_keeps_diagnostics_during_teardown():
-    transport = _load_component_module(str(ROOT), "media_transport")
-    instance, events, _, _ = _media_instance(transport, shadow_enabled=False)
-    instance._stopping = True
-    instance._session_started_at = 0.0
-    asyncio.run(instance._async_read_output(_FakeProcess(_lines("03_media_owner_ring.golden.txt"))))
-    assert instance.ring_observed
-    assert instance._media_active.is_set()
-    assert events == []
 
 
 def test_production_preview_uses_the_listener_ring_reader():
@@ -323,15 +314,6 @@ def test_production_preview_uses_the_listener_ring_reader():
     assert "media_manager.active" not in source
 
 
-def test_ring_observed_is_scoped_to_the_current_session():
-    transport = _load_component_module(str(ROOT), "media_transport")
-    instance = object.__new__(transport.ComelitEntranceMediaTransport)
-    instance._ring_observed = True
-    instance._ring_observed_at = time.monotonic() - 5
-    instance._session_started_at = time.monotonic() - 1
-    assert instance.ring_observed is False
-    instance._ring_observed_at = time.monotonic()
-    assert instance.ring_observed is True
 
 
 def test_preview_release_diagnostics_log_only_current_owner(caplog):

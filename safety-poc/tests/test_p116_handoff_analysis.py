@@ -33,7 +33,7 @@ class P116HandoffAnalysisTests(unittest.TestCase):
             'a=recvonly\\r',
             'm=audio {MEDIA_AUDIO_RTP_PORT} RTP/AVP 8\\r',
             'a=rtpmap:8 PCMA/8000/1\\r',
-            '_LOCAL_RTP_SDP.encode("ascii")',
+            'sdp.encode("ascii")',
         ):
             self.assertIn(expected, self.transport)
         self.assertNotIn("a=ssrc:", self.transport)

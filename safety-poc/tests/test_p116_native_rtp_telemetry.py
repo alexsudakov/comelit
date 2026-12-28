@@ -158,18 +158,6 @@ class P116NativeRtpTelemetryTests(unittest.TestCase):
         ):
             self.assertIn(invariant, self.candidate)
 
-    def test_python_accepts_bounded_p116_markers_without_driving_media_state(self) -> None:
-        prefixes = _literal_tuple(self.transport, "_MEDIA_NATIVE_MARKER_PREFIXES")
-        self.assertIn("P116_", prefixes)
-        safe_value = _regex_literal(self.transport, "_MEDIA_NATIVE_MARKER_SAFE_VALUE_RE")
-        for value in ("0", "18446744073709551615", "8,99", "NONE"):
-            self.assertRegex(value, safe_value)
-        for value in ("deadbeef" * 8, "Z0LA,abcd", "1 secret", "1/2"):
-            self.assertNotRegex(value, safe_value)
-        reader = self.transport.split("async def _async_read_output", 1)[1]
-        self.assertIn('line == "P80_MEDIA_ACTIVE=true"', reader)
-        self.assertNotIn('line == "P116_', reader)
-        self.assertNotIn('line.startswith(("P116_', reader)
 
     def test_native_binary_and_sha_pin_match_installed_artifact(self) -> None:
         self.assertIn(EXPECTED_SHA256, self.transport)

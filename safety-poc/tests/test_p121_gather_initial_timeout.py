@@ -300,9 +300,6 @@ class P121InstrumentationTests(unittest.TestCase):
         cls.timeline = (COMPONENT / "latency_timeline.py").read_text(encoding="utf-8")
         cls.transport = (COMPONENT / "media_transport.py").read_text(encoding="utf-8")
 
-    def test_transport_parses_both_new_markers(self) -> None:
-        self.assertIn("GATHER_INITIAL_TIMEOUT_SET_MS", self.transport)
-        self.assertIn("GATHER_INITIAL_TIMEOUT_RESTORED_MS", self.transport)
 
     def test_timeline_exposes_the_three_new_fields(self) -> None:
         for field in (

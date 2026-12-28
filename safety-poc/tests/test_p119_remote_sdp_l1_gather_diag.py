@@ -54,7 +54,10 @@ from entrance_p119_remote_sdp_l1_gather_diag_transform import (  # noqa: E402
 import entrance_p116_r57_native_failure_attribution_transform as r57_transform  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_mvp1_local_sdp_readiness_corrective as transport_fixture  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests" / "miniapp" / "tools"))
+from optionf_pr1a_replay import _load_component_module  # noqa: E402
+
+_transport_module = _load_component_module(str(ROOT), "media_transport")
 
 
 def _load(name: str, path: Path):
@@ -393,43 +396,6 @@ class P119NativeTimelineFieldTests(unittest.TestCase):
         self.assertLessEqual(abs((g0_g1 + g1_g2) - g0_g2), 2)
 
 
-class P119MediaTransportParsingTests(unittest.IsolatedAsyncioTestCase):
-    """PART 5: media_transport.py parses the new stage markers, verbatim,
-    into the timeline via mark_native() -- never as observation boundaries."""
-
-    async def asyncSetUp(self) -> None:
-        self.media_transport = transport_fixture.media_transport
-        self.transport = object.__new__(self.media_transport.ComelitEntranceMediaTransport)
-        self.timeline = latency_timeline.CameraRequestLatencyTimeline()
-        self.transport._latency_timeline = self.timeline
-
-    async def test_each_new_marker_line_is_parsed_into_the_native_dict(self) -> None:
-        cases = (
-            ("G0_NATIVE_PROCESS_START_MONOTONIC_MS=1234", "G0_NATIVE_PROCESS_START_MONOTONIC_MS", 1234),
-            ("G3_HOST_CANDIDATE_COUNT=3", "G3_HOST_CANDIDATE_COUNT", 3),
-            ("RSP_LOADED_MONOTONIC_MS=9999", "RSP_LOADED_MONOTONIC_MS", 9999),
-        )
-        for line, key, value in cases:
-            with self.subTest(line=line):
-                timeline = latency_timeline.CameraRequestLatencyTimeline()
-                self.transport._latency_timeline = timeline
-                self.transport._observe_native_stage_marker(line)
-                self.assertEqual(timeline._native.get(key), value)
-
-    async def test_new_stage_markers_never_touch_observation_boundaries(self) -> None:
-        self.transport._observe_native_stage_marker("G2_GATHER_CALL_MONOTONIC_MS=42")
-        self.assertEqual(
-            [key for key in latency_timeline._BOUNDARY_KEYS if self.timeline.has(key)],
-            [],
-        )
-
-    async def test_unrelated_line_is_a_no_op(self) -> None:
-        self.transport._observe_native_stage_marker("ICE_GATHER=PASS")
-        self.assertEqual(self.timeline._native, {})
-
-    async def test_no_op_when_timeline_is_unset(self) -> None:
-        self.transport._latency_timeline = None
-        self.transport._observe_native_stage_marker("G0_NATIVE_PROCESS_START_MONOTONIC_MS=1")
         # No exception, and nothing to observe -- covered by not raising.
 
 
@@ -451,7 +417,7 @@ class P119IsolationTests(unittest.TestCase):
         self.assertEqual(latency_timeline.MAX_BOUNDARIES, 23)
 
     def test_existing_native_marker_map_unchanged(self) -> None:
-        media_transport = transport_fixture.media_transport
+        media_transport = _transport_module
         self.assertEqual(len(media_transport._NATIVE_MARKER_LATENCY_BOUNDARIES), 11)
         for line in media_transport._NATIVE_MARKER_LATENCY_BOUNDARIES:
             with self.subTest(line=line):

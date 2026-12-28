@@ -60,7 +60,10 @@ latency_timeline = _load("comelit_latency_timeline", COMPONENT / "latency_timeli
 h264_recovery = _load("comelit_h264_recovery_p117", COMPONENT / "h264_recovery.py")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_mvp1_local_sdp_readiness_corrective as transport_fixture  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests" / "miniapp" / "tools"))
+from optionf_pr1a_replay import _load_component_module  # noqa: E402
+
+_transport_module = _load_component_module(str(ROOT), "media_transport")
 
 sys.path.insert(0, str(MEDIA_DIR))
 from entrance_p116_r65_production_media_refresh_transform import (  # noqa: E402
@@ -414,7 +417,7 @@ class MediaTransportLatencyMarkerObservationTests(unittest.IsolatedAsyncioTestCa
     """Exercise ``_observe_latency_marker`` without any HA/aiohttp stack."""
 
     async def asyncSetUp(self) -> None:
-        self.media_transport = transport_fixture.media_transport
+        self.media_transport = _transport_module
         self.transport = object.__new__(self.media_transport.ComelitEntranceMediaTransport)
         self.transport._progress = self.media_transport.MediaProgressDiagnostics()
         self.timeline = latency_timeline.CameraRequestLatencyTimeline()
@@ -491,7 +494,7 @@ class NativeMarkerGeneratedSourceObservabilityTests(unittest.TestCase):
         cls.generated_source = _generate_head_source()
 
     def test_every_native_marker_key_appears_verbatim_in_generated_source(self) -> None:
-        media_transport = transport_fixture.media_transport
+        media_transport = _transport_module
         for line in media_transport._NATIVE_MARKER_LATENCY_BOUNDARIES:
             with self.subTest(line=line):
                 self.assertIn(f'"{line}\\n"', self.generated_source, line)
@@ -630,108 +633,6 @@ class SettleCandidateNegativeGuardTests(unittest.TestCase):
             self.assertNotIn(forbidden, only_in_base, forbidden)
 
 
-class MediaTransportEndToEndBootstrapLatencyTests(
-    transport_fixture.unittest.IsolatedAsyncioTestCase
-):
-    async def asyncSetUp(self) -> None:
-        import tempfile
-
-        self.tmpdir = tempfile.TemporaryDirectory()
-        transport_fixture._install_transport_files(
-            transport_fixture.media_transport, Path(self.tmpdir.name)
-        )
-        self.old_subprocess = transport_fixture.media_transport.asyncio.create_subprocess_exec
-
-    async def asyncTearDown(self) -> None:
-        transport_fixture.media_transport.asyncio.create_subprocess_exec = (
-            self.old_subprocess
-        )
-        self.tmpdir.cleanup()
-
-    async def _wait_for_native_process(self, scenario, start_task):
-        async def wait_for_spawn():
-            while scenario.current_process is None:
-                if start_task.done():
-                    # Propagate startup errors instead of waiting forever.
-                    await start_task
-                    self.fail("transport start returned without spawning native process")
-                await asyncio.sleep(0.01)
-            return scenario.current_process
-
-        try:
-            return await asyncio.wait_for(wait_for_spawn(), timeout=1)
-        except BaseException:
-            start_task.cancel()
-            await asyncio.gather(start_task, return_exceptions=True)
-            raise
-
-    async def test_native_spawn_wait_propagates_startup_failure(self) -> None:
-        scenario = transport_fixture.NativeScenario()
-
-        async def failed_start():
-            raise RuntimeError("native startup failed")
-
-        start_task = asyncio.create_task(failed_start())
-        with self.assertRaisesRegex(RuntimeError, "native startup failed"):
-            await self._wait_for_native_process(scenario, start_task)
-        self.assertIsNone(scenario.current_process)
-        self.assertTrue(start_task.done())
-
-    async def test_cold_bootstrap_stamps_boundaries_in_order(self) -> None:
-        scenario = transport_fixture.NativeScenario()
-        transport_fixture.media_transport.asyncio.create_subprocess_exec = (
-            scenario.create_subprocess_exec
-        )
-        transport = transport_fixture._make_transport(transport_fixture.FakeHass(scenario))
-        timeline = latency_timeline.CameraRequestLatencyTimeline()
-        transport.set_latency_timeline(timeline)
-
-        start_task = asyncio.create_task(transport.async_start("entrance"))
-        await asyncio.wait_for(
-            asyncio.sleep(0), timeout=1
-        )  # let the task begin executing
-        self.assertTrue(timeline.has(latency_timeline.T04_TRANSPORT_START_BEGIN))
-
-        # Wait until the native offer is observed (ICE_GATHER=PASS), then
-        # feed the remaining upstream markers before releasing MEDIA_ACTIVE.
-        process = await self._wait_for_native_process(scenario, start_task)
-        await asyncio.wait_for(asyncio.sleep(0.01), timeout=1)
-        process.feed_line("ICE_CONNECTED=PASS")
-        process.feed_line("ICE_READY=PASS")
-        process.feed_line("PSEUDOTCP_OPEN=PASS")
-        process.feed_line("V4_CTPP_REGISTRATION=PASS")
-        process.feed_line("ENTRANCE_SIGNALING_ARMED=true")
-        process.feed_line("ENTRANCE_SELF_ACTIVATION_SENT=PASS")
-        process.feed_line("P78_CTPP_REGISTERED_REUSED=true")
-        process.feed_line("P78_RTPC_SIGNALING_RESULT=PASS")
-        scenario.release_active.set()
-        await asyncio.wait_for(scenario.active_sent.wait(), timeout=1)
-        process.feed_line("P80_VIDEO_RTP_FORWARDING=PASS")
-        await asyncio.wait_for(asyncio.sleep(0.01), timeout=1)
-
-        scenario.release_sdp_write.set()
-        await asyncio.wait_for(start_task, timeout=1)
-
-        for boundary in (
-            latency_timeline.T04_TRANSPORT_START_BEGIN,
-            latency_timeline.T05_ICE_GATHER_DONE,
-            latency_timeline.T06_CLOUD_NEGOTIATE_BEGIN,
-            latency_timeline.T07_REMOTE_SDP_READY,
-            latency_timeline.T08_ICE_CONNECTED,
-            latency_timeline.T08B_ICE_READY,
-            latency_timeline.T09_PSEUDOTCP_OPEN,
-            latency_timeline.T10_CTPP_READY,
-            latency_timeline.T11_SIGNALING_ARMED,
-            latency_timeline.T12_SELF_ACTIVATION_SENT,
-            latency_timeline.T13_RTPC_BEGIN,
-            latency_timeline.T14_RTPC_CONTROL_COMPLETE,
-            latency_timeline.T15_MEDIA_ACTIVE,
-            latency_timeline.T16_FIRST_VIDEO_RTP,
-        ):
-            self.assertTrue(timeline.has(boundary), boundary)
-
-        await transport.async_stop()
-        self.assertIsNone(transport._latency_timeline)
 
 
 class MediaSessionListenerPauseLatencyTests(unittest.IsolatedAsyncioTestCase):

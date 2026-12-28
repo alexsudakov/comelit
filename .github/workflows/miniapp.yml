@@ -6,7 +6,7 @@ on:
     branches:
       - main
     paths:
-      - "custom_components/comelit/miniapp/**"
+      - "custom_components/comelit/**"
       - "custom_components/comelit/frontend/miniapp/**"
       - "custom_components/comelit/frontend/comelit-card.js"
       - "custom_components/comelit/__init__.py"
@@ -57,7 +57,7 @@ jobs:
           relevant=false
           while IFS= read -r path; do
             case "$path" in
-              custom_components/comelit/miniapp/*|custom_components/comelit/frontend/miniapp/*|custom_components/comelit/frontend/comelit-card.js|custom_components/comelit/__init__.py|custom_components/comelit/config_flow.py|custom_components/comelit/const.py|custom_components/comelit/strings.json|custom_components/comelit/translations/en.json|tests/miniapp/*|safety-poc/scripts/p126_historical_replay.py|package.json|package-lock.json|.dev/verify-image/*|docs/miniapp-architecture.md|README.md|.github/workflows/miniapp.yml)
+              custom_components/comelit/*|tests/miniapp/*|safety-poc/scripts/p126_historical_replay.py|package.json|package-lock.json|.dev/verify-image/*|docs/miniapp-architecture.md|README.md|.github/workflows/miniapp.yml)
                 relevant=true
                 break
                 ;;
