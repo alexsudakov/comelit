@@ -544,3 +544,55 @@ def test_exact_final_recorder_anchor_cannot_admit_post_end_audio():
     cap.receive(bytes(320))
     assert not cap.frames
     cap.close()
+
+def test_exact_130_second_boundary_rejects_aac_overhang(tmp_path):
+    av = pytest.importorskip("av")
+    raw = tmp_path / "exact-130.mp4"
+    mux = tmp_path / "audio-overhang.mp4"
+    # 130 one-second video frames make the bound exact at the packet level.
+    with av.open(str(raw), mode="w", format="mp4") as output:
+        video = output.add_stream("libx264", rate=1)
+        video.width, video.height, video.pix_fmt = 160, 120, "yuv420p"
+        video.options = {"preset": "ultrafast", "tune": "zerolatency", "g": "1", "bf": "0"}
+        for n in range(130):
+            frame = av.VideoFrame(160, 120, "yuv420p")
+            for i, plane in enumerate(frame.planes):
+                plane.update(bytes([16 + n if i == 0 else 128]) * plane.buffer_size)
+            frame.pts = n
+            frame.time_base = Fraction(1, 1)
+            for packet in video.encode(frame):
+                output.mux(packet)
+        for packet in video.encode(None):
+            output.mux(packet)
+    assert ring.validate_extended_video_bound(raw, 130)
+    with av.open(str(raw)) as source, av.open(str(mux), mode="w", format="mp4") as output:
+        video = output.add_stream_from_template(source.streams.video[0])
+        audio = output.add_stream("aac", rate=16000)
+        audio.layout = "mono"
+        audio.bit_rate = 32000
+        # A single AAC frame of overhang beyond the exact video bound.
+        encoded = []
+        total = 130 * 16000 + 1024
+        for offset in range(0, total, 1024):
+            samples = min(1024, total - offset)
+            frame = av.AudioFrame(format="s16", layout="mono", samples=samples)
+            frame.sample_rate = 16000
+            frame.time_base = Fraction(1, 16000)
+            frame.pts = offset
+            frame.planes[0].update(bytes(samples * 2))
+            encoded.extend(audio.encode(frame))
+        encoded.extend(audio.encode(None))
+        pos = 0
+        for packet in source.demux(video=0):
+            if not packet.size:
+                continue
+            while pos < len(encoded) and encoded[pos].dts * encoded[pos].time_base <= packet.dts * packet.time_base:
+                output.mux(encoded[pos])
+                pos += 1
+            packet.stream = video
+            output.mux(packet)
+        for packet in encoded[pos:]:
+            output.mux(packet)
+    with av.open(str(mux)) as result:
+        assert float(result.streams.audio[0].duration * result.streams.audio[0].time_base) > 130
+    assert not ring.validate_extended_video_bound(mux, 130)
