@@ -309,7 +309,7 @@ def test_production_preview_uses_the_listener_ring_reader():
     setup = source.split("media_transport = ComelitEntranceMediaTransport(", 1)[1]
     transport, setup = setup.split("media_manager = ComelitMediaSessionManager(", 1)
     assert "runtime=runtime" in transport
-    assert "requires_listener_pause=False" in setup.split("attached_transport =", 1)[0]
+    assert "requires_listener_pause" not in setup.split("attached_transport =", 1)[0]
     assert "set_ring_event_sink" not in source
     assert "media_manager.active" not in source
 

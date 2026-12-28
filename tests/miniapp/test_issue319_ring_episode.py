@@ -385,43 +385,27 @@ def test_hook_contains_diagnostic_exceptions_and_latches() -> None:
     assert hook.latched is True
 
 
-def test_real_hook_controller_ledger_wiring_end_to_end() -> None:
-    """Exercise the real RingShadowHook/Controller entrypoints used by the
-    transport reader and media session, including generation propagation."""
-    ledger, _ = _ledger()
+def test_current_shadow_preserves_listener_observation_and_empty_episode_shape():
     controller = ring_shadow.RingShadowController()
-    controller.attach_ring_episode(ledger)
-    hook = ring_shadow.RingShadowHook(controller, MEDIA)
-
-    hook.note_state("media_transport_start")
-    hook.observe_line("V4_RING_KIND=CALL_INIT")
-    hook.observe_line("P80_VIDEO_RTP_PACKETS=4")
-    hook.observe_line("P80_VIDEO_RTP_PACKETS=5")
-    hook.note_native_exit(0)
-    hook.note_stop_reason("shutdown")
-    hook.note_teardown(True)
-    hook.note_listener_resume(True)
-
-    snapshot = ledger.snapshot()
-    episode = snapshot["episodes"][0]
-    assert episode["generation"] == 1
-    assert episode["ring_observed_offset_ms"] is not None
-    assert episode["video_progress_after_ring"] is True
-    assert episode["native_exit_code"] == 0
-    assert episode["teardown_confirmed"] is True
-    assert episode["listener_resumed"] is True
-    assert episode["sealed"] is True
+    hook = ring_shadow.RingShadowHook(controller, ring_shadow.SHADOW_OWNER_LISTENER)
+    hook.note_state("listener_start")
+    for line in (
+        "V4_RING_OBSERVED=true", "V4_RING_DIRECTION=DEVICE_TO_CLIENT",
+        "V4_RING_KIND=CALL_INIT", "V4_RING_DOOR=entrance",
+        "V4_RING_SOURCE=00000643",
+    ):
+        hook.observe_line(line)
+    snapshot = controller.snapshot_view()
+    assert snapshot["owner_generation"][ring_shadow.SHADOW_OWNER_LISTENER] == 1
+    assert snapshot["live_state"]["door_kind"] == ("entrance",)
+    assert snapshot["ring_episode"] == {
+        "production_effect": False, "protocol_write_performed": False,
+    }
+    assert not hasattr(controller, "attach_ring_episode")
+    assert not hook.latched
 
 
-
-
-
-
-
-
-
-
-def test_wiring_call_sites_are_present_and_lifecycle_never_consults_ledger() -> None:
+def test_production_no_longer_wires_standalone_ledger() -> None:
     session = (ROOT / "custom_components/comelit/media_session.py").read_text(encoding="utf-8")
     transport = (ROOT / "custom_components/comelit/media_transport.py").read_text(encoding="utf-8")
     shadow = (ROOT / "custom_components/comelit/ring_shadow.py").read_text(encoding="utf-8")
@@ -429,11 +413,10 @@ def test_wiring_call_sites_are_present_and_lifecycle_never_consults_ledger() -> 
     # Production preview no longer owns the historical ledger.
     assert "RingEpisodeLedger" not in transport
     assert "attach_ring_episode" not in transport
-    assert 'note_stop_reason("shutdown")' in session
-    assert "note_teardown(True)" in session
-    assert "note_listener_resume" not in session
-    assert "note_media_start(self._owner_generation[owner])" in shadow
-    assert "line, self._owner_generation.get(owner, 0)" in shadow
+    for name in ("note_stop_reason", "note_teardown", "seal_episode", "note_listener_resume"):
+        assert name not in session
+    assert "attach_ring_episode" not in shadow
+    assert "_ring_episode" not in shadow
 
     # Production must never read diagnostics to decide behaviour.
     assert "ring_episode.snapshot" not in session

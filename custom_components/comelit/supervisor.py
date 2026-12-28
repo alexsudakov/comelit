@@ -9,7 +9,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .const import DOOR_ENTRANCE, DOOR_GATE, LISTENER_CYCLE_SECONDS
-from .media_transport import ComelitEntranceMediaTransport
 from .ring_shadow import (
     RingShadowController,
     RingShadowHook,
@@ -275,7 +274,6 @@ class ComelitRuntimeSupervisor:
 
     async def async_open_entrance_door(
         self,
-        media_transport: ComelitEntranceMediaTransport | None = None,
         *,
         event_id: str | None = None,
     ) -> dict[str, object]:

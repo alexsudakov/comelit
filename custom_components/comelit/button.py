@@ -20,7 +20,6 @@ from .const import (
     MAIN_GATE_UNIQUE_ID,
     resolve_door_capability,
 )
-from .media_transport import ComelitEntranceMediaTransport
 from .runtime import ComelitRingRuntime
 from .supervisor import ComelitRuntimeSupervisor
 
@@ -60,7 +59,6 @@ class ComelitEntranceDoorButton(ButtonEntity):
         self,
         runtime: ComelitRingRuntime,
         supervisor: ComelitRuntimeSupervisor,
-        media_transport: ComelitEntranceMediaTransport | None = None,
     ) -> None:
         self._runtime = runtime
         self._supervisor = supervisor

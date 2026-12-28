@@ -20,17 +20,6 @@ except ImportError:
         def note_state(self, state: str) -> None:
             return None
 
-        def note_stop_reason(self, reason: str) -> None:
-            return None
-
-        def note_teardown(self, confirmed: bool) -> tuple[int, int] | None:
-            return None
-
-        def seal_episode(
-            self, reason: str, handle: tuple[int, int] | None
-        ) -> None:
-            return None
-
 MEDIA_SESSION_HARD_LIMIT_SECONDS = 600
 MEDIA_START_RECOVERY_TIMEOUT_SECONDS = 20.0
 MEDIA_TRANSPORT_WATCH_INTERVAL_SECONDS = 0.5
@@ -486,7 +475,6 @@ class ComelitMediaSessionManager:
                     # acquire call, even if an error handler was interrupted.
                     self._last_error = self._last_error or "media_start_aborted"
                     self._set_phase(MEDIA_PHASE_ERROR)
-
             now = datetime.now(UTC)
             self._started_at = now
             self._expires_at = now + timedelta(seconds=self._hard_limit_seconds)
@@ -550,7 +538,6 @@ class ComelitMediaSessionManager:
             raise
 
     async def _async_shutdown(self) -> None:
-        self._shadow_hook.note_stop_reason("shutdown")
         async with self._lock:
             self._leases.clear()
             expiry_task = self._expiry_task
@@ -577,14 +564,11 @@ class ComelitMediaSessionManager:
                 # success, so reload cannot create a competing owner.
                 self._teardown_unconfirmed = True
                 self._last_error = f"shutdown_teardown_failed:{type(exc).__name__}"
-                teardown_handle = self._shadow_hook.note_teardown(False)
+
                 self._set_phase(MEDIA_PHASE_ERROR)
-                self._shadow_hook.seal_episode(
-                    "teardown_failed", teardown_handle
-                )
                 self._notify_diagnostic_terminal()
                 raise
-            self._shadow_hook.note_teardown(True)
+
             self._reset_inactive()
 
     async def _async_expire_after_deadline(self) -> None:
@@ -685,10 +669,8 @@ class ComelitMediaSessionManager:
                 # never claim a release that was not confirmed.
                 self._last_error = self._last_error or "media_start_aborted"
                 self._set_phase(MEDIA_PHASE_ERROR)
-
     async def _recover_failed_start(self, exc: BaseException) -> None:
         self._last_error = f"start_failed:{type(exc).__name__}"
-        self._shadow_hook.note_stop_reason("start_failed")
 
         # active=False only means native media is no longer producing RTP.
         # The transport background task may still be reaping the child,
@@ -727,22 +709,20 @@ class ComelitMediaSessionManager:
         except TimeoutError:
             # The stop keeps running detached; releasing the listener now could
             # create a second upstream owner, so stay failed closed.
-            teardown_handle = self._shadow_hook.note_teardown(False)
+
             self._last_error = "start_cleanup_timeout"
             self._teardown_unconfirmed = True
             self._set_phase(MEDIA_PHASE_ERROR)
-            self._shadow_hook.seal_episode("teardown_failed", teardown_handle)
             self._notify_diagnostic_terminal()
             return
         except Exception as stop_exc:
-            teardown_handle = self._shadow_hook.note_teardown(False)
+
             self._last_error = f"start_cleanup_failed:{type(stop_exc).__name__}"
             self._teardown_unconfirmed = True
             self._set_phase(MEDIA_PHASE_ERROR)
-            self._shadow_hook.seal_episode("teardown_failed", teardown_handle)
             self._notify_diagnostic_terminal()
             return
-        self._shadow_hook.note_teardown(True)
+
         self._teardown_unconfirmed = False
 
         self._reset_inactive()
@@ -800,8 +780,6 @@ class ComelitMediaSessionManager:
             pass
 
     async def _async_stop_locked(self, reason: str) -> None:
-        # Diagnostic sink only. No lifecycle branch consults ring-episode data.
-        self._shadow_hook.note_stop_reason(reason)
         if self._phase == MEDIA_PHASE_INACTIVE:
             return
 
@@ -837,13 +815,11 @@ class ComelitMediaSessionManager:
             # sessions. Manual recovery can inspect the error state instead.
             self._teardown_unconfirmed = True
             self._last_error = f"teardown_failed:{type(exc).__name__}"
-            teardown_handle = self._shadow_hook.note_teardown(False)
+
             self._set_phase(MEDIA_PHASE_ERROR)
-            self._shadow_hook.seal_episode("teardown_failed", teardown_handle)
             self._notify_diagnostic_terminal()
             return
 
-        self._shadow_hook.note_teardown(True)
 
         self._reset_inactive()
         self._notify_diagnostic_terminal()

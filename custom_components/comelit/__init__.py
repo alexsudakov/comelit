@@ -268,7 +268,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         media_transports = domain_data.setdefault(DATA_MEDIA_TRANSPORTS, {})
         media_transports[entry.entry_id] = media_transport
-        await media_transport.async_prepare_native_identity_diagnostics()
 
         media_manager = ComelitMediaSessionManager(
             supervisor,
@@ -277,7 +276,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass, coro, name
             ),
             ring_shadow=shadow_controller,
-            requires_listener_pause=False,
             diagnostic_status_notify=getattr(
                 supervisor, "notify_diagnostic_status", None
             ),

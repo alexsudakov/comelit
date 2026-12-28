@@ -275,7 +275,7 @@ class DoorDispatchListenerReadyGuardTests(unittest.TestCase):
             running=running,
             listener_ready=listener_ready,
         )
-        entrance = button_module.ComelitEntranceDoorButton(runtime, supervisor, media)
+        entrance = button_module.ComelitEntranceDoorButton(runtime, supervisor)
         gate = button_module.ComelitGateDoorButton(runtime, supervisor)
         return supervisor, entrance, gate, runtime
 
@@ -353,7 +353,7 @@ class DoorDispatchListenerReadyGuardTests(unittest.TestCase):
         logger, capture = self._capture_supervisor_logs()
         try:
             with self.assertRaisesRegex(RuntimeError, "listener_not_ready"):
-                asyncio.run(supervisor.async_open_entrance_door(None))
+                asyncio.run(supervisor.async_open_entrance_door())
         finally:
             logger.removeHandler(capture)
         self.assertEqual(runtime.open_calls, 0)
@@ -373,7 +373,7 @@ class DoorDispatchListenerReadyGuardTests(unittest.TestCase):
         )
         logger, capture = self._capture_supervisor_logs()
         try:
-            result = asyncio.run(supervisor.async_open_entrance_door(None))
+            result = asyncio.run(supervisor.async_open_entrance_door())
         finally:
             logger.removeHandler(capture)
         self.assertEqual(runtime.open_calls, 1)
@@ -424,7 +424,7 @@ class DoorDispatchListenerReadyGuardTests(unittest.TestCase):
             listener_ready=False,
         )
         with self.assertRaisesRegex(RuntimeError, "listener_not_ready"):
-            asyncio.run(supervisor.async_open_entrance_door(None))
+            asyncio.run(supervisor.async_open_entrance_door())
         self.assertLessEqual(runtime.open_calls, 1)
         self.assertEqual(runtime.open_calls, 0)
 
@@ -440,7 +440,7 @@ class DoorDispatchListenerReadyGuardTests(unittest.TestCase):
                 RuntimeError,
                 supervisor_module.ATTACHED_STOP_RECOVERY_ERROR,
             ):
-                asyncio.run(supervisor.async_open_entrance_door(None))
+                asyncio.run(supervisor.async_open_entrance_door())
         finally:
             logger.removeHandler(capture)
         self.assertEqual(runtime.open_calls, 0)

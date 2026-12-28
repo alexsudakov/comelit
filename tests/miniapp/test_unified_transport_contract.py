@@ -538,7 +538,7 @@ def test_unified_supervisor_dispatches_explicit_ambiguous_door_once():
             SimpleNamespace(), runtime, entry=SimpleNamespace(),
         )
         supervisor._state = supervisor_module.LISTENER_STATE_READY
-        result = await supervisor.async_open_entrance_door(None, event_id="one-test")
+        result = await supervisor.async_open_entrance_door(event_id="one-test")
         assert result["state"] == "UNKNOWN_OUTCOME"
         assert not result["physical_effect_asserted"] and not result["automatic_retry_allowed"]
         assert calls == [(supervisor_module.DOOR_ENTRANCE, "one-test", intent)]

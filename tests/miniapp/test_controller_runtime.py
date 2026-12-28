@@ -7124,7 +7124,7 @@ def test_door_preview_intent_does_not_follow_new_owner(monkeypatch, phase, chang
             supervisor._state = supervisor_mod.LISTENER_STATE_READY
             lock = supervisor._lifecycle_lock
             await lock.acquire()
-            task = asyncio.create_task(supervisor.async_open_entrance_door(None))
+            task = asyncio.create_task(supervisor.async_open_entrance_door())
         else:
             lock = None
             task = asyncio.create_task(runtime.async_open_door("entrance"))

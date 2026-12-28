@@ -156,12 +156,6 @@ class ComelitEntranceMediaTransport:
         owner = self._preview_owner
         return owner is not None and owner.ready and owner.process.returncode is None
 
-    async def async_open_door(
-        self, *, event_id: str | None = None,
-    ) -> dict[str, object]:
-        """Forward an explicit Entrance action to the sole native owner."""
-        return await self._runtime.async_open_door("entrance", event_id=event_id)
-
     @property
     def local_sdp_path(self) -> Path:
         return _MEDIA_LOCAL_SDP_FILE
@@ -253,9 +247,6 @@ class ComelitEntranceMediaTransport:
             "video_recovery_last_error": diagnostics.last_error,
         }
 
-
-    async def async_prepare_native_identity_diagnostics(self) -> None:
-        """Compatibility entrypoint: listener owns native identity diagnostics."""
 
     def native_runtime_identity_diagnostics(self) -> dict[str, object]:
         return {"native_transport": "comelit-v4"}

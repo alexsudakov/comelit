@@ -20,11 +20,9 @@ from optionf_pr1a_replay import _load_component_module
 
 
 
-def test_identity_prewarmed_before_first_camera_state():
+def test_setup_does_not_prepare_historical_native_identity():
     source = (ROOT / "custom_components/comelit/__init__.py").read_text()
-    assert source.index(
-        "await media_transport.async_prepare_native_identity_diagnostics()"
-    ) < source.index("await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)")
+    assert "async_prepare_native_identity_diagnostics" not in source
 
 
 def test_hls_probe_has_no_control_flow_return_in_finally():
@@ -57,7 +55,6 @@ def test_unified_native_identity_is_static_and_does_not_schedule_elf_reads():
         def async_add_executor_job(self, *args):
             raise AssertionError("unified preview must not read the standalone ELF")
     transport._hass = Hass()
-    asyncio.run(transport.async_prepare_native_identity_diagnostics())
     identity = transport.native_runtime_identity_diagnostics()
     assert identity == {"native_transport": "comelit-v4"}
     identity["native_transport"] = "tampered"

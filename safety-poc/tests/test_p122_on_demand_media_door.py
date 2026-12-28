@@ -165,9 +165,9 @@ class P122OnDemandMediaDoorTests(unittest.TestCase):
         self.assertIn("P122_ONDEMAND_DOOR_PHYSICAL_EFFECT_ASSERTED=false", region)
         self.assertNotIn("physical_effect_asserted=true", region)
 
-    def test_ha_dispatch_uses_active_media_owner_for_entrance_only(self) -> None:
-        self.assertIn("async def async_open_door(", self.transport)
-        self.assertIn('return await self._runtime.async_open_door("entrance"', self.transport)
+    def test_ha_dispatch_has_no_secondary_transport_door_entrypoint(self) -> None:
+        self.assertNotIn("async def async_open_door(", self.transport)
+        self.assertNotIn('return await self._runtime.async_open_door("entrance"', self.transport)
         self.assertNotIn("os.kill(", self.transport)
         self.assertIn("async_open_entrance_door", self.button)
         self.assertIn("door == DOOR_ENTRANCE", self.init_py)

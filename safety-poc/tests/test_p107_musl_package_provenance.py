@@ -639,7 +639,7 @@ class P107MuslPackageProvenanceTests(unittest.TestCase):
         self.assertIn("self._runtime.async_stop_preview(owner)", source)
         self.assertIn('line == "P80_VIDEO_RTP_FORWARDING=PASS"', source)
         self.assertIn('line == "P80_AUDIO_RTP_FORWARDING=PASS"', source)
-        self.assertIn('return await self._runtime.async_open_door("entrance"', source)
+        self.assertNotIn('return await self._runtime.async_open_door("entrance"', source)
         self.assertIn('panel != "entrance"', source)
         for forbidden in ("for attempt", "force_refresh=True", "create_door_message",
                           "homeassistant.restart", "systemctl", "LEN=24",

@@ -232,7 +232,7 @@ class AttachedRecoveryStateCorrectionTests(unittest.TestCase):
         module, runtime, supervisor, _ = self._make()
         supervisor._attached_stop_recovery_required = True
         with self.assertRaisesRegex(RuntimeError, module.ATTACHED_STOP_RECOVERY_ERROR):
-            asyncio.run(supervisor.async_open_entrance_door(None))
+            asyncio.run(supervisor.async_open_entrance_door())
         with self.assertRaisesRegex(RuntimeError, module.ATTACHED_STOP_RECOVERY_ERROR):
             asyncio.run(supervisor.async_open_gate_door())
         self.assertEqual(runtime.start_count, 0)

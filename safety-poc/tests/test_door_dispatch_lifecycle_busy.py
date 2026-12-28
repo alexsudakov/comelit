@@ -264,7 +264,7 @@ class DoorLifecycleBusyTests(unittest.TestCase):
             await supervisor._lifecycle_lock.acquire()
             try:
                 with self.assertRaisesRegex(RuntimeError, "lifecycle_busy"):
-                    await supervisor.async_open_entrance_door(None)
+                    await supervisor.async_open_entrance_door()
                 self.assertEqual(runtime.open_calls, 0)
             finally:
                 supervisor._lifecycle_lock.release()
@@ -303,11 +303,11 @@ class DoorLifecycleBusyTests(unittest.TestCase):
             await supervisor._lifecycle_lock.acquire()
             try:
                 with self.assertRaisesRegex(RuntimeError, "lifecycle_busy"):
-                    await supervisor.async_open_entrance_door(None)
+                    await supervisor.async_open_entrance_door()
             finally:
                 supervisor._lifecycle_lock.release()
             self.assertEqual(runtime.open_calls, 0)
-            result = await supervisor.async_open_entrance_door(None)
+            result = await supervisor.async_open_entrance_door()
             self.assertFalse(result["automatic_retry_allowed"])
 
         asyncio.run(scenario())
@@ -332,7 +332,7 @@ class DoorLifecycleBusyTests(unittest.TestCase):
             async_open_gate_door=gate_busy,
         )
         runtime = types.SimpleNamespace(last_door_result=None)
-        entrance = button_module.ComelitEntranceDoorButton(runtime, supervisor, None)
+        entrance = button_module.ComelitEntranceDoorButton(runtime, supervisor)
         gate = button_module.ComelitGateDoorButton(runtime, supervisor)
         with self.assertRaisesRegex(HomeAssistantError, "lifecycle is busy"):
             asyncio.run(entrance.async_press())
