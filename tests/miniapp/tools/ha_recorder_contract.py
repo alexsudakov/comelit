@@ -15,6 +15,7 @@ from hashlib import sha1
 from io import BytesIO
 import importlib.util
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import types
@@ -236,7 +237,7 @@ async def run(directory: Path, work: Path) -> None:
         if visitor_rx:
             listener, = owner.audio_listeners
             capture = listener.__self__
-            pcm = (b"\\xa0\\x0f" * 8 + b"\\x60\\xf0" * 8) * 10
+            pcm = struct.pack("<160h", *([4000] * 8 + [-4000] * 8) * 10)
             for index in range(10):
                 await asyncio.sleep(.02)
                 owner.audio_frame_rtp_timestamp = index * 160
