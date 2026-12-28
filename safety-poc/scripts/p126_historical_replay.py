@@ -104,7 +104,7 @@ def main() -> None:
             "import sys, unittest; "
             "suite = unittest.defaultTestLoader.discover('tests', pattern=sys.argv[1]); "
             "count = suite.countTestCases(); "
-            "assert count > 0, 'empty historical test suite'; "
+            "count or sys.exit('empty historical test suite'); "
             "result = unittest.TextTestRunner(verbosity=2).run(suite); "
             "sys.exit(not result.wasSuccessful())"
         )

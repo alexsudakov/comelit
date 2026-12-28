@@ -352,3 +352,130 @@ def test_preview_sdp_contains_only_local_receive_ports_and_codecs(monkeypatch):
     assert "a=rtpmap:8 PCMA/8000/1\r\n" in sdp
     assert sdp.count("a=recvonly") == 2
     assert "a=ssrc" not in sdp
+
+
+def test_start_is_rejected_while_ready_owner_stop_is_still_in_flight():
+    async def scenario():
+        media, transport, runtime, old, calls = _fixture()
+        await transport.async_start("entrance")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed_stop(which):
+            assert which is old
+            entered.set()
+            await release.wait()
+            old.ready, old.released = False, True
+            return True
+
+        runtime.async_stop_preview = delayed_stop
+        stop = asyncio.create_task(transport.async_stop())
+        await entered.wait()
+        assert transport.active and transport.preview_owner is old
+        before = list(calls)
+        try:
+            await transport.async_start("entrance")
+        except media.ComelitMediaTransportError as exc:
+            assert str(exc) == "media_teardown_not_confirmed"
+        else:
+            raise AssertionError("ready owner must not bypass in-flight stop guard")
+        assert calls == before
+        assert transport.preview_owner is old and not old.released
+        release.set()
+        await stop
+        assert transport.preview_teardown_confirmed
+
+        fresh = SimpleNamespace(process=old.process, ready=True, released=False,
+                                opened=asyncio.Event(), inactive=asyncio.Event())
+        fresh.opened.set()
+        def request(callback, *, expected_process):
+            assert expected_process is old.process
+            calls.append("fresh-preview")
+            runtime.preview_media_owner = fresh
+            return fresh
+        runtime.request_preview = request
+        await transport.async_start("entrance")
+        assert transport.preview_owner is fresh
+        assert calls.count("preview") == 1 and calls.count("fresh-preview") == 1
+    asyncio.run(scenario())
+
+
+def test_status_subscriptions_and_notifications_are_bounded():
+    async def scenario():
+        media, transport, runtime, _, _ = _fixture()
+        registered, unsubscribed, events = [], [], []
+        def subscribe(cb):
+            registered.append(cb)
+            return lambda: unsubscribed.append(cb)
+        runtime.async_add_status_listener = subscribe
+
+        class Timer:
+            cancelled = False
+            def __init__(self, callback):
+                self.callback = callback
+            def cancel(self):
+                self.cancelled = True
+
+        class Clock:
+            now = 0.0
+            timers = []
+            def time(self):
+                return self.now
+            def call_later(self, delay, callback):
+                assert delay > 0
+                t = Timer(callback)
+                self.timers.append(t)
+                return t
+
+        clock = Clock()
+        remove_first = transport.async_add_status_listener(lambda: events.append("first"))
+        remove_second = transport.async_add_status_listener(lambda: events.append("second"))
+        assert len(registered) == 1
+        with patch.object(media.asyncio, "get_running_loop", lambda: clock):
+            registered[0]()
+            assert sorted(events) == ["first", "second"]
+            clock.now = 0.1
+            for _ in range(10):
+                registered[0]()
+            assert len(clock.timers) == 1
+            assert len(events) == 2
+            pending = clock.timers[0]
+            clock.now = 1.0
+            pending.callback()
+            assert sorted(events) == ["first", "first", "second", "second"]
+            assert transport._status_notify_handle is None
+            remove_first()
+            assert not unsubscribed
+            clock.now = 1.1
+            registered[0]()
+            assert len(clock.timers) == 2
+            second_pending = clock.timers[-1]
+            remove_second()
+            assert second_pending.cancelled
+            assert transport._status_notify_handle is None
+            assert unsubscribed == registered
+            remove_second()
+            assert len(unsubscribed) == 1
+    asyncio.run(scenario())
+
+
+def test_new_preview_resets_progress_from_the_previous_session():
+    async def scenario():
+        _, transport, runtime, old, _ = _fixture()
+        await transport.async_start("entrance")
+        transport._observe_preview_progress("P80_VIDEO_RTP_PACKETS=7")
+        assert transport.video_packet_count == 7
+        await transport.async_stop()
+        fresh = SimpleNamespace(process=old.process, ready=True, released=False,
+                                opened=asyncio.Event(), inactive=asyncio.Event())
+        fresh.opened.set()
+        def request(callback, *, expected_process):
+            runtime.preview_media_owner = fresh
+            return fresh
+        runtime.request_preview = request
+        await transport.async_start("entrance")
+        assert transport.preview_owner is fresh
+        assert transport.video_packet_count == 0
+        assert transport.last_video_progress_monotonic is None
+        assert not transport.video_forwarding
+    asyncio.run(scenario())

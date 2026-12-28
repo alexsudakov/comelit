@@ -11,6 +11,11 @@ All original cases in the files below remain executable using the pinned histori
 - Current native binary provenance and generated C lineage remain in active safety tests. Historical helper identity stays pinned in packaging.
 - Historical cases run on a detached local clone at exact P, not on current source. CI uses full history; preserve reachability of P before squashing or retiring upstream branches.
 
+## Architect closure tests
+
+- R2A-01: the historical `test_async_start_refuses_while_a_stop_is_still_running` is replaced on current code by `test_start_is_rejected_while_ready_owner_stop_is_still_in_flight`. It keeps the old ready reservation during an incomplete stop, verifies that no new dispatch/SDP occurs, then allows a fresh reservation only after confirmed completion.
+- R2A-02: the old P80 static progress/notification assertions are replaced by `test_status_subscriptions_and_notifications_are_bounded` and `test_new_preview_resets_progress_from_the_previous_session`. They exercise shared subscription, bounded timer scheduling, last-listener release, and new-reservation progress reset rather than freezing implementation strings.
+
 ## Explicit disposition inventory
 
 Each removed test below is historical; each modified test is retained on current code with only the obsolete standalone-specific portion replaced or removed. Entire original files remain in the replay allowlist.
