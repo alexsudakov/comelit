@@ -400,3 +400,37 @@ def test_audit_completed_video_even_with_no_rx_preserves_original(tmp_path, capl
     assert not list(tmp_path.glob(".ring-audio-*"))
     assert not any("source_audit=" in r.message for r in caplog.records)
     assert any("source_timing status=packet_only_complete packets=" in r.message for r in caplog.records)
+
+
+def test_rtp_sample_clock_preserves_burst_gap_wrap_and_fallback():
+    cap, owner, clock, current = new_capture()
+    assert cap.start()
+    pcm = bytes([1, 0]) * 160
+    # Three valid frames, first pair arrives within 1 ms; a later packet
+    # advances by two frames, leaving an actual 20 ms RTP hole.
+    for now, timestamp in [(100.02, 0xFFFFFF60), (100.021, 0),
+                           (100.06, 160), (100.10, 480)]:
+        clock[0] = now
+        owner.audio_frame_rtp_timestamp = timestamp
+        cap.receive(pcm)
+    assert [round(t - 100, 4) for t, _ in cap.frames] == [0, .02, .04, .08]
+    data, covered = cap.pcm_for_video(100, .1)
+    assert covered == 4 * 160
+    assert data[960:1280] == bytes(320)
+    # A bad/discontinuous sample clock must not move existing data or put
+    # speech outside the capture deadline; use conservative arrival fallback.
+    clock[0] = 100.12
+    owner.audio_frame_rtp_timestamp = 0x80000000
+    cap.receive(pcm)
+    assert round(cap.frames[-1][0] - 100, 4) == .1
+    clock[0] = 101.02
+    owner.audio_frame_rtp_timestamp = None
+    cap.receive(pcm)
+    assert round(cap.frames[-1][0] - 100, 4) == 1
+    before = len(cap.frames)
+    current[0] = False
+    clock[0] = 101.04
+    owner.audio_frame_rtp_timestamp = 160
+    cap.receive(pcm)
+    assert len(cap.frames) == before
+    cap.close()

@@ -7171,3 +7171,34 @@ def test_attached_rx_diagnostic_is_scoped_bounded_and_scalar_only(caplog):
     assert "ipc_ok=2" in rows[0] and "python_ipc_total=2" in rows[0]
     assert "a7" not in rows[0]
     assert owner.audio_ipc_rx_frames == 2
+
+
+def test_attached_rx_timestamp_only_during_current_frame_callback():
+    mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_ring_rx_timestamp_fixture"
+    )._load_component_module(str(ROOT), "runtime")
+    process = object()
+    seen = []
+    owner = types.SimpleNamespace(
+        process=process, audio_scope="a7", audio_ipc_rx_frames=0,
+        stopping=False, app_exit_requested=False, audio_rx="ready",
+        audio_listeners={object()}, audio_frame_rtp_timestamp=None,
+    )
+    owner.audio_notify = lambda pcm: seen.append((owner.audio_frame_rtp_timestamp, len(pcm)))
+    runtime = types.SimpleNamespace(
+        _process=process, _preview_control_process=process,
+        attached_media_owner=owner, preview_media_owner=None,
+    )
+    msg = "P139_AUDIO_RX=a7 " + "d5" * 160
+    notify = lambda line: mod.ComelitRingRuntime._observe_audio(runtime, process, line)
+    notify(msg + " 4294967295")
+    notify(msg + " 0")
+    notify(msg)
+    notify(msg + " 4294967296")
+    notify(msg + " -1")
+    notify(msg + " 1 2")
+    notify(msg.replace("a7", "a8") + " 160")
+    owner.audio_rx = "pending"
+    notify(msg + " 160")
+    assert seen == [(4294967295, 320), (0, 320), (None, 320)]
+    assert owner.audio_ipc_rx_frames == 3 and owner.audio_frame_rtp_timestamp is None

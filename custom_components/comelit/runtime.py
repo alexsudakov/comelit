@@ -834,6 +834,8 @@ class NativeMediaReservation:
         self.audio_native_revision = 0
         self.audio_rx_packets = 0
         self.audio_ipc_rx_frames = 0
+        # Scoped to one synchronous RX callback; not sent to browser clients.
+        self.audio_frame_rtp_timestamp: int | None = None
         self.audio_tx_packets = 0
         self.audio_mic_enabled = False
         self.audio_mic: object | None = None
@@ -2187,17 +2189,27 @@ class ComelitRingRuntime:
             )
             return
         if key == "P139_AUDIO_RX":
+            samples, separator, timestamp_text = payload.partition(" ")
             if (owner.stopping or owner.app_exit_requested or owner.audio_rx != "ready"
-                    or len(payload) != 2 * _AUDIO_SAMPLES):
+                    or len(samples) != 2 * _AUDIO_SAMPLES):
                 return
+            timestamp = None
+            if separator:
+                if not _audio_counter(timestamp_text) or int(timestamp_text) > 0xFFFFFFFF:
+                    return
+                timestamp = int(timestamp_text)
             try:
-                frame = bytes.fromhex(payload)
+                frame = bytes.fromhex(samples)
             except ValueError:
                 return
             if len(frame) == _AUDIO_SAMPLES:
                 owner.audio_ipc_rx_frames += 1
                 if owner.audio_listeners:
-                    owner.audio_notify(b"".join(_PCMA_PCM[code] for code in frame))
+                    owner.audio_frame_rtp_timestamp = timestamp
+                    try:
+                        owner.audio_notify(b"".join(_PCMA_PCM[code] for code in frame))
+                    finally:
+                        owner.audio_frame_rtp_timestamp = None
             return
 
         first, _, tail = payload.partition(" ")

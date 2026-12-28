@@ -540,7 +540,8 @@ p139_receive_short_request(const guint8 *body, guint16 *peer_channel, guint16 vi
  * useful only in the same transaction as a matching scoped short OPEN. */
 enum { P139_SAMPLES = 160, P139_FRAME_US = 20000, P139_TX_FRAMES = 3,
        P139_PEER_OFFERS = 4, P139_REPORT_US = 5 * G_USEC_PER_SEC,
-       P139_TX_IDLE_US = 100000 };
+       P139_TX_IDLE_US = 100000,
+       P139_RX_BURST_FRAMES = 6, P139_RX_CREDIT_US = P139_FRAME_US / 2 };
 static const char p139_hex[] = "0123456789abcdef";
 static gboolean p139_ice_ready;
 typedef enum {
@@ -569,7 +570,7 @@ static struct {
     P139RxStage stage;
     guint16 channel, closing_channel;
     gint64 deadline;
-    gint64 next_rx;
+    gint64 rx_credit_us, rx_refill_at;
     guint32 ssrc;
     guint16 sequence;
     gboolean received;
@@ -1245,10 +1246,6 @@ p139_receive_audio(const guint8 *packet, guint len)
     }
     gint64 now = g_get_monotonic_time();
     p139_observation_ingress(o, packet, now);
-    if (now < p139_rx.next_rx) {
-        if (o) p139_observation_add(&o->rate, 1);
-        return TRUE;
-    }
     guint32 ssrc;
     memcpy(&ssrc, packet + 16, sizeof(ssrc));
     guint16 sequence = r35_read_be16(packet + 10);
@@ -1261,10 +1258,28 @@ p139_receive_audio(const guint8 *packet, guint len)
         }
         return TRUE;
     }
+    /* A valid 20 ms RTP stream may arrive in bursts. Allow six immediately
+     * available frames, while retaining the former 100 frames/s sustained
+     * ceiling. Invalid/duplicate/reordered packets do not spend credit. */
+    const gint64 capacity = P139_RX_BURST_FRAMES * P139_RX_CREDIT_US;
+    if (!p139_rx.received) {
+        p139_rx.rx_credit_us = capacity;
+        p139_rx.rx_refill_at = now;
+    } else if (now > p139_rx.rx_refill_at) {
+        gint64 elapsed = now - p139_rx.rx_refill_at;
+        if (elapsed > capacity) elapsed = capacity;
+        p139_rx.rx_credit_us += elapsed;
+        if (p139_rx.rx_credit_us > capacity) p139_rx.rx_credit_us = capacity;
+        p139_rx.rx_refill_at = now;
+    }
+    if (p139_rx.rx_credit_us < P139_RX_CREDIT_US) {
+        if (o) p139_observation_add(&o->rate, 1);
+        return TRUE;
+    }
+    p139_rx.rx_credit_us -= P139_RX_CREDIT_US;
     p139_rx.received = TRUE;
     p139_rx.ssrc = ssrc;
     p139_rx.sequence = sequence;
-    p139_rx.next_rx = now + P139_FRAME_US / 2;
     ++p139_rx.packets;
     if (o) {
         p139_observation_add(&o->accepted, 1);
@@ -1283,11 +1298,17 @@ p139_receive_audio(const guint8 *packet, guint len)
         line[prefix + 2 * i] = p139_hex[value >> 4];
         line[prefix + 2 * i + 1] = p139_hex[value & 15];
     }
-    line[prefix + P139_SAMPLES * 2] = '\n';
+    /* Retain the RTP sample clock with the decoded RX record. The Python
+     * consumer still accepts legacy records; the browser wire format is unchanged. */
+    guint32 timestamp = ((guint32)packet[12] << 24) | ((guint32)packet[13] << 16) |
+        ((guint32)packet[14] << 8) | packet[15];
+    int suffix = snprintf(line + prefix + P139_SAMPLES * 2,
+        sizeof(line) - prefix - P139_SAMPLES * 2, " %u\n", timestamp);
+    int line_len = prefix + P139_SAMPLES * 2 + suffix;
     /* This fixed record fits within PIPE_BUF and stdout has a single writer. */
-    ssize_t written = write(STDOUT_FILENO, line, prefix + P139_SAMPLES * 2 + 1);
+    ssize_t written = write(STDOUT_FILENO, line, line_len);
     if (o) {
-        if (written == prefix + P139_SAMPLES * 2 + 1) {
+        if (written == line_len) {
             p139_observation_add(&o->ipc_ok, 1);
             if (!o->first_ipc) o->first_ipc = now;
         } else p139_observation_add(&o->ipc_failed, 1);

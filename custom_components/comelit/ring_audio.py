@@ -72,6 +72,7 @@ class RingAudioCapture:
         self.frames: list[tuple[float, bytes]] = []
         self.anchors: dict[tuple[int, int], VideoAnchor] = {}
         self.next_at: float | None = None
+        self.last_rtp_timestamp: int | None = None
         self.video_finished_at: float | None = None
         self.active = False
         # Recording-only, accepted PCM callback timing; not native ingress,
@@ -118,17 +119,39 @@ class RingAudioCapture:
         if (now >= self.deadline or not isinstance(pcm, bytes)
                 or len(pcm) != _FRAME_BYTES or len(self.frames) >= self.seconds * 50):
             return
-        # The existing IPC has no RTP PTS. Use 20 ms frames, preserving arrival
-        # gaps larger than jitter, and never compress or extend the capture.
+        # Anchor the actual RTP sample clock at the first admitted callback.
+        # The clock is scoped to this native owner, never to the browser or
+        # another call. Consecutive samples preserve burst order and losses
+        # even when arrival intervals are much shorter than 20 ms.
         received_start = max(self.started, now - _SAMPLES / _RATE)
+        rtp = getattr(self.owner, "audio_frame_rtp_timestamp", None)
+        if type(rtp) is not int or not 0 <= rtp <= 0xFFFFFFFF:
+            rtp = None
         at = self.next_at
-        reanchored = at is not None and received_start - at > 0.10
-        if at is None or reanchored:
+        reanchored = False
+        if at is None:
             at = received_start
+        elif rtp is not None and self.last_rtp_timestamp is not None:
+            delta = (rtp - self.last_rtp_timestamp) & 0xFFFFFFFF
+            predicted = at + (delta - _SAMPLES) / _RATE
+            # A single RTP discontinuity must not fabricate silence far into
+            # the future, overwrite old PCM, or extend the capture window.
+            if (0 < delta <= self.seconds * _RATE and delta % _SAMPLES == 0
+                    and received_start - 0.50 <= predicted <= received_start + 0.125):
+                at = predicted
+            else:
+                at = max(at, received_start)
+                reanchored = True
+        elif received_start - at > 0.10:
+            # Backward-compatible legacy helper (no RTP clock); do not infer
+            # individual lost packets from arrival jitter alone.
+            at = received_start
+            reanchored = True
         if at >= self.deadline:
             return
         self.frames.append((at, pcm))
         self.next_at = at + _SAMPLES / _RATE
+        self.last_rtp_timestamp = rtp
         # Observability must not affect media or the existing arrival clock.
         try:
             phase = getattr(self.owner, "call_phase", None)
