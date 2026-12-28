@@ -815,6 +815,8 @@ class NativeMediaReservation:
         self.opened = asyncio.Event()
         self.finished = asyncio.Event()
         self.inactive = asyncio.Event()
+        # Only the existing exact-generation remote-release path sets idle.
+        self.call_ended = asyncio.Event()
         self.media_stop_done = asyncio.Event()
         self.media_close_confirmed = False
         self.ready = False
@@ -921,6 +923,8 @@ class NativeMediaReservation:
 
     def set_audio_call_phase(self, phase: str) -> None:
         self.call_phase = phase
+        if phase == "idle":
+            self.call_ended.set()
         if phase != "in_call":
             if self.audio_mic is not None:
                 self.audio_release_mic(self.audio_mic)
