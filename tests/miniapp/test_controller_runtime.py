@@ -7247,13 +7247,13 @@ def test_opted_in_extended_ring_allows_inactive_recorder_to_finalize(tmp_path):
         assert await coordinator.async_start_for_ring(
             {"door": "entrance", "event_id": "evt_extended_grace"}, owner=owner)
         await asyncio.wait_for(recorder.started.wait(), timeout=1)
-        assert recorder.target_seconds == 35
+        assert recorder.target_seconds == 120
         owner.inactive.set()
         await asyncio.wait_for(asyncio.shield(coordinator._task), timeout=1)
 
     asyncio.run(run())
     result = coordinator.status()["recording_result"]
-    assert result["duration_target_seconds"] == 35
+    assert result["duration_target_seconds"] == 120
     assert result["state"] == "truncated"  # shorter physical call, still finalized
     assert (tmp_path / "comelit/rings/evt_extended_grace/recording.mp4").read_bytes() == b"finalized"
     assert calls == [("acquire", owner), ("retire", owner)]
@@ -7290,10 +7290,254 @@ def test_extended_ring_grace_is_bounded_and_explicit_stop_ends_wait(tmp_path, mo
         await asyncio.wait_for(asyncio.shield(coordinator._task), timeout=1)
         assert not coordinator.running
         assert coordinator.status()["recording_result"]["state"] == "truncated"
-        assert recorder.target_seconds == 35
+        assert recorder.target_seconds == 120
 
     async def run():
         await one_run("evt_bounded_grace", False)
         await one_run("evt_stop_grace", True)
 
     asyncio.run(run())
+
+# The extended mode retains HA's existing recorder. This fixture implements
+# the HA 2026.12.3 cleanup contract: remove the exact output, wake its existing
+# writer, and finalize the staged file. HLS must survive all paths.
+class _CallBoundHAStream:
+    def __init__(self):
+        self.hls = object()
+        self.current = {"hls": self.hls}
+        self.started = asyncio.Event()
+        self.cleaned = asyncio.Event()
+        self.removed = []
+        self.timeout = None
+        self.path = None
+
+    def outputs(self):
+        return self.current.copy()
+
+    async def async_record(self, path, duration, lookback):
+        assert lookback == 0
+        self.path = Path(path)
+        self.timeout = duration
+        self.recorder = types.SimpleNamespace(video_path=path)
+        self.current["recorder"] = self.recorder
+        self.started.set()
+        await self.cleaned.wait()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_bytes(b"finalized-existing-ha-output")
+
+    async def remove_provider(self, provider):
+        assert self.current["recorder"] is provider
+        self.removed.append(provider)
+        del self.current["recorder"]
+        self.cleaned.set()
+
+
+def _extended_ha_provider(ring_media_mod, stream, owner, revision):
+    # Real provider entry point; no new native calls or unrelated providers.
+    manager = types.SimpleNamespace(owner=owner)
+    provider = ring_media_mod.HAStreamMediaProvider(
+        types.SimpleNamespace(), manager, object(),
+        record_visitor_audio=lambda: True,
+        record_visitor_audio_full_clip=lambda: True,
+        record_visitor_audio_extended_clip=lambda: True,
+        record_visitor_audio_revision=lambda: revision[0],
+    )
+    provider._stream = stream
+    return provider
+
+
+def test_extended_ha_recorder_verified_release_finalizes_only_exact_output(tmp_path):
+    mod = _ring_media_mod()
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "call/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=mod.RECORDING_EXTENDED_TARGET_SECONDS,
+            stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        assert stream.timeout == 120 and stream.path != path
+        assert stream.path.parent.parent == path.parent
+        assert not path.exists()
+        # A scoped release arrives while the media lease is still present.
+        # The existing HA recorder must be explicitly finalized, not canceled.
+        owner.call_ended.set()
+        assert await asyncio.wait_for(pending, 1) == "completed"
+        assert not owner.inactive.is_set()
+        assert stream.removed == [stream.recorder]
+        assert stream.current == {"hls": stream.hls}
+        assert path.read_bytes() == b"finalized-existing-ha-output"
+        assert provider.last_recording_ended_normally
+        assert provider.last_completed_video_path == path
+        assert not list(path.parent.glob(".ring-video-*"))
+
+    asyncio.run(run())
+
+
+def test_extended_ha_recorder_opt_in_revocation_and_explicit_stop(tmp_path):
+    mod = _ring_media_mod()
+
+    async def one_run(revoke):
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        revision = [1]
+        provider = _extended_ha_provider(mod, stream, owner, revision)
+        path = tmp_path / str(revoke) / "recording.mp4"
+        stop = asyncio.Event()
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=mod.RECORDING_EXTENDED_TARGET_SECONDS,
+            stop_event=stop, owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        if revoke:
+            revision[0] += 1
+            assert await asyncio.wait_for(pending, 1) == "completed"
+            # Already-captured video only; no extended audio was admitted.
+            assert path.exists()
+        else:
+            stop.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, 1)
+            assert not path.exists()  # unpublished private output was canceled
+        assert not provider.last_recording_ended_normally
+        assert stream.removed == [stream.recorder]
+        assert stream.current == {"hls": stream.hls}
+        assert not list(path.parent.glob(".ring-video-*"))
+
+    async def run():
+        await one_run(True)
+        await one_run(False)
+    asyncio.run(run())
+
+
+def test_extended_ha_recorder_cap_does_not_stop_call_and_preserves_newer_output(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    monkeypatch.setattr(mod, "RECORDING_OUTPUT_FINALIZE_SECONDS", .05)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(inactive=asyncio.Event(), call_ended=asyncio.Event())
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "cap.mp4"
+        # Tiny cap drives the same production wrapper's monotonic timeout.
+        reason = await asyncio.wait_for(provider._async_record_extended(
+            stream, path, target_seconds=.01, stop_event=asyncio.Event(),
+            owner=owner, allowed=lambda: True), 1)
+        assert reason == "cap" and path.exists()
+        assert not owner.inactive.is_set() and not owner.call_ended.is_set()
+        assert stream.removed == [stream.recorder]
+        assert stream.current == {"hls": stream.hls}
+
+        second = _CallBoundHAStream()
+        provider._stream = second
+        path = tmp_path / "stale.mp4"
+        pending = asyncio.create_task(provider._async_record_extended(
+            second, path, target_seconds=120, stop_event=asyncio.Event(),
+            owner=owner, allowed=lambda: True))
+        await asyncio.wait_for(second.started.wait(), 1)
+        # Replace the output with another object, even with the same path.
+        await asyncio.sleep(0)
+        replacement = types.SimpleNamespace(video_path=str(path))
+        second.current["recorder"] = replacement
+        owner.call_ended.set()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(pending, 1)
+        assert second.removed == []
+        assert second.current["recorder"] is replacement
+        assert second.current["hls"] is second.hls
+        assert not path.exists()
+
+    asyncio.run(run())
+
+
+def test_extended_ha_recording_default_does_not_stage_or_remove_output(tmp_path):
+    mod = _ring_media_mod()
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "default/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=20, stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        assert stream.timeout == 20 and stream.path == path
+        stream.cleaned.set()  # HA's ordinary recorder completes independently
+        assert await asyncio.wait_for(pending, 1) == "completed"
+        assert not stream.removed
+        assert path.exists() and not list(path.parent.glob(".ring-video-*"))
+
+    asyncio.run(run())
+
+
+def test_verified_call_end_event_is_distinct_from_media_inactive():
+    mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_extended_call_end_runtime"
+    )._load_component_module(str(ROOT), "runtime")
+    owner = mod.NativeMediaReservation(None, 1)
+    owner.set_audio_call_phase("in_call")
+    owner.set_audio_call_phase("ending")
+    assert not owner.call_ended.is_set()
+    owner.revoke_readiness()
+    assert owner.inactive.is_set() and not owner.call_ended.is_set()
+    owner.set_audio_call_phase("idle")
+    assert owner.call_ended.is_set()
+
+
+def test_extended_coordinator_verified_short_call_is_completed(tmp_path):
+    controller, hass = _controller()
+    mod = _ring_media_mod()
+
+    class Manager(_FakeRingManager):
+        async def async_acquire(self, *, panel, reason, owner=None):
+            return await super().async_acquire(panel=panel, reason=reason)
+        async def async_release(self, *, reason, owner=None):
+            return await super().async_release(reason=reason)
+
+    class Recorder:
+        last_failure_reason = None
+        last_recording_ended_normally = False
+        started = asyncio.Event()
+
+        async def async_record_mp4(self, path, *, target_seconds, stop_event, owner=None):
+            assert target_seconds == 120
+            self.started.set()
+            await owner.call_ended.wait()
+            self.last_recording_ended_normally = True
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"short-but-complete")
+            return "completed"
+
+    recorder = Recorder()
+    manager = Manager()
+    coordinator = mod.RingMediaCoordinator(
+        hass, manager, snapshot_provider=_FakeSnapshotProvider(),
+        recording_provider=recorder, media_root=tmp_path,
+        extended_recording_enabled=lambda: True,
+        task_factory=lambda coro, name: asyncio.create_task(coro, name=name),
+    )
+
+    async def run():
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(), released=False)
+        assert await coordinator.async_start_for_ring(
+            {"door": "entrance", "event_id": "evt_short_verified"}, owner=owner)
+        await asyncio.wait_for(recorder.started.wait(), 1)
+        owner.call_ended.set()
+        await asyncio.wait_for(asyncio.shield(coordinator._task), 1)
+        assert not owner.inactive.is_set()
+    asyncio.run(run())
+    assert coordinator.status()["recording_result"]["state"] == "completed"
+    assert coordinator.status()["ring_end_reason"] == "remote_closed"
+    assert manager.release_calls == ["ring_media"]
+    assert manager.force_stop_calls == []
