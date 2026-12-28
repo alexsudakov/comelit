@@ -1732,6 +1732,7 @@ class _HAEntranceRequest(dict):
 
     def __init__(self, *, allow=True, signed=True, same_origin=True):
         super().__init__(hass_user=types.SimpleNamespace(
+            id="ha-fixture-user",
             permissions=types.SimpleNamespace(
                 check_entity=lambda entity, policy: (
                     allow and entity == "camera.comelit_entrance" and policy == "read"
@@ -2367,7 +2368,7 @@ def test_attached_call_end_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         reason = "intercom_media_ended" if hangup else "client_close"
-        if followup == "unconfirmed":
+        if followup == "unconfirmed" and hangup:
             reason = "intercom_media_uncertain"
         assert len(summaries) == 1 and f"reason={reason}" in summaries[0]
     if followup == "activity_timeout":
@@ -2376,19 +2377,22 @@ def test_attached_call_end_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         assert len(summaries) == 1 and "reason=viewer_inactive" in summaries[0]
-    assert len(sent) == int(expected)
+    assert len(sent) == int(expected and hangup)
     result_type = "hangup_result" if hangup else "app_exit_result"
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
                if r["type"] == result_type]
-    assert results == (
-        [{"type": result_type, "released": expected and followup != "unconfirmed"}]
-        if expected or followup == "permission_revoked" else []
-    )
+    result = {
+        "type": result_type,
+        "released": expected and (not hangup or followup != "unconfirmed"),
+    }
+    if expected and not hangup:
+        result["release_scope"] = "viewer"
+    assert results == ([result] if expected or followup == "permission_revoked" else [])
     if expected:
         action = message["type"]
         assert caplog.text.count(f"call_exit received={action} attached=True") == 1
         if followup != "cancel_result":
-            released = followup != "unconfirmed"
+            released = not hangup or followup != "unconfirmed"
             assert f"call_exit {action} released={released} sent=True" in caplog.text
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
@@ -6862,7 +6866,8 @@ def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(m
                 sock.command({"type": "app_exit"})
                 await asyncio.wait_for(task, timeout=2)
                 await _wait_for(lambda: registry.active_count() == 0, ticks=100)
-                assert exits == [owner]
+                assert exits == []
+                assert {"type": "app_exit_result", "released": True, "release_scope": "viewer"} in _json_texts(sock)
                 assert len(opened) == 1
                 assert not any(x["type"] == "video_retry_ready" for x in _json_texts(sock))
                 assert not owner.audio_mic_enabled and not owner.audio_listeners
@@ -6889,7 +6894,8 @@ def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(m
                     assert "decoder_seed" not in ack
                     assert first_frame.payload == idr
             assert opened == [str(coordinator.attached_transport.miniapp_slot_sdp_path(3 if panel_seed else 0))] * 2
-            assert coordinator.attached_transport.activate_miniapp_output_calls == 1
+            assert coordinator.attached_transport.activate_miniapp_output_calls == 2
+            assert coordinator.attached_transport.deactivate_miniapp_output_calls == 1
             assert manager.acquire_calls == []
             assert owner.audio_mic_enabled
             assert registry.active_count() == 1

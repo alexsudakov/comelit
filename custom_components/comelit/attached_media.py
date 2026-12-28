@@ -120,7 +120,26 @@ def _remove_local_sdps() -> None:
 
 
 def _udp_listener_bound(port: int) -> bool:
+    """Prove the local SDP receiver is in this HA process, not another app.
+
+    A preflight bind is not ownership: another process may claim the port
+    before PyAV. Reject any matching UDP socket that is not one of our open
+    descriptors (including shared/reused socket cases).
+    """
     expected = f":{port:04X}"
+    owned_inodes: set[str] = set()
+    try:
+        for fd in Path("/proc/self/fd").iterdir():
+            try:
+                link = str(fd.readlink())
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                owned_inodes.add(link[8:-1])
+    except OSError:
+        return False
+
+    bound_inodes: set[str] = set()
     for path in ("/proc/net/udp", "/proc/net/udp6"):
         try:
             lines = Path(path).read_text(encoding="ascii").splitlines()
@@ -129,8 +148,10 @@ def _udp_listener_bound(port: int) -> bool:
         for line in lines[1:]:
             fields = line.split()
             if len(fields) > 1 and fields[1].upper().endswith(expected):
-                return True
-    return False
+                if len(fields) <= 9 or not fields[9].isdecimal():
+                    return False
+                bound_inodes.add(fields[9])
+    return bool(bound_inodes) and bound_inodes <= owned_inodes
 
 
 async def async_wait_for_udp_listener(
@@ -375,7 +396,9 @@ class ComelitAttachedRingMediaTransport:
                 return
             try:
                 await shim.async_deactivate_output_port(port)
-            except RuntimeError:
+            except RuntimeError as exc:
+                if str(exc) != "h264_recovery_rtp_shim_not_running":
+                    raise
                 return
 
     async def async_wait_inactive(self, timeout: float) -> bool:

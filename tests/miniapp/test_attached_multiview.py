@@ -6,6 +6,9 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import types
+import socket
+import subprocess
 
 import pytest
 
@@ -174,11 +177,14 @@ def test_four_authenticated_ring_viewers_share_native_upstream_and_one_answer(mo
         view = base.views_mod.MiniAppCameraWebCodecsView(controller)
         tasks = []
 
+        ha_requests = []
+
         async def open_view(token=None, *, ha=False):
             index = len(Socket.instances)
             if ha:
                 request = base._HAEntranceRequest()
                 request["hass_user"].id = "ha-user"
+                ha_requests.append(request)
                 coroutine = base.views_mod.HAEntranceWebCodecsView(controller).get(request, entrance)
             else:
                 coroutine = view.get(Request(token), entrance)
@@ -188,6 +194,17 @@ def test_four_authenticated_ring_viewers_share_native_upstream_and_one_answer(mo
             return task, sock
 
         try:
+            unbound = types.SimpleNamespace(
+                native_owner=owner, control_identity=None, released=False,
+                session=coordinator.attached_session,
+            )
+            assert not controller.attached_control_current(unbound)
+            assert not controller.request_attached_answer("ring-1", unbound)
+            request = base._HAEntranceRequest()
+            request["hass_user"].id = None
+            with pytest.raises(base.views_mod.web.HTTPForbidden):
+                await base.views_mod.HAEntranceWebCodecsView(controller).get(request, entrance)
+            assert registry.active_count() == 0 and not opened
             clients = []
             for token in [panel_token, *tokens[:3]]:
                 task, sock = await open_view(token)
@@ -272,8 +289,16 @@ def test_four_authenticated_ring_viewers_share_native_upstream_and_one_answer(mo
             assert ha_ready[0]["binding"] is None and not ha_ready[0]["audio_tx"]
             await wait(lambda: len(ha_sock.binaries) == 1)
             assert transport.miniapp_active_slots == {0, 1, 2, 3}
-            ha_sock.peer_close()
-            await asyncio.wait_for(ha_task, timeout=2)
+            ha_request = ha_requests[-1]
+            # Read access alone never authorizes an observer to park a call.
+            park_request = base._HAEntranceRequest(signed=False)
+            park_request["hass_user"].id = "ha-user"
+            park_request.query["event_id"] = "ring-1"
+            with pytest.raises(base.views_mod.web.HTTPConflict):
+                await base.views_mod.HAEntranceWebCodecsView(controller).post(park_request, entrance)
+            ha_request["hass_user"].permissions.check_entity = lambda *_: False
+            with pytest.raises(base.views_mod.web.HTTPForbidden):
+                await asyncio.wait_for(ha_task, timeout=3)
             await wait(lambda: registry.active_count() == 3)
             assert transport.miniapp_active_slots == {0, 1, 3}
             assert owner.audio_mic is winner and not ends
@@ -288,8 +313,11 @@ def test_four_authenticated_ring_viewers_share_native_upstream_and_one_answer(mo
 
             # A socket drop releases only the mic for that socket, not the
             # answering principal. Rejoining the same user is not a takeover.
-            winner.peer_close()
+            winner.command({"type": "app_exit"})
             await asyncio.wait_for(clients[2][0], timeout=2)
+            assert messages(winner, "app_exit_result")[0] == {
+                "type": "app_exit_result", "released": True, "release_scope": "viewer",
+            }
             await wait(lambda: registry.active_count() == 1)
             assert owner.audio_mic is None and not ends
             rejoin_task, rejoin = await open_view(tokens[1])
@@ -347,3 +375,116 @@ def test_slot_sdps_are_distinct_local_only_and_cleaned(monkeypatch, tmp_path):
         assert f"m=video {attached._miniapp_slot(i)[0]} RTP/AVP 99" in data
     attached._remove_local_sdps()
     assert not list(tmp_path.iterdir())
+
+
+def test_uncertain_answer_keeps_first_principal_and_no_implicit_takeover():
+    controller, hass = base._controller(surveillance_label="Outside")
+    coordinator = base._install_attached_ring_coordinator(hass, inbound_call=True)
+    runtime = hass.data[base.controller_mod.DOMAIN][base.controller_mod.DATA_RUNTIMES]["entry-1"]
+    owner = runtime.attached_media_owner
+    owner.answer_requested = False
+    owner.call_phase = "ringing"
+    owner.audio_notify = lambda: None
+    attempts = []
+
+    def uncertain(candidate):
+        attempts.append(candidate)
+        candidate.answer_requested = True
+        return False
+
+    runtime.request_attached_answer = uncertain
+    async def run():
+        target = controller.get_webcodecs_camera_target("camera.comelit_entrance")
+        a = await controller.acquire_attached_webcodecs_entrance(
+            target, "ring-1", owner, lambda: True, slot=0,
+            control_identity=("telegram", 12345678, 424242),
+        )
+        b = await controller.acquire_attached_webcodecs_entrance(
+            target, "ring-1", owner, lambda: True, slot=1,
+            control_identity=("telegram", 12345678, 424243),
+        )
+        await a.wait_activation()
+        await b.wait_activation()
+        assert controller.attached_may_end_call(a)
+        assert not controller.attached_may_end_call(a, for_park=True)
+        assert not controller.request_attached_answer("ring-1", a)
+        assert not controller.request_attached_answer("ring-1", b)
+        assert attempts == [owner]
+        assert controller.attached_control_current(a)
+        assert not controller.attached_control_current(b)
+        assert not controller.attached_may_end_call(b)
+        await a.release()
+        assert not controller.attached_control_current(b)
+        await b.release()
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs socket ownership proof")
+def test_udp_probe_refuses_unrelated_late_listener():
+    attached = base._attached_media_mod()
+    # Real unicast socket owned by this process is recognized.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as own:
+        own.bind(("127.0.0.1", 0))
+        assert attached._udp_listener_bound(own.getsockname()[1])
+
+    # The previously unbound port now belongs to another process. A procfs
+    # port-only probe would incorrectly authorize activation; inode proof must not.
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
+         "s.bind(('127.0.0.1',0)); print(s.getsockname()[1],flush=True); sys.stdin.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        port = int(proc.stdout.readline().strip())
+        assert not attached._udp_listener_bound(port)
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        proc.wait(timeout=3)
+
+
+def test_failed_sink_retirement_stays_quarantined_until_proven_off():
+    controller, hass = base._controller(surveillance_label="Outside")
+    coordinator = base._install_attached_ring_coordinator(hass, inbound_call=True)
+    transport = coordinator.attached_transport
+    owner = transport.owner
+    attempts = []
+    can_retire = False
+    original = transport.async_deactivate_miniapp_output
+
+    async def flaky(*, owner, slot=0):
+        attempts.append(slot)
+        if not can_retire:
+            raise RuntimeError("deactivation_uncertain")
+        await original(owner=owner, slot=slot)
+
+    transport.async_deactivate_miniapp_output = flaky
+
+    async def run():
+        nonlocal can_retire
+        lease = await controller.acquire_attached_webcodecs_entrance(
+            controller.get_webcodecs_camera_target("camera.comelit_entrance"),
+            "ring-1", owner, lambda: True, slot=2,
+        )
+        await lease.wait_activation()
+        assert 2 in transport.miniapp_active_slots
+        with pytest.raises(RuntimeError, match="deactivation_uncertain"):
+            await lease.release()
+        assert not lease.output_retired
+        task = asyncio.create_task(lease.ensure_output_retired())
+        # All bounded retries failed; the old native owner's terminal signal is
+        # required before trying once more. Until then the slot is quarantined.
+        for _ in range(20):
+            if len(attempts) >= 4:
+                break
+            await asyncio.sleep(0.05)
+        assert len(attempts) == 4 and not task.done()
+        assert 2 in transport.miniapp_active_slots and not lease.output_retired
+        can_retire = True
+        owner.finished.set()
+        assert await asyncio.wait_for(task, timeout=1)
+        assert lease.output_retired and 2 not in transport.miniapp_active_slots
+
+    asyncio.run(run())
