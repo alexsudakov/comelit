@@ -342,7 +342,7 @@ class Issue319MediaOwnerCallAdapterTests(unittest.TestCase):
         # independent byte-level pin for both packaged helpers.
         expected = {
             "comelit-media": "b046e50bc9927c8947e9811cee20276d945c989389abe5ac37a6ee46a5416dab",
-            "comelit-v4": "58d11a60bb8b883663e9dc1b74bb1aaba093b70b406b04d448a4c084c4ca68f9",
+            "comelit-v4": "1911e586b86e6e16e02a0089c45256328a16184ea29209e204d0798d2de21822",
         }
         native = ROOT.parent / "custom_components" / "comelit" / "native"
         for name, digest in expected.items():
