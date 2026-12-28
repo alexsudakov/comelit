@@ -465,3 +465,45 @@ def test_extended_clip_has_explicit_capture_cap_and_late_answer_coverage():
     legacy = ring.RingAudioCapture(owner, lambda: True, clock=lambda: 100.,
         wall=lambda: 100., seconds=35, extended_clip=True)
     assert legacy.deadline == 120.
+
+
+def test_extended_clip_real_mp4_retains_late_visitor_audio_and_video(tmp_path):
+    import struct
+    av = pytest.importorskip("av")
+    path = tmp_path / "extended-recording.mp4"
+    make_video(av, path, frames=600)  # 40 s, real H.264 mux
+    original = path.read_bytes()
+    owner = Owner()
+    clock = [100.]
+    cap = ring.RingAudioCapture(owner, lambda: True, clock=lambda: clock[0],
+        wall=lambda: 100., seconds=35, full_clip=True, extended_clip=True)
+    assert cap.start()
+    pcm = struct.pack("<160h", *([4000] * 8 + [-4000] * 8) * 10)
+    for i in range(600):
+        clock[0] = 123.02 + i * .02
+        owner.audio_frame_rtp_timestamp = i * 160
+        cap.receive(pcm)
+    cap.anchors[(1, 1)] = ring.VideoAnchor(
+        SimpleNamespace(complete=True, data_size_with_init=len(original),
+                        init=b"", get_data=lambda: original), 100.)
+    result = ring.stage_ring_audio(path, cap)
+    assert isinstance(result, ring.StagedRingAudio)
+    assert path.read_bytes() == original
+    assert result.publish(path) == "aac_added"
+    with av.open(str(path)) as f:
+        assert len(f.streams.video) == len(f.streams.audio) == 1
+        assert abs(float(f.streams.video[0].duration * f.streams.video[0].time_base) - 40.) < .1
+        levels = []
+        last = 0.
+        for frame in f.decode(audio=0):
+            timestamp = float(frame.pts * frame.time_base)
+            last = timestamp + frame.samples / frame.sample_rate
+            amplitudes = struct.unpack_from(f"<{frame.samples}f", bytes(frame.planes[0]))
+            levels.append((timestamp, max(map(abs, amplitudes))))
+        assert 39.9 <= last <= 40.1
+    def peak(a, b):
+        return max(v for t, v in levels if a <= t < b)
+    assert peak(21, 22) < .02
+    assert peak(24, 25) > .05
+    assert peak(33, 34) > .05
+    assert peak(36, 39) < .02
