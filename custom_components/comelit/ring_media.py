@@ -208,7 +208,32 @@ class HAStreamMediaProvider:
         self.last_recording_finished_at: float | None = None
         self.last_completed_video_path: Path | None = None
         self.last_recording_ended_normally = False
+        self._extended_publication_guard: Callable[[], bool] | None = None
+        self._extended_publication_identity: tuple[int, int, int] | None = None
         self._extended_finalizers: set[asyncio.Future] = set()
+
+    def extended_delivery_permitted(self, path: Path) -> bool:
+        """Recheck exact extended consent at the recording event boundary."""
+        guard = self._extended_publication_guard
+        if guard is None or self.last_completed_video_path != path:
+            return True  # ordinary/default recording or no extended publication
+        try:
+            if guard():
+                return True
+        except Exception:
+            pass
+        # This is our unique generated artifact, not a user file. Suppress
+        # delivery and unlink only the identity we actually published.
+        try:
+            stat = path.stat()
+            if (stat.st_ino, stat.st_size, stat.st_mtime_ns) == self._extended_publication_identity:
+                path.unlink()
+        except OSError:
+            _LOGGER.warning("Comelit ring revoked extended output cleanup failed")
+        self.last_completed_video_path = None
+        self.last_recording_ended_normally = False
+        self.last_failure_reason = "extended_recording_consent_revoked"
+        return False
 
     @property
     def stream(self) -> Any | None:
@@ -493,6 +518,8 @@ class HAStreamMediaProvider:
         self.last_recording_finished_at = None
         self.last_completed_video_path = None
         self.last_recording_ended_normally = False
+        self._extended_publication_guard = None
+        self._extended_publication_identity = None
         config = getattr(self._hass, "config", None)
         is_allowed_path = getattr(config, "is_allowed_path", None)
         if callable(is_allowed_path) and not is_allowed_path(str(path)):
@@ -722,9 +749,26 @@ class HAStreamMediaProvider:
                     except Exception:
                         result = "mux_worker_failed"
                     if isinstance(result, StagedRingAudio):
+                        # Validate the staged AAC container, including encoder
+                        # priming/padding, before replacing the verified raw
+                        # private video. Fall back to the raw video on failure.
+                        within_mux_bound = True
+                        if extended_recording:
+                            try:
+                                within_mux_bound = await self._hass.async_add_executor_job(
+                                    validate_extended_video_bound, result.path,
+                                    RECORDING_EXTENDED_MAX_VIDEO_SECONDS)
+                            except asyncio.CancelledError:
+                                result.discard()
+                                raise
+                            except Exception:
+                                within_mux_bound = False
                         # No await between the current consent check and atomic
                         # rename. The coordinator publishes only after this returns.
-                        if capture.permitted():
+                        if not within_mux_bound:
+                            result.discard()
+                            outcome = "aac_extended_bound_unverified"
+                        elif capture.permitted():
                             outcome = result.publish(record_path)
                         else:
                             result.discard()
@@ -741,8 +785,23 @@ class HAStreamMediaProvider:
                     if not extended_allowed():
                         self.last_failure_reason = "extended_recording_consent_revoked"
                         return RECORDING_STATE_FAILED
+                    # Exact final file proof after the optional mux/fallback.
+                    if not await self._hass.async_add_executor_job(
+                            validate_extended_video_bound, record_path,
+                            RECORDING_EXTENDED_MAX_VIDEO_SECONDS):
+                        self.last_failure_reason = "extended_video_bound_unverified"
+                        return RECORDING_STATE_FAILED
+                    if stop_event.is_set():
+                        raise asyncio.CancelledError
+                    if not extended_allowed():
+                        self.last_failure_reason = "extended_recording_consent_revoked"
+                        return RECORDING_STATE_FAILED
+                    stat = record_path.stat()
+                    identity = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
                     os.replace(record_path, path)
                     self.last_completed_video_path = path
+                    self._extended_publication_guard = extended_allowed
+                    self._extended_publication_identity = identity
                     self.last_recording_ended_normally = extended_reason == "call_ended"
                 return RECORDING_STATE_COMPLETED
             self.last_failure_reason = "recording_file_missing"
@@ -1400,6 +1459,11 @@ class RingMediaCoordinator:
         *,
         reason: str | None = None,
     ) -> None:
+        if self._extended_for_ring and state in (RECORDING_STATE_COMPLETED, RECORDING_STATE_TRUNCATED):
+            permitted = getattr(self._recording_provider, "extended_delivery_permitted", None)
+            if callable(permitted) and not permitted(paths.recording_path):
+                state = RECORDING_STATE_FAILED
+                reason = "extended_recording_consent_revoked"
         payload: dict[str, object] = {
             ATTR_EVENT_ID: event_id,
             ATTR_DOOR: door,
