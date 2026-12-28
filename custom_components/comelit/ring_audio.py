@@ -293,21 +293,35 @@ class RingAudioCapture:
 
 
 def validate_extended_video_bound(path: Path, maximum_seconds: int) -> bool:
-    """Bound the *published* extended MP4 presentation, not just wall time.
+    """Bound the *published* extended MP4, video AND any AAC presentation.
 
     HA may retain the final whole segment. Refuse an unverified/malformed
     duration or oversized presentation rather than silently exceed the
-    explicit bounded margin. Packet-only walk; no video decoding.
+    explicit bounded margin. Packet-only walk; no video decoding. Check
+    container and each declared stream duration when present as well as all
+    actual packet ranges. Conservative on encoder priming/padding: a mux
+    over the bound is discarded and the verified raw video can still publish.
     """
     try:
         import av
         with av.open(str(path), mode="r") as source:
-            if len(source.streams.video) != 1:
+            if len(source.streams.video) != 1 or len(source.streams.audio) > 1:
+                return False
+            if len(source.streams) != 1 + len(source.streams.audio):
+                return False
+            if source.duration is not None and not 0 < Fraction(source.duration, av.time_base) <= maximum_seconds:
                 return False
             first: Fraction | None = None
             end: Fraction | None = None
             count = 0
-            for packet in source.demux(video=0):
+            counts: dict[int, int] = {}
+            for stream in source.streams:
+                if stream.duration is not None:
+                    tick = Fraction(stream.time_base)
+                    if tick <= 0 or not 0 < stream.duration * tick <= maximum_seconds:
+                        return False
+                counts[stream.index] = 0
+            for packet in source.demux():
                 if not packet.size:
                     continue
                 count += 1
@@ -315,18 +329,19 @@ def validate_extended_video_bound(path: Path, maximum_seconds: int) -> bool:
                         or packet.time_base is None or packet.duration is None or packet.duration <= 0):
                     return False
                 tick = Fraction(packet.time_base)
-                if tick <= 0:
+                if tick <= 0 or packet.stream.index not in counts:
                     return False
+                counts[packet.stream.index] += 1
                 pts = packet.pts * tick
                 packet_end = (packet.pts + packet.duration) * tick
                 first = pts if first is None else min(first, pts)
                 end = packet_end if end is None else max(end, packet_end)
                 if end - first > maximum_seconds:
                     return False
-            return first is not None and end is not None and 0 < end - first <= maximum_seconds
+            return (first is not None and end is not None
+                    and all(counts.values()) and 0 < end - first <= maximum_seconds)
     except Exception:
         return False
-
 
 def _fingerprint(packets: list[Any]) -> tuple[bytes, ...]:
     return tuple(sha256(bytes(packet)).digest() for packet in packets[:3])
