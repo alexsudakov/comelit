@@ -152,10 +152,12 @@ async def run(directory: Path, work: Path) -> None:
         add_provider = ns["add_provider"]
         _ha_remove_provider = ns["remove_provider"]
 
-        def __init__(self, *, late=False):
+        def __init__(self, *, late=False, with_hls=True):
             self.hass = FakeHass()
-            self.hls = object()
-            self._outputs = {"hls": self.hls}
+            self.hls = types.SimpleNamespace(get_segments=lambda: [])
+            self._outputs = {"hls": self.hls} if with_hls else {}
+            self.with_hls = with_hls
+            self.stop_count = 0
             self.dynamic_stream_settings = types.SimpleNamespace(
                 preload_stream=False, orientation=core.Orientation.NO_TRANSFORM)
             self._stream_settings = core.STREAM_SETTINGS_NON_LL_HLS
@@ -167,7 +169,8 @@ async def run(directory: Path, work: Path) -> None:
             pass
 
         async def stop(self):
-            raise AssertionError("existing HLS output was stopped")
+            assert not self.with_hls, "existing HLS output was stopped"
+            self.stop_count += 1
 
         async def start(self):
             self.started.set()
@@ -208,10 +211,11 @@ async def run(directory: Path, work: Path) -> None:
     load("custom_components.comelit.ring_audio", source / "ring_audio.py")
     comelit = load("custom_components.comelit.ring_media", source / "ring_media.py")
 
-    async def one(name, *, with_segment, late=False):
-        stream = StreamFixture(late=late)
-        owner = types.SimpleNamespace(ready=False, stopping=False, inactive=asyncio.Event(),
-            call_ended=asyncio.Event(), audio_listeners=set())
+    async def one(name, *, with_segment, late=False, with_hls=True, visitor_rx=False):
+        stream = StreamFixture(late=late, with_hls=with_hls)
+        owner = types.SimpleNamespace(ready=visitor_rx, stopping=False, inactive=asyncio.Event(),
+            call_ended=asyncio.Event(), audio_listeners=set(), audio_listen=lambda: True,
+            call_phase="in_call" if visitor_rx else "ringing")
         provider = comelit.HAStreamMediaProvider(
             stream.hass, types.SimpleNamespace(owner=owner), object(),
             record_visitor_audio=lambda: True, record_visitor_audio_full_clip=lambda: True,
@@ -229,16 +233,37 @@ async def run(directory: Path, work: Path) -> None:
         if with_segment:
             stream.segment(recorder, 1, put=True)
             await asyncio.sleep(.02)
+        if visitor_rx:
+            listener, = owner.audio_listeners
+            capture = listener.__self__
+            pcm = (b"\\xa0\\x0f" * 8 + b"\\x60\\xf0" * 8) * 10
+            for index in range(10):
+                await asyncio.sleep(.02)
+                owner.audio_frame_rtp_timestamp = index * 160
+                listener(pcm)
+            assert len(capture.frames) == 10
         owner.call_ended.set()
+        if visitor_rx:
+            # Immediate post-release RX is not admitted even before local
+            # recorder cleanup is scheduled.
+            listener(pcm)
+            assert len(capture.frames) == 10
         result = await asyncio.wait_for(pending, 5.)
-        assert stream.outputs() == {"hls": stream.hls}
+        assert stream.outputs() == ({"hls": stream.hls} if with_hls else {})
+        assert stream.stop_count == int(not with_hls)
         assert not owner.inactive.is_set()
         assert not provider._extended_finalizers
         if with_segment:
             assert result == "completed" and provider.last_recording_ended_normally
             with av.open(path) as output:
+                assert bool(output.streams.audio) == visitor_rx
                 frames = list(output.decode(video=0))
             assert len(frames) >= 30
+            if visitor_rx:
+                with av.open(path) as output:
+                    audio = list(output.decode(audio=0))
+                assert audio and any(abs(frame.to_ndarray()).max() > 0.0001 for frame in audio)
+                assert not owner.audio_listeners
             if late:
                 assert stream.late_rearmed and recorder.idle
             print(f"HA_RECORDER_CONTRACT={name}:PASS:frames={len(frames)}")
@@ -250,6 +275,8 @@ async def run(directory: Path, work: Path) -> None:
     await one("short_release", with_segment=True)
     await one("queued_old_callback", with_segment=True, late=True)
     await one("before_first_segment", with_segment=False)
+    await one("last_output_only", with_segment=True, with_hls=False)
+    await one("short_release_visitor_rx", with_segment=True, visitor_rx=True)
 
 
 if __name__ == "__main__":
