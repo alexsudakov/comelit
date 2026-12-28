@@ -7249,7 +7249,7 @@ def test_opted_in_extended_ring_allows_inactive_recorder_to_finalize(tmp_path):
         await asyncio.wait_for(recorder.started.wait(), timeout=1)
         assert recorder.target_seconds == 35
         owner.inactive.set()
-        await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
+        await asyncio.wait_for(asyncio.shield(coordinator._task), timeout=1)
 
     asyncio.run(run())
     result = coordinator.status()["recording_result"]
@@ -7257,3 +7257,43 @@ def test_opted_in_extended_ring_allows_inactive_recorder_to_finalize(tmp_path):
     assert result["state"] == "truncated"  # shorter physical call, still finalized
     assert (tmp_path / "comelit/rings/evt_extended_grace/recording.mp4").read_bytes() == b"finalized"
     assert calls == [("acquire", owner), ("retire", owner)]
+
+
+def test_extended_ring_grace_is_bounded_and_explicit_stop_ends_wait(tmp_path, monkeypatch):
+    controller, hass = _controller()
+    ring_media_mod = _ring_media_mod()
+    # Deterministic short grace in the fixture; production remains 5 seconds.
+    monkeypatch.setattr(ring_media_mod, "RECORDING_FINALIZE_GRACE_SECONDS", .05)
+
+    class Manager(_FakeRingManager):
+        async def async_acquire(self, *, panel, reason, owner=None):
+            return await super().async_acquire(panel=panel, reason=reason)
+        async def async_force_stop(self, *, reason, owner=None):
+            return await super().async_force_stop(reason=reason)
+
+    async def one_run(event_id, explicitly_stop):
+        owner = types.SimpleNamespace(stopping=False, released=True, inactive=asyncio.Event())
+        recorder = _BlockingRecordingProvider()
+        coordinator = ring_media_mod.RingMediaCoordinator(
+            hass, Manager(), snapshot_provider=_FakeSnapshotProvider(),
+            recording_provider=recorder, media_root=tmp_path,
+            extended_recording_enabled=lambda: True,
+            task_factory=lambda coro, name: asyncio.create_task(coro, name=name),
+        )
+        assert await coordinator.async_start_for_ring(
+            {"door": "entrance", "event_id": event_id}, owner=owner)
+        await asyncio.wait_for(recorder.started.wait(), timeout=1)
+        owner.inactive.set()
+        if explicitly_stop:
+            await asyncio.sleep(.001)
+            await coordinator.async_request_stop("shutdown")
+        await asyncio.wait_for(asyncio.shield(coordinator._task), timeout=1)
+        assert not coordinator.running
+        assert coordinator.status()["recording_result"]["state"] == "truncated"
+        assert recorder.target_seconds == 35
+
+    async def run():
+        await one_run("evt_bounded_grace", False)
+        await one_run("evt_stop_grace", True)
+
+    asyncio.run(run())
