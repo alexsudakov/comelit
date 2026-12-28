@@ -21,8 +21,8 @@ _FRAME_BYTES = _SAMPLES * 2
 _LEGACY_MAX_SECONDS = 20
 _MAX_SECONDS = 30
 _EXTENDED_CAPTURE_SECONDS = 120
-# HA records whole segments (including one possible lookback segment), so
-# reserve a bounded timeline margin without admitting extra RX.
+# HA writes whole segments, so reserve a bounded timeline margin without
+# admitting extra RX. Extended mode starts the real recorder without lookback.
 _EXTENDED_MAX_SECONDS = 130
 _MAX_VIDEO_BYTES = 48 * 1024 * 1024
 _MAX_ANCHORS = 8
@@ -72,8 +72,11 @@ class RingAudioCapture:
         self.wall_offset = self.started - wall()
         self.full_clip = full_clip
         self.max_seconds = _EXTENDED_MAX_SECONDS if full_clip and extended_clip else _MAX_SECONDS
-        self.seconds = (self.max_seconds if full_clip and seconds > 0 else
-                        max(0, min(seconds, _LEGACY_MAX_SECONDS)))
+        if full_clip and extended_clip:
+            self.seconds = max(0, min(seconds, _EXTENDED_CAPTURE_SECONDS))
+        else:
+            self.seconds = (self.max_seconds if full_clip and seconds > 0 else
+                            max(0, min(seconds, _LEGACY_MAX_SECONDS)))
         self.deadline = self.started + self.seconds
         self.frames: list[tuple[float, bytes]] = []
         self.anchors: dict[tuple[int, int], VideoAnchor] = {}
@@ -196,17 +199,27 @@ class RingAudioCapture:
                 stats.max_gap_ms, stats.reanchors,
             )
 
-    def observe_segments(self, stream: Any, path: Path) -> None:
-        """Observe only the existing recording/HLS outputs; do not start a stream."""
-        if not self.active or not self.permitted() or not self.current() or len(self.anchors) >= _MAX_ANCHORS:
+    def observe_segments(self, stream: Any, path: Path, *, final_recorder: Any = None) -> None:
+        """Observe the existing recorder/HLS outputs; never start a stream.
+
+        At end, capture only the exact old recorder's anchor metadata before
+        removing it. Do not look at HLS or a replacement recorder when the
+        old native owner is inactive; this cannot admit any additional RX.
+        """
+        if not self.active or not self.permitted() or len(self.anchors) >= _MAX_ANCHORS:
+            return
+        if final_recorder is None and not self.current():
             return
         try:
             outputs = stream.outputs()
             recorder = outputs.get("recorder")
             hls = outputs.get("hls")
-            # Include the potential HA lookback segment even with lookback=0.
             candidates = []
-            if hls is not None:
+            if final_recorder is not None:
+                if recorder is not final_recorder or recorder.video_path != str(path):
+                    return
+            elif hls is not None:
+                # The ordinary HA async_record path may still prepend HLS.
                 candidates.extend(list(hls.get_segments())[-2:])
             if recorder is not None and recorder.video_path == str(path):
                 candidates.extend(list(recorder.get_segments())[:2])
@@ -277,6 +290,42 @@ class RingAudioCapture:
                 pcm[dest:dest + (last - first) * 2] = frame[first * 2:last * 2]
                 covered += last - first
         return (bytes(pcm), covered) if covered else (b"", 0)
+
+
+def validate_extended_video_bound(path: Path, maximum_seconds: int) -> bool:
+    """Bound the *published* extended MP4 presentation, not just wall time.
+
+    HA may retain the final whole segment. Refuse an unverified/malformed
+    duration or oversized presentation rather than silently exceed the
+    explicit bounded margin. Packet-only walk; no video decoding.
+    """
+    try:
+        import av
+        with av.open(str(path), mode="r") as source:
+            if len(source.streams.video) != 1:
+                return False
+            first: Fraction | None = None
+            end: Fraction | None = None
+            count = 0
+            for packet in source.demux(video=0):
+                if not packet.size:
+                    continue
+                count += 1
+                if (count > 12000 or packet.pts is None or packet.dts is None
+                        or packet.time_base is None or packet.duration is None or packet.duration <= 0):
+                    return False
+                tick = Fraction(packet.time_base)
+                if tick <= 0:
+                    return False
+                pts = packet.pts * tick
+                packet_end = (packet.pts + packet.duration) * tick
+                first = pts if first is None else min(first, pts)
+                end = packet_end if end is None else max(end, packet_end)
+                if end - first > maximum_seconds:
+                    return False
+            return first is not None and end is not None and 0 < end - first <= maximum_seconds
+    except Exception:
+        return False
 
 
 def _fingerprint(packets: list[Any]) -> tuple[bytes, ...]:
