@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import tempfile
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -50,6 +51,7 @@ from .const import (
     RECORDING_TARGET_SECONDS,
     RECORDING_EXTENDED_TARGET_SECONDS,
     RECORDING_FINALIZE_GRACE_SECONDS,
+    RECORDING_OUTPUT_FINALIZE_SECONDS,
     RING_MEDIA_HARD_LIMIT_SECONDS,
     SNAPSHOT_REFRESH_TARGET_SECONDS,
 )
@@ -201,6 +203,7 @@ class HAStreamMediaProvider:
         self.last_failure_reason: str | None = None
         self.last_recording_finished_at: float | None = None
         self.last_completed_video_path: Path | None = None
+        self.last_recording_ended_normally = False
 
     @property
     def stream(self) -> Any | None:
@@ -329,6 +332,128 @@ class HAStreamMediaProvider:
                 return
             await self._async_close_unlocked()
 
+    async def _async_record_extended(
+        self,
+        stream: Any,
+        path: Path,
+        *,
+        target_seconds: int,
+        stop_event: asyncio.Event,
+        owner: NativeMediaReservation,
+        allowed: Callable[[], bool],
+    ) -> str:
+        """Finalize only our HA RecorderOutput on verified end or local cap.
+
+        HA Stream.remove_provider calls RecorderOutput.cleanup(), which sets
+        the idle flag and wakes its normal MP4 writer. Keep HLS/snapshot
+        consumers and native call ownership untouched. Any unpublished file
+        remains in a private temporary directory until this task succeeds.
+        """
+        call_ended = getattr(owner, "call_ended", None)
+        if (stop_event.is_set() or owner.inactive.is_set()
+                or getattr(self._manager, "owner", None) is not owner
+                or (isinstance(call_ended, asyncio.Event) and call_ended.is_set())):
+            raise asyncio.CancelledError
+        record = stream.async_record
+        previous = stream.outputs().get("recorder")
+        task = asyncio.create_task(record(str(path), duration=target_seconds, lookback=0))
+        recorder = None
+        waiters: set[asyncio.Task] = set()
+        deadline = monotonic() + target_seconds
+
+        def bind_owned_output() -> None:
+            nonlocal recorder
+            if previous is not None or recorder is not None:
+                return
+            candidate = stream.outputs().get("recorder")
+            if candidate is not None and getattr(candidate, "video_path", None) == str(path):
+                recorder = candidate
+
+        async def remove_owned_output() -> None:
+            # There is no await between identity/path check and HA's removal
+            # (the latter removes synchronously before any stream-stop await).
+            if (recorder is not None
+                    and stream.outputs().get("recorder") is recorder
+                    and getattr(recorder, "video_path", None) == str(path)):
+                await stream.remove_provider(recorder)
+
+        def consent_current() -> bool:
+            try:
+                return allowed() is True
+            except Exception:
+                return False
+
+        try:
+            # HA's async_record creates and binds the recorder before its
+            # first await. Never remove an output that predated our task.
+            await asyncio.sleep(0)
+            bind_owned_output()
+            waiters = {asyncio.create_task(stop_event.wait()),
+                       asyncio.create_task(owner.inactive.wait())}
+            if isinstance(call_ended, asyncio.Event):
+                waiters.add(asyncio.create_task(call_ended.wait()))
+            while True:
+                if stop_event.is_set():
+                    raise asyncio.CancelledError
+                if not consent_current():
+                    reason = "consent_revoked"
+                    break
+                if isinstance(call_ended, asyncio.Event) and call_ended.is_set():
+                    reason = "call_ended"
+                    break
+                if (owner.inactive.is_set()
+                        or getattr(self._manager, "owner", None) is not owner):
+                    reason = "owner_inactive"
+                    break
+                if task.done():
+                    reason = "natural"
+                    break
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    reason = "cap"
+                    break
+                # Watch only cheap option state, not media or protocol data.
+                await asyncio.wait({task, *waiters}, timeout=min(remaining, 0.25),
+                                   return_when=asyncio.FIRST_COMPLETED)
+
+            if not task.done():
+                async with asyncio.timeout(RECORDING_OUTPUT_FINALIZE_SECONDS):
+                    await remove_owned_output()
+                    await asyncio.shield(task)
+            else:
+                task.result()
+            if stop_event.is_set():
+                raise asyncio.CancelledError
+            # A scoped release may arrive during the media-inactive grace.
+            # Do not call an unconfirmed release or a consent stop complete.
+            if (reason in ("owner_inactive", "natural")
+                    and isinstance(call_ended, asyncio.Event) and call_ended.is_set()):
+                reason = "call_ended"
+            return reason
+        finally:
+            # Explicit stop/cancellation removes only this recorder as well,
+            # immediately prevents new recording output, and never publishes
+            # the temporary video. Existing shared outputs are not stopped.
+            for waiter in waiters:
+                waiter.cancel()
+            if waiters:
+                await asyncio.gather(*waiters, return_exceptions=True)
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            else:
+                # Retrieve any error on the cancellation/exception path.
+                if not task.cancelled():
+                    task.exception()
+            try:
+                # A cancel at the first scheduling yield may occur before we
+                # bound the just-created private-path recorder.
+                bind_owned_output()
+                async with asyncio.timeout(RECORDING_OUTPUT_FINALIZE_SECONDS):
+                    await remove_owned_output()
+            except Exception:
+                _LOGGER.warning("Comelit ring extended recorder cleanup failed")
+
     async def async_record_mp4(
         self,
         path: Path,
@@ -340,6 +465,7 @@ class HAStreamMediaProvider:
         self.last_failure_reason = None
         self.last_recording_finished_at = None
         self.last_completed_video_path = None
+        self.last_recording_ended_normally = False
         config = getattr(self._hass, "config", None)
         is_allowed_path = getattr(config, "is_allowed_path", None)
         if callable(is_allowed_path) and not is_allowed_path(str(path)):
@@ -360,22 +486,62 @@ class HAStreamMediaProvider:
         capture: RingAudioCapture | None = None
         watcher: asyncio.Task[None] | None = None
         enabled = self._record_visitor_audio
+        revision = self._record_visitor_audio_revision
+        full_clip_option = self._record_visitor_audio_full_clip
+        extended_option = self._record_visitor_audio_extended_clip
+        extended_recording = owner is not None and target_seconds == RECORDING_EXTENDED_TARGET_SECONDS
+        admitted_revision = None
+
+        def extended_allowed() -> bool:
+            try:
+                return bool(
+                    enabled is not None and enabled()
+                    and full_clip_option is not None and full_clip_option() is True
+                    and extended_option is not None and extended_option() is True
+                    and (revision is None or revision() == admitted_revision)
+                )
+            except Exception:
+                return False
+
+        if extended_recording:
+            try:
+                admitted_revision = revision() if revision is not None else None
+            except Exception:
+                extended_recording = False
+            if not extended_recording or not extended_allowed():
+                # Opt-in disappeared between Ring admission and recorder start.
+                # Retain only the pre-existing ordinary video duration.
+                extended_recording = False
+                target_seconds = RECORDING_TARGET_SECONDS
+
+        staged_dir: tempfile.TemporaryDirectory | None = None
+        record_path = path
+        if extended_recording:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged_dir = tempfile.TemporaryDirectory(prefix=".ring-video-", dir=path.parent)
+                record_path = Path(staged_dir.name) / "recording.mp4"
+            except OSError:
+                self.last_failure_reason = "recording_staging_failed"
+                return RECORDING_STATE_FAILED
+
         # Only the physical Ring coordinator supplies its exact attached owner.
         # Ordinary HA camera.record, preview and synthetic Ring never subscribe.
         try:
             if enabled is not None and enabled() and owner is not None:
-                revision = self._record_visitor_audio_revision
-                admitted_revision = revision() if revision is not None else None
-                full_clip_option = self._record_visitor_audio_full_clip
+                if not extended_recording:
+                    admitted_revision = revision() if revision is not None else None
                 full_clip = full_clip_option is not None and full_clip_option() is True
-                extended_option = self._record_visitor_audio_extended_clip
                 extended_opt_in = extended_option is not None and extended_option() is True
-                extended_clip = full_clip and extended_opt_in and target_seconds == RECORDING_EXTENDED_TARGET_SECONDS
+                extended_clip = full_clip and extended_opt_in and extended_recording
                 capture = RingAudioCapture(
                     owner,
                     lambda: (getattr(self._manager, "owner", None) is owner
                              and not stop_event.is_set() and not owner.stopping
-                             and not (getattr(owner, "inactive", None) is not None and owner.inactive.is_set())),
+                             and not (getattr(owner, "inactive", None) is not None and owner.inactive.is_set())
+                             and not (extended_recording
+                                      and getattr(owner, "call_ended", None) is not None
+                                      and owner.call_ended.is_set())),
                     clock=monotonic, wall=time, seconds=target_seconds, full_clip=full_clip,
                     extended_clip=extended_clip,
                     consent=lambda: enabled() and (revision is None or revision() == admitted_revision)
@@ -383,8 +549,8 @@ class HAStreamMediaProvider:
                         and (extended_option is None or (extended_option() is True) == extended_opt_in),
                 )
                 if capture.start():
-                    capture.observe_segments(stream, path)
-                    watcher = asyncio.create_task(capture.watch_segments(stream, path))
+                    capture.observe_segments(stream, record_path)
+                    watcher = asyncio.create_task(capture.watch_segments(stream, record_path))
                 else:
                     capture.close()
                     capture = None
@@ -395,7 +561,20 @@ class HAStreamMediaProvider:
                 capture = None
             _LOGGER.warning("Comelit ring audio outcome=setup_failed")
         try:
-            await record(str(path), duration=target_seconds, lookback=0)
+            if extended_recording:
+                assert owner is not None
+                reason = await self._async_record_extended(
+                    stream, record_path, target_seconds=target_seconds,
+                    stop_event=stop_event, owner=owner, allowed=extended_allowed,
+                )
+                if stop_event.is_set():
+                    raise asyncio.CancelledError
+                if record_path.is_file() and record_path.stat().st_size > 0:
+                    os.replace(record_path, path)
+                    self.last_recording_ended_normally = reason == "call_ended"
+                _LOGGER.info("Comelit ring extended recording ended reason=%s", reason)
+            else:
+                await record(str(path), duration=target_seconds, lookback=0)
             if path.is_file() and path.stat().st_size > 0:
                 self.last_completed_video_path = path
         except Exception:
@@ -408,7 +587,7 @@ class HAStreamMediaProvider:
             if capture is not None:
                 capture.video_finished_at = self.last_recording_finished_at
                 try:
-                    capture.observe_segments(stream, path)
+                    capture.observe_segments(stream, record_path)
                 except Exception:
                     _LOGGER.warning("Comelit ring audio outcome=anchor_observation_failed")
                 finally:
@@ -421,6 +600,11 @@ class HAStreamMediaProvider:
             if watcher is not None:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
+            if staged_dir is not None:
+                try:
+                    staged_dir.cleanup()
+                except OSError:
+                    _LOGGER.warning("Comelit ring extended video staging cleanup failed")
         if path.is_file() and path.stat().st_size > 0:
             if capture is not None and capture.permitted():
                 # Worker only prepares an unpublished, private same-directory
@@ -831,6 +1015,8 @@ class RingMediaCoordinator:
             if (
                 recording_state == RECORDING_STATE_COMPLETED
                 and recording_actual < self._recording_target_seconds
+                and not (self._extended_for_ring
+                         and getattr(self._recording_provider, "last_recording_ended_normally", False))
             ):
                 recording_state = RECORDING_STATE_TRUNCATED
             recording_failure_reason = (
@@ -847,7 +1033,11 @@ class RingMediaCoordinator:
             )
             recording_event_fired = True
 
-            if owner is not None and owner.inactive.is_set():
+            if (self._extended_for_ring and owner is not None
+                    and isinstance(getattr(owner, "call_ended", None), asyncio.Event)
+                    and owner.call_ended.is_set()):
+                self._ring_end_reason = RING_END_REMOTE_CLOSED
+            elif owner is not None and owner.inactive.is_set():
                 self._ring_end_reason = RING_END_REMOTE_CLOSED if owner.released else "media_inactive"
             elif lifecycle_started is not None:
                 self._ring_end_reason = await self._async_wait_for_remote_call_end(
