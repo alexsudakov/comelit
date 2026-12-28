@@ -508,3 +508,204 @@ def test_failed_sink_retirement_stays_quarantined_until_proven_off():
         assert lease.output_retired and 2 not in transport.miniapp_active_slots
 
     asyncio.run(run())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux/PyAV real local RTP qualification")
+def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path, capsys):
+    """One synthetic upstream, five real receivers; no camera/HA required."""
+    import av
+    import struct
+    import time
+    from fractions import Fraction
+
+    attached = base._attached_media_mod()
+    wc = base.webcodecs_mod
+    ha_port = attached.MEDIA_VIDEO_HA_RTP_PORT
+    upstream_port = attached.MEDIA_VIDEO_RTP_PORT
+    audio_port = attached.MEDIA_AUDIO_RTP_PORT
+    slots = [attached._miniapp_slot(i)[0] for i in range(4)]
+    monkeypatch.setattr(attached, "_ATTACHED_RUN_DIR", tmp_path)
+    monkeypatch.setattr(attached, "_ATTACHED_LOCAL_SDP_FILE", tmp_path / "ha.sdp")
+    monkeypatch.setattr(attached, "_ATTACHED_MINIAPP_SDP_FILE", tmp_path / "miniapp.sdp")
+
+    # Generate independent synthetic GOPs. No personal data, recording,
+    # network other than 127.0.0.1, or external media assets.
+    encoder = av.CodecContext.create("libx264", "w")
+    encoder.width, encoder.height = 160, 96
+    encoder.pix_fmt = "yuv420p"
+    encoder.time_base, encoder.framerate = Fraction(1, 10), Fraction(10, 1)
+    encoder.thread_count = 1
+    encoder.options = {
+        "preset": "ultrafast", "tune": "zerolatency",
+        "x264-params": "repeat-headers=1:annexb=1:keyint=10:min-keyint=10:scenecut=0:bframes=0",
+    }
+    encoded = []
+    for index in range(30):
+        frame = av.VideoFrame(160, 96, "yuv420p")
+        frame.pts = index
+        frame.time_base = Fraction(1, 10)
+        for plane, value in zip(frame.planes, (32 + index * 6, 112, 145)):
+            plane.update(bytes([value]) * plane.buffer_size)
+        encoded.extend(bytes(packet) for packet in encoder.encode(frame))
+    encoded.extend(bytes(packet) for packet in encoder.encode(None))
+    assert len(encoded) == 30
+    access_units = [wc._annexb_nals(packet) for packet in encoded]
+    assert all(access_units) and sum(wc.has_idr(packet) for packet in encoded) >= 3
+
+    def rtp(seq, ts, ssrc, payload_type, payload, marker=False):
+        return struct.pack("!BBHII", 0x80, payload_type | (0x80 if marker else 0),
+                           seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc) + payload
+
+    def nal_payloads(nal):
+        if len(nal) <= 1000:
+            return [nal]
+        chunks = [nal[i:i+998] for i in range(1, len(nal), 998)]
+        return [
+            bytes([(nal[0] & 0xE0) | 28, (nal[0] & 0x1F) |
+                   (0x80 if i == 0 else 0) |
+                   (0x40 if i == len(chunks)-1 else 0)]) + chunk
+            for i, chunk in enumerate(chunks)
+        ]
+
+    async def run():
+        shim = attached.H264RecoveryRtpShim(
+            input_port=upstream_port, output_port=ha_port,
+            output_ports=(ha_port, *slots),
+            inactive_output_ports=slots, optional_output_ports=slots,
+            retain_decoder_seed=True,
+        )
+        transport = attached.ComelitAttachedRingMediaTransport(base._FakeAttachedRuntime())
+        transport._active = True
+        transport._video_recovery_shim = shim
+        attached._write_local_sdps()
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        feeder = None
+        readers = {}
+        open_tasks = []
+        sent_frames = 0
+
+        async def feed():
+            nonlocal sent_frames
+            sequence = 1
+            index = 0
+            while True:
+                access_unit = access_units[index % len(access_units)]
+                payloads = [payload for nal in access_unit for payload in nal_payloads(nal)]
+                for n, payload in enumerate(payloads):
+                    sender.sendto(rtp(sequence, 90000 + index * 9000, 0x12233445, 99,
+                                      payload, marker=n == len(payloads)-1),
+                                  ("127.0.0.1", upstream_port))
+                    sequence += 1
+                # HA SDP includes the native audio stream, so feed strictly
+                # synthetic A-law silence to its real loopback audio port.
+                sender.sendto(rtp(index+1, 8000 + index*800, 0x22334455, 8, bytes([0xD5])*800),
+                              ("127.0.0.1", audio_port))
+                sent_frames += 1
+                index += 1
+                await asyncio.sleep(0.10)
+
+        async def consume(record):
+            source = record["source"]
+            decoder = av.CodecContext.create("h264", "r")
+            decoder.thread_count = 1
+            while not record["stop"].is_set():
+                unit = await anext(source)
+                record["units"] += 1
+                if unit.keyframe:
+                    record["keyframes"] += 1
+                if record["keyframes"]:
+                    decoded = decoder.decode(av.Packet(unit.payload))
+                    record["frames"] += len(decoded)
+                    assert all(frame.width == 160 and frame.height == 96 for frame in decoded)
+
+        async def prepare(label, slot):
+            path = attached._ATTACHED_LOCAL_SDP_FILE if slot is None else attached._miniapp_slot(slot)[1]
+            task = asyncio.create_task(wc.open_h264_sdp_access_unit_source(str(path)))
+            open_tasks.append(task)
+            if slot is not None:
+                # The actual HA transport checks /proc ownership of each
+                # PyAV UDP socket before enabling that exact shim sink.
+                await transport.async_activate_miniapp_output(slot=slot)
+            source = await asyncio.wait_for(asyncio.shield(task), timeout=12)
+            record = {"source": source, "stop": asyncio.Event(),
+                      "units": 0, "keyframes": 0, "frames": 0, "slot": slot}
+            record["task"] = asyncio.create_task(consume(record))
+            readers[label] = record
+            return record
+
+        async def wait_for(predicate, deadline=15):
+            end = time.monotonic() + deadline
+            while not predicate():
+                for record in readers.values():
+                    if record["task"].done():
+                        record["task"].result()
+                        if not record["stop"].is_set():
+                            raise AssertionError("reader ended unexpectedly")
+                if feeder is not None and feeder.done():
+                    feeder.result()
+                    raise AssertionError("synthetic feed ended unexpectedly")
+                if time.monotonic() >= end:
+                    raise AssertionError({label: {k: rec[k] for k in ("units", "keyframes", "frames")}
+                                          for label, rec in readers.items()})
+                await asyncio.sleep(0.025)
+
+        async def retire(label):
+            record = readers[label]
+            record["stop"].set()
+            await asyncio.wait_for(asyncio.shield(record["task"]), timeout=5)
+            if record["slot"] is not None:
+                await transport.async_deactivate_miniapp_output(slot=record["slot"])
+            await asyncio.wait_for(record["source"].aclose(), timeout=12)
+            assert record["source"].owner_finished.done()
+            if record["slot"] is not None:
+                assert not attached._udp_listener_bound(slots[record["slot"]])
+            return record
+
+        try:
+            await shim.async_start()
+            assert shim.available_output_ports == (ha_port, *slots)
+            feeder = asyncio.create_task(feed())
+            await asyncio.gather(prepare("ha", None), *(prepare(str(i), i) for i in range(4)))
+            await wait_for(lambda: all(r["frames"] >= 15 and r["keyframes"] >= 2 for r in readers.values()))
+            initial = {label: {k: rec[k] for k in ("units", "keyframes", "frames")}
+                       for label, rec in readers.items()}
+            # First recipient exits and reopens its own exact slot. All other
+            # recipients keep decoding; HA and remaining viewers stay live.
+            retired = await retire("1")
+            prior = {label: rec["frames"] for label, rec in readers.items() if label != "1"}
+            await wait_for(lambda: all(readers[label]["frames"] >= count+10
+                                       for label, count in prior.items()))
+            assert retired["frames"] == readers["1"]["frames"]
+            await prepare("1-rejoined", 1)
+            await wait_for(lambda: readers["1-rejoined"]["frames"] >= 15
+                           and readers["1-rejoined"]["keyframes"] >= 2)
+            assert all(readers[label]["frames"] > count for label, count in prior.items())
+            assert shim.running and shim.input_rtp_diagnostics()["input_packets"] > sent_frames
+            final = {label: {k: rec[k] for k in ("units", "keyframes", "frames")}
+                     for label, rec in readers.items()}
+            with capsys.disabled():
+                print("REAL_LOOPBACK_FANOUT", json.dumps({
+                    "av": av.__version__, "output_ports": 5, "sent_frames": sent_frames,
+                    "initial": initial, "final": final,
+                }, sort_keys=True))
+        finally:
+            # Let pending reads resolve while the feeder runs; then deactivate
+            # all sinks before closing and joining every exact PyAV owner.
+            for record in readers.values():
+                record["stop"].set()
+            for label, record in readers.items():
+                if not record["source"].owner_finished.done():
+                    await retire(label)
+            for task in open_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*open_tasks, return_exceptions=True)
+            if feeder is not None:
+                feeder.cancel()
+                await asyncio.gather(feeder, return_exceptions=True)
+            sender.close()
+            await shim.async_stop()
+            attached._remove_local_sdps()
+            assert not shim.running
+
+    asyncio.run(asyncio.wait_for(run(), timeout=60))
