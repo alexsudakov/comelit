@@ -41,3 +41,23 @@ stubs and patches the actual executing dependency.
   checked send errors and propagation of cancellation.
 
 No device or production acceptance is inferred from these offline scenarios.
+
+## R3c
+
+`WebCodecsViewerAudio` owns only the current viewer's audio subscription,
+coalesced latest RX frame, TX binding interaction and wall-panel pacer. The
+session supplies live callbacks for current lease/owner identity, current
+authorization, attached principal, binding revision, independent A/V state and
+attached control fields. No authority snapshot, new owner, registry, queue
+or task is introduced (the existing viewer queue and panel pacer are reused).
+The session still parses the existing bounded JSON actions, handles exact
+call ownership/hangup through the existing attached controller, and schedules
+one audio flush at the original queue position. The audio object performs only
+the existing audio action/PCM/flush/revoke operations. Both RX freshness and
+TX authorization are checked again at the existing use points.
+
+`test_webcodecs_viewer_audio.py` adds independent tests for explicit claim
+with exact numeric revision, unauthorized/stale claim, observer isolation,
+panel paced-frame revision loss/clear, RX coalescing and revoke before flush.
+The existing full handler, multi-view, panel pacing, recorder and scope
+tests remain active.

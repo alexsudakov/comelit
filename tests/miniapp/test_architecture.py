@@ -33,6 +33,7 @@ def test_embedded_backend_has_no_llat_or_standalone_http_client():
             "custom_components/comelit/miniapp/views.py",
             "custom_components/comelit/miniapp/webcodecs_session.py",
             "custom_components/comelit/miniapp/websocket_sender.py",
+            "custom_components/comelit/miniapp/webcodecs_audio.py",
         )
     )
     forbidden = (
@@ -401,7 +402,7 @@ def test_webcodecs_extraction_keeps_referenced_module_globals_defined():
     import builtins
     import symtable
 
-    for filename in ("views.py", "webcodecs_session.py", "websocket_sender.py"):
+    for filename in ("views.py", "webcodecs_session.py", "websocket_sender.py", "webcodecs_audio.py"):
         path = ROOT / "custom_components/comelit/miniapp" / filename
         table = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
         allowed = {

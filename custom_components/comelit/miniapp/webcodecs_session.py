@@ -19,7 +19,8 @@ from aiohttp import ClientError, WSMsgType, web
 
 from .controller import ComelitMiniAppController, MiniAppOperationError, MiniAppWebCodecsTarget
 from .session import MiniAppSession
-from .panel_audio import PANEL_AUDIO_MSG_LIMIT, PanelAudioPacer, parse_panel_audio
+from .panel_audio import PANEL_AUDIO_MSG_LIMIT
+from .webcodecs_audio import WebCodecsViewerAudio
 from . import webcodecs as webcodecs_mod
 from .websocket_sender import WebCodecsSender
 
@@ -60,11 +61,6 @@ def _consume_task_result(task: asyncio.Task[object]) -> None:
         return
     with contextlib.suppress(BaseException):
         task.exception()
-
-
-# Audio frames have their own version/tag, separate from WebCodecs video v2.
-_AUDIO_V1 = b"\xa1"
-_AUDIO_PCM_BYTES = 320
 
 
 class WebCodecsViewerSession:
@@ -163,17 +159,6 @@ class WebCodecsViewerSession:
         video_retry_count = 0
         video_generation = 0
         video_needs_key = False
-        audio_owner = None
-        audio_listening = False
-        audio_listen_failed = False
-        audio_muted = True
-        audio_status = "off"
-        audio_latest: tuple[float, bytes] | None = None
-        audio_queued = False
-        audio_status_pending = False
-        audio_ws_rx_frames = 0
-        panel_pacer = None
-
         def authorize_action() -> None:
             if expires_at is not None:
                 self._require_session(request)
@@ -193,13 +178,13 @@ class WebCodecsViewerSession:
 
         def audio_current() -> bool:
             if (
-                audio_owner is None or not audio_owner.ready or not client_current()
-                or audio_owner.app_exit_requested
+                audio.owner is None or not audio.owner.ready or not client_current()
+                or audio.owner.app_exit_requested
                 or server_closing or lease is None or lease.closing or lease.released
                 or entrance_lease is None or getattr(entrance_lease, "released", False)
                 or (attached_webcodecs and self.controller.attached_webcodecs_owner(
                     event_id, check_sdp=False
-                ) is not audio_owner)
+                ) is not audio.owner)
             ):
                 return False
             try:
@@ -215,118 +200,39 @@ class WebCodecsViewerSession:
             )
 
         def tx_binding() -> int | None:
-            return audio_owner.audio_tx_revision if audio_owner is not None and tx_authorized() else None
+            return audio.owner.audio_tx_revision if audio.owner is not None and tx_authorized() else None
 
         def independent_current() -> bool:
             if (
-                not audio_current() or entrance_lease.native_owner is not audio_owner
-                or audio_owner.inactive.is_set() or audio_owner.finished.is_set()
-                or audio_owner.stopping or audio_owner.released
-                or audio_owner.audio_command is None or entrance_lease.call_handoff
+                not audio_current() or entrance_lease.native_owner is not audio.owner
+                or audio.owner.inactive.is_set() or audio.owner.finished.is_set()
+                or audio.owner.stopping or audio.owner.released
+                or audio.owner.audio_command is None or entrance_lease.call_handoff
             ):
                 return False
             if attached_webcodecs:
-                return owner is audio_owner
+                return owner is audio.owner
             try:
                 manager, transport = self.controller._webcodecs_entrance_runtime()
             except MiniAppOperationError:
                 return False
             return (
                 manager is entrance_lease.manager and transport is entrance_lease.transport
-                and getattr(transport, "preview_owner", None) is audio_owner
+                and getattr(transport, "preview_owner", None) is audio.owner
                 and manager.active and transport.active
             )
 
-        def panel_audio_current(binding: int) -> bool:
-            return (not audio_muted
-                    and (independent_current() if av_independent else audio_current())
-                    and tx_authorized()
-                    and audio_owner.audio_mic is websocket
-                    and audio_owner.audio_mic_enabled
-                    and audio_owner.audio_tx_revision == binding)
-
-        def panel_audio_send(pcm: bytes) -> bool:
-            if audio_owner.audio_frame(websocket, pcm):
-                return True
-            audio_owner.audio_release_mic(websocket)
-            audio_status_failed()
-            return False
-
-        if panel_session is not None:
-            panel_pacer = PanelAudioPacer(asyncio.get_running_loop(), panel_audio_current, panel_audio_send)
-
-        def audio_notify(frame: bytes | None = None) -> None:
-            nonlocal audio_latest, audio_queued, audio_status_pending
-            if frame is not None:
-                if not audio_listening:
-                    return
-                audio_latest = (time.monotonic(), frame)
-            else:
-                audio_status_pending = True
-            if not audio_queued and not queue.full():
-                queue.put_nowait(("audio", "audio"))
-                audio_queued = True
-
-        def audio_revoke(*, detach: bool = False, cause: str = "off") -> None:
-            nonlocal audio_listening, audio_listen_failed, audio_muted, audio_latest, audio_status
-            if audio_owner is not None and (audio_listening or audio_status in {"ready", "muted"}):
-                _LOGGER.info("Comelit audio scope=%s viewer=revoked reason=%s ws_rx_frames=%d",
-                             audio_owner.audio_scope, cause, audio_ws_rx_frames)
-            if panel_pacer is not None:
-                panel_pacer.clear()
-            audio_listening = False
-            audio_listen_failed = False
-            audio_muted = True
-            audio_latest = None
-            audio_status = "off"
-            if audio_owner is not None:
-                audio_owner.audio_release_mic(websocket)
-                if detach:
-                    audio_owner.audio_listeners.discard(audio_notify)
-
-        def audio_control(action: str, binding: object = None) -> None:
-            nonlocal audio_listening, audio_listen_failed, audio_latest, audio_muted, audio_status
-            if panel_pacer is not None and action in {"claim", "mute", "unmute", "release", "off"}:
-                panel_pacer.clear()
-            if action == "off":
-                audio_revoke()
-                audio_notify()
-                return
-            if not audio_current():
-                audio_revoke(cause="scope_or_authorization_lost")
-                audio_status = "unavailable"
-            elif action == "listen":
-                if not audio_listening:
-                    audio_listening = audio_owner.audio_listen()
-                    audio_listen_failed = not audio_listening
-            elif action == "unlisten":
-                audio_listening = False
-                audio_listen_failed = False
-                audio_latest = None
-            elif action == "claim":
-                audio_status = (
-                    audio_owner.audio_claim_mic(websocket)
-                    if tx_authorized() and type(binding) is int and binding == tx_binding()
-                    else "unavailable"
-                )
-                audio_muted = audio_status != "ready"
-                if audio_muted:
-                    audio_owner.audio_release_mic(websocket)
-            elif tx_authorized() and audio_owner.audio_mic is websocket:
-                if action == "mute":
-                    audio_muted = True
-                    audio_owner.audio_release_mic(websocket, mute=True)
-                    audio_status = "muted"
-                elif action == "unmute":
-                    audio_muted = not audio_owner.audio_unmute_mic(websocket)
-                    audio_status = "unavailable" if audio_muted else "ready"
-                elif action == "release":
-                    audio_owner.audio_release_mic(websocket)
-                    audio_muted = True
-                    audio_status = "off"
-            _LOGGER.info("Comelit audio scope=%s viewer_action=%s subscribed=%s backend_mic=%s",
-                         audio_owner.audio_scope, action, audio_listening, audio_status)
-            audio_notify()
+        audio = WebCodecsViewerAudio(
+            websocket, queue, panel=panel_session is not None,
+            current=audio_current, independent_current=independent_current,
+            av_independent=lambda: av_independent, tx_authorized=tx_authorized,
+            tx_binding=tx_binding,
+            attached_fields=lambda: (
+                {"call_phase": audio.owner.call_phase,
+                 "hangup": self.controller.attached_may_end_call(entrance_lease)}
+                if attached_webcodecs else {}
+            ),
+        )
 
         def attached_source_diagnostic(cause: str) -> None:
             _LOGGER.info(
@@ -421,12 +327,6 @@ class WebCodecsViewerSession:
                 return "call_handoff" if preview_owner.call_handoff else "intercom_media_ended"
             return None
 
-        def audio_status_failed() -> None:
-            nonlocal audio_muted, audio_status
-            audio_muted = True
-            audio_status = "unavailable"
-            audio_notify()
-
         exit_queued = False
         exit_pending: str | None = None
 
@@ -445,27 +345,11 @@ class WebCodecsViewerSession:
                     }:
                         break
                     if av_independent and not exit_queued and not independent_current():
-                        audio_revoke(detach=True, cause="scope_or_authorization_lost")
+                        audio.revoke(detach=True, cause="scope_or_authorization_lost")
                         await queue.put(("error", "intercom_media_ended"))
                         return
-                    if audio_owner is not None and message.type == WSMsgType.BINARY:
-                        data = message.data
-                        if panel_pacer is not None and data[:1] == b"\xa2":
-                            batch = parse_panel_audio(data)
-                            if batch is not None:
-                                panel_pacer.add(*batch)
-                            continue
-                        if len(data) != 1 + _AUDIO_PCM_BYTES or data[:1] != _AUDIO_V1:
-                            continue
-                        if not audio_muted and audio_current() and tx_authorized():
-                            if not audio_owner.audio_frame(websocket, data[1:]):
-                                _LOGGER.info("Comelit audio scope=%s backend_mic=revoked reason=frame_rejected",
-                                             audio_owner.audio_scope)
-                                audio_owner.audio_release_mic(websocket)
-                                audio_status_failed()
-                        elif not audio_muted:
-                            audio_revoke(cause="scope_or_authorization_lost")
-                            audio_status_failed()
+                    if audio.owner is not None and message.type == WSMsgType.BINARY:
+                        audio.receive_binary(message.data)
                         continue
                     if (
                         target.kind == "entrance"
@@ -478,7 +362,7 @@ class WebCodecsViewerSession:
                             action = json.loads(message.data)
                         except (ValueError, TypeError):
                             action = None
-                        if audio_owner is not None and isinstance(action, dict):
+                        if audio.owner is not None and isinstance(action, dict):
                             if (action.get("type") == "audio" and action.get("v") == 1
                                 and action.get("action") in (
                                     "listen", "unlisten", "claim", "mute", "unmute", "release", "off",
@@ -488,7 +372,7 @@ class WebCodecsViewerSession:
                                     "type", "v", "action",
                                 }
                                 if not exit_queued and set(action) == expected_keys:
-                                    audio_control(action["action"], action.get("binding"))
+                                    audio.control(action["action"], action.get("binding"))
                                 continue
                         if av_independent and action == {"type": "video_pause"}:
                             if not exit_queued:
@@ -525,7 +409,7 @@ class WebCodecsViewerSession:
                                 exit_queued = True
                                 exit_pending = "app_exit"
                                 _LOGGER.info("Comelit call_exit received=app_exit attached=%s", attached_webcodecs)
-                                audio_revoke(detach=True, cause="app_exit")
+                                audio.revoke(detach=True, cause="app_exit")
                                 await queue.put(("app_exit", "app_exit"))
                             # Keep observing disconnect until the queued action
                             # is admitted; duplicate commands have no effect.
@@ -543,7 +427,7 @@ class WebCodecsViewerSession:
                                 exit_queued = True
                                 exit_pending = "hangup"
                                 _LOGGER.info("Comelit call_exit received=hangup attached=%s", attached_webcodecs)
-                                audio_revoke(detach=True, cause="hangup")
+                                audio.revoke(detach=True, cause="hangup")
                                 await queue.put(("hangup", "hangup"))
                             continue
                     break
@@ -553,7 +437,7 @@ class WebCodecsViewerSession:
                 return
             # Receive-side termination, not the socket's generic
             # closed state, is the evidence for client_close.
-            audio_revoke(detach=True, cause="client_receive_ended")
+            audio.revoke(detach=True, cause="client_receive_ended")
             log_event("client_close")
             client_closed.set()
             await queue.put(("client_close", "client_close"))
@@ -683,8 +567,7 @@ class WebCodecsViewerSession:
                     source_opener = webcodecs_mod.open_h264_sdp_access_unit_source
                     native_owner = getattr(entrance_lease, "native_owner", None)
                     if getattr(native_owner, "audio_command", None) is not None:
-                        audio_owner = native_owner
-                        audio_owner.audio_listeners.add(audio_notify)
+                        audio.attach(native_owner)
                     av_independent = av_requested and independent_current()
                     log_event("intercom_media_ready")
                     if not await send_json(
@@ -695,14 +578,14 @@ class WebCodecsViewerSession:
                             **({"av_independent": True} if av_independent else {}),
                             **({"hangup": self.controller.attached_may_end_call(entrance_lease)}
                                if attached_webcodecs else {}),
-                            **({"call_phase": audio_owner.call_phase}
-                               if attached_webcodecs and audio_owner else {}),
+                            **({"call_phase": audio.owner.call_phase}
+                               if attached_webcodecs and audio.owner else {}),
                             **({
                                 "audio": 1, "talk": True,
                                 "audio_tx": tx_binding() is not None,
                                 "binding": tx_binding(),
-                                "audio_scope": audio_owner.audio_scope,
-                            } if audio_owner else {}),
+                                "audio_scope": audio.owner.audio_scope,
+                            } if audio.owner else {}),
                         }
                     ):
                         return websocket
@@ -958,8 +841,7 @@ class WebCodecsViewerSession:
                                 server_closing = True
                                 break
                             item = await queue.get()
-                            if audio_status_pending and not audio_queued:
-                                audio_notify()
+                            audio.reschedule_pending_status()
                             if terminal := preview_end_reason():
                                 await send_eos(terminal)
                                 break
@@ -1031,7 +913,7 @@ class WebCodecsViewerSession:
                                         elif (
                                             str(entrance_lease.local_sdp_path) != source
                                             or (attached_webcodecs and (
-                                                self.controller.attached_webcodecs_owner(event_id, check_sdp=False) is not audio_owner
+                                                self.controller.attached_webcodecs_owner(event_id, check_sdp=False) is not audio.owner
                                                 or not entrance_lease.output_retired
                                             ))
                                             or (not attached_webcodecs and not entrance_lease.transport.local_sdp_ready)
@@ -1062,49 +944,8 @@ class WebCodecsViewerSession:
                                             break
                                     continue
                                 if kind == "audio":
-                                    audio_queued = False
-                                    if not audio_current():
-                                        notify_revoked = audio_status_pending or audio_listening or not audio_muted
-                                        audio_status_pending = False
-                                        audio_revoke(detach=True, cause="scope_or_authorization_lost")
-                                        if notify_revoked and not await send_json({
-                                            "type": "audio", "v": 1, "rx": "unavailable",
-                                            "tx": False, "mic": "unavailable",
-                                        }):
-                                            break
-                                        continue
-                                    if audio_status_pending:
-                                        audio_status_pending = False
-                                        if (audio_status in {"ready", "muted"}
-                                            and audio_owner.audio_mic is not websocket):
-                                            audio_muted = True
-                                            audio_status = "unavailable"
-                                        if not await send_json({
-                                            "type": "audio", "v": 1,
-                                            "rx": audio_owner.audio_rx or (
-                                                "pending" if audio_listening else
-                                                "unavailable" if audio_listen_failed else "off"
-                                            ),
-                                            "tx": tx_binding() is not None,
-                                            "binding": tx_binding(),
-                                            "mic": audio_status,
-                                            "audio_scope": audio_owner.audio_scope,
-                                            "subscribed": audio_listening,
-                                            **({"call_phase": audio_owner.call_phase,
-                                                "hangup": self.controller.attached_may_end_call(entrance_lease)}
-                                               if attached_webcodecs else {}),
-                                        }):
-                                            break
-                                    latest, audio_latest = audio_latest, None
-                                    if (audio_listening and audio_owner.audio_rx == "ready"
-                                        and latest is not None
-                                        and time.monotonic() - latest[0] < 0.06 and audio_current()):
-                                        if not await send_bytes(_AUDIO_V1 + latest[1]):
-                                            break
-                                        audio_ws_rx_frames += 1
-                                        if audio_ws_rx_frames == 1:
-                                            _LOGGER.info("Comelit audio scope=%s viewer=first_ws_rx",
-                                                         audio_owner.audio_scope)
+                                    if not await audio.flush(send_json, send_bytes):
+                                        break
                                     continue
                                 if kind == "source_open":
                                     log_event("source_open")
@@ -1459,14 +1300,7 @@ class WebCodecsViewerSession:
                 miniapp_session.panel_entrance = None
             if exit_pending:
                 _LOGGER.info("Comelit call_exit dropped_before_dispatch=%s", exit_pending)
-            audio_revoke(detach=True, cause="viewer_teardown")
-            if panel_pacer is not None and audio_owner is not None:
-                _LOGGER.info("Comelit audio scope=%s panel_tx_pacer=%d,%d,%d,%d,%d",
-                    audio_owner.audio_scope, panel_pacer.accepted, panel_pacer.sent,
-                    panel_pacer.expired, panel_pacer.overflow, panel_pacer.cleared)
-            if audio_owner is not None:
-                _LOGGER.info("Comelit audio scope=%s viewer=closed ws_rx_frames=%d ipc_rx_frames=%d",
-                             audio_owner.audio_scope, audio_ws_rx_frames, audio_owner.audio_ipc_rx_frames)
+            audio.close()
             if terminal := preview_end_reason():
                 reason = terminal
                 _LOGGER.info("Comelit WebCodecs preview owner=%d terminal_cause=%s",
