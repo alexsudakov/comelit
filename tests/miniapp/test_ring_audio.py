@@ -441,9 +441,9 @@ def test_extended_clip_has_explicit_capture_cap_and_late_answer_coverage():
     clock = [100.0]
     consent = [True]
     cap = ring.RingAudioCapture(owner, lambda: True, clock=lambda: clock[0],
-        wall=lambda: 100., seconds=35, full_clip=True, extended_clip=True,
+        wall=lambda: 100., seconds=120, full_clip=True, extended_clip=True,
         consent=lambda: consent[0])
-    assert cap.start() and cap.deadline == 145.
+    assert cap.start() and cap.deadline == 220.
     pcm = bytes([1, 0]) * 160
     # Match the trial: no early media; first RX 23 s after Ring admission.
     for i in range(600):
@@ -455,15 +455,19 @@ def test_extended_clip_has_explicit_capture_cap_and_late_answer_coverage():
     assert covered == 600 * 160
     assert data[:23 * 8000 * 2] == bytes(23 * 8000 * 2)
     assert len(data) == 40 * 8000 * 2
-    clock[0] = 145.
+    clock[0] = 219.98
+    owner.audio_frame_rtp_timestamp = 9999 * 160
     cap.receive(pcm)
-    assert len(cap.frames) == 600
+    assert len(cap.frames) == 601
+    clock[0] = 220.
+    cap.receive(pcm)
+    assert len(cap.frames) == 601
     consent[0] = False
     assert not cap.permitted() and not cap.frames
     cap.close()
     # Selecting extended without explicit full-clip consent is insufficient.
     legacy = ring.RingAudioCapture(owner, lambda: True, clock=lambda: 100.,
-        wall=lambda: 100., seconds=35, extended_clip=True)
+        wall=lambda: 100., seconds=120, extended_clip=True)
     assert legacy.deadline == 120.
 
 
@@ -471,16 +475,16 @@ def test_extended_clip_real_mp4_retains_late_visitor_audio_and_video(tmp_path):
     import struct
     av = pytest.importorskip("av")
     path = tmp_path / "extended-recording.mp4"
-    make_video(av, path, frames=600)  # 40 s, real H.264 mux
+    make_video(av, path, frames=1050)  # 70 s, real H.264 mux, beyond old 45 s cap
     original = path.read_bytes()
     owner = Owner()
     clock = [100.]
     cap = ring.RingAudioCapture(owner, lambda: True, clock=lambda: clock[0],
-        wall=lambda: 100., seconds=35, full_clip=True, extended_clip=True)
+        wall=lambda: 100., seconds=120, full_clip=True, extended_clip=True)
     assert cap.start()
     pcm = struct.pack("<160h", *([4000] * 8 + [-4000] * 8) * 10)
-    for i in range(600):
-        clock[0] = 123.02 + i * .02
+    for i in range(1600):
+        clock[0] = 131.02 + i * .02
         owner.audio_frame_rtp_timestamp = i * 160
         cap.receive(pcm)
     cap.anchors[(1, 1)] = ring.VideoAnchor(
@@ -492,7 +496,7 @@ def test_extended_clip_real_mp4_retains_late_visitor_audio_and_video(tmp_path):
     assert result.publish(path) == "aac_added"
     with av.open(str(path)) as f:
         assert len(f.streams.video) == len(f.streams.audio) == 1
-        assert abs(float(f.streams.video[0].duration * f.streams.video[0].time_base) - 40.) < .1
+        assert abs(float(f.streams.video[0].duration * f.streams.video[0].time_base) - 70.) < .1
         levels = []
         last = 0.
         for frame in f.decode(audio=0):
@@ -500,10 +504,10 @@ def test_extended_clip_real_mp4_retains_late_visitor_audio_and_video(tmp_path):
             last = timestamp + frame.samples / frame.sample_rate
             amplitudes = struct.unpack_from(f"<{frame.samples}f", bytes(frame.planes[0]))
             levels.append((timestamp, max(map(abs, amplitudes))))
-        assert 39.9 <= last <= 40.1
+        assert 69.9 <= last <= 70.1
     def peak(a, b):
         return max(v for t, v in levels if a <= t < b)
-    assert peak(21, 22) < .02
-    assert peak(24, 25) > .05
-    assert peak(33, 34) > .05
-    assert peak(36, 39) < .02
+    assert peak(29, 30) < .02
+    assert peak(32, 33) > .05
+    assert peak(55, 56) > .05  # previously discarded beyond 45 seconds
+    assert peak(64, 69) < .02
