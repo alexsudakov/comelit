@@ -7673,3 +7673,66 @@ def test_extended_revocation_during_mux_keeps_video_private(tmp_path, monkeypatc
         assert not path.exists() and not list(path.parent.glob(".ring-video-*"))
 
     asyncio.run(run())
+
+def test_extended_mux_over_bound_falls_back_to_verified_private_raw(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    # Synthetic lifecycle fixture: raw/final check passes, staged AAC fails.
+    monkeypatch.setattr(mod, "validate_extended_video_bound",
+                        lambda path, _: path.name != "invalid-aac.mp4")
+    def overhang(path, _capture):
+        stat = path.stat()
+        staged = path.with_name("invalid-aac.mp4")
+        staged.write_bytes(b"too-long-aac")
+        return mod.StagedRingAudio(staged, (stat.st_ino, stat.st_size, stat.st_mtime_ns), stat.st_mode & 0o777)
+    monkeypatch.setattr(mod, "stage_ring_audio", overhang)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=True, audio_listeners=set(), audio_listen=lambda: True)
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "call/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=120, stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.call_ended.set()
+        assert await asyncio.wait_for(pending, 1) == "completed"
+        assert path.read_bytes() == b"finalized-existing-ha-output"
+        assert not list(path.parent.glob(".ring-video-*"))
+
+    asyncio.run(run())
+
+
+def test_extended_consent_revocation_between_rename_and_event_suppresses_delivery(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    _, hass = _controller()
+    monkeypatch.setattr(mod, "validate_extended_video_bound", lambda *_: True)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set())
+        revision = [1]
+        provider = _extended_ha_provider(mod, stream, owner, revision)
+        coordinator = mod.RingMediaCoordinator(
+            hass, _FakeRingManager(), snapshot_provider=_FakeSnapshotProvider(),
+            recording_provider=provider, media_root=tmp_path)
+        coordinator._extended_for_ring = True
+        coordinator._recording_target_seconds = 120
+        paths = mod.safe_ring_media_paths(tmp_path, "evt_revoke_after_rename")
+        pending = asyncio.create_task(provider.async_record_mp4(
+            paths.recording_path, target_seconds=120, stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.call_ended.set()
+        assert await asyncio.wait_for(pending, 1) == "completed" and paths.recording_path.exists()
+        revision[0] += 1
+        coordinator._fire_recording_complete(
+            "evt_revoke_after_rename", "entrance", paths, "completed", 2.)
+        assert not paths.recording_path.exists()
+        actual = coordinator.status()["recording_result"]
+        assert actual["state"] == "failed"
+        assert actual["reason"] == "extended_recording_consent_revoked"
+
+    asyncio.run(run())
