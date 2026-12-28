@@ -112,3 +112,31 @@ def parse_v4_safe_ring(lines: Iterable[str]) -> RingEvent | None:
 
 def parse_v4_safe_ring_text(text: str) -> RingEvent | None:
     return parse_v4_safe_ring(text.splitlines())
+
+
+def parse_adopted_generation(line: str) -> int:
+    """Return the existing bounded native Ring generation, or zero."""
+    if not line.startswith("P128_RING_ADOPTED="):
+        return 0
+    value = line.partition("=")[2]
+    return int(value) if value.isascii() and value.isdecimal() and len(value) <= 10 else 0
+
+
+def is_ring_marker(line: str) -> bool:
+    """Recognize only the five safe observation keys."""
+    return "=" in line and line.split("=", 1)[0] in _RING_KEYS
+
+
+def collect_ring_line(batch: list[str], line: str) -> list[str] | None:
+    """Collect a complete safe marker batch in the reader's own list.
+
+    Only the runtime owns/reset this list and dispatches a complete batch.
+    Keeping this helper synchronous preserves the single ordered reader.
+    """
+    if not is_ring_marker(line):
+        return None
+    if line == "V4_RING_OBSERVED=true":
+        batch.clear()
+    batch.append(line)
+    present = {item.split("=", 1)[0] for item in batch}
+    return batch if _RING_KEYS.issubset(present) else None

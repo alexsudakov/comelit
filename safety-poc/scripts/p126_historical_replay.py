@@ -36,6 +36,8 @@ PYTEST_FILES = (
     "tests/miniapp/test_ring_sha_observability.py",
 )
 UNIT_FILES = (
+    "test_p116_r60_door_gate_contract.py",
+    "test_p15_hacs_persistent_ctpp_release_contract.py",
     "test_door_dispatch_lifecycle_busy.py",
     "test_door_dispatch_listener_ready_guard.py",
     "test_p116_r65_recovery_state_correction.py",

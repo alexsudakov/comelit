@@ -161,12 +161,16 @@ class P116R60DoorRuntimeStaticContractTests(unittest.TestCase):
         self.assertIn('diagnostic.get("door_specific_ack_proven") is True', method)
         self.assertIn('state == "ACKED"', method)
         self.assertIn("not 0 <= write_count <= 5", method)
-        self.assertIn("V4_DOOR_DOOR_SPECIFIC_ACK_PROVEN=", reader)
-        self.assertIn("V4_DOOR_WRITE_COUNT=", reader)
-        self.assertIn("V4_DOOR_RESULT=", reader)
-        self.assertIn('self._door_diagnostic["door_path"]', reader)
-        self.assertIn("CALL_TIME_DOOR_SEQUENCE_COMMITTED=", reader)
-        self.assertIn("CALL_TIME_DOOR_STALE_GENERATION=", reader)
+        parser = (RUNTIME.parent / "door_outcome.py").read_text(encoding="utf-8")
+        self.assertIn('"V4_DOOR_DOOR_SPECIFIC_ACK_PROVEN": "door_specific_ack_proven"', parser)
+        self.assertIn('"V4_DOOR_WRITE_COUNT": "write_count"', parser)
+        self.assertIn('if key == "V4_DOOR_RESULT":', parser)
+        self.assertIn('DoorMarker("diagnostic", "door_path", raw)', parser)
+        self.assertIn('"CALL_TIME_DOOR_SEQUENCE_COMMITTED": "call_time_sequence_committed"', parser)
+        self.assertIn('"CALL_TIME_DOOR_STALE_GENERATION": "call_time_stale_generation"', parser)
+        self.assertIn("door_marker = parse_native_door_marker(line)", reader)
+        self.assertIn("self._door_diagnostic[door_marker.key] = door_marker.value", reader)
+        self.assertIn("future.set_result(state)", reader)
         self.assertIn('door_path=diagnostic.get("door_path")', method)
         self.assertIn(
             'call_time_sequence_committed=diagnostic.get(',
@@ -201,7 +205,8 @@ class P116R60DoorRuntimeStaticContractTests(unittest.TestCase):
             "CALL_TIME_SINGLE",
         ):
             with self.subTest(marker=marker):
-                self.assertIn(marker, self.runtime_text)
+                source = self.runtime_text if marker != "CALL_TIME_SINGLE" else (RUNTIME.parent / "door_outcome.py").read_text(encoding="utf-8")
+                self.assertIn(marker, source)
 
         self.assertIn("Comelit Door attempt started operation_id=%s", method)
         self.assertIn("attached_media_open=%s", method)

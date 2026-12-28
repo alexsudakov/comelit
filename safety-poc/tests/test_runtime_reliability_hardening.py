@@ -17,7 +17,10 @@ class RuntimeReliabilityHardeningTests(unittest.TestCase):
         self.assertIn("native_reader_stopped", text)
         self.assertIn("Ignoring malformed Comelit ring observation", text)
         self.assertNotIn("raise ComelitRingRuntimeError(f\\\"ring_contract:{exc}\\\")", text)
-        self.assertIn('if line == "V4_RING_OBSERVED=true":', text)
+        parser = read("custom_components/comelit/ring_event.py")
+        self.assertIn('if line == "V4_RING_OBSERVED=true":', parser)
+        self.assertIn("batch.clear()", parser)
+        self.assertIn("batch = collect_ring_line(self._ring_lines, line)", text)
         self.assertIn("self._ring_lines.clear()", text)
 
     def test_native_children_use_allowlisted_environment(self) -> None:
@@ -87,10 +90,15 @@ class RuntimeReliabilityHardeningTests(unittest.TestCase):
         self.assertIn('"call_state_timeout"', state)
 
     def test_reject_stage_is_validated_before_status_result(self) -> None:
-        text = read("custom_components/comelit/runtime.py")
-        block = text[text.index('if line.startswith("V4_DOOR_REJECT_STAGE=")'):]
-        block = block[:block.index("continue") + len("continue")]
-        self.assertIn("_DOOR_LOG_STAGE_RE.fullmatch(reject_stage)", block)
+        parser = read("custom_components/comelit/door_outcome.py")
+        block = parser[parser.index('if key == "V4_DOOR_REJECT_STAGE":'):]
+        block = block[:block.index('if key == "V4_DOOR_PATH":')]
+        self.assertIn("DOOR_LOG_STAGE_RE.fullmatch(raw)", block)
+        self.assertIn('warning="reject_stage"', block)
+        runtime = read("custom_components/comelit/runtime.py")
+        self.assertIn("door_marker = parse_native_door_marker(line)", runtime)
+        self.assertIn('elif door_marker.warning == "reject_stage":', runtime)
+        self.assertIn("elif door_marker.key is not None:", runtime)
 
     def test_python_sources_parse(self) -> None:
         for rel in (

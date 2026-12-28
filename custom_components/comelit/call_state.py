@@ -166,3 +166,22 @@ class ComelitCallStateTracker:
         self._conversation_active = False
         self._last_error = reason
         return changed
+
+
+_NATIVE_CALL_MARKERS = {
+    "P136_CALL_AUTO_DUE": "auto_due",
+    "P128_CALL_RELEASED": "released",
+    "P139_CALL_ANSWERING": "answering",
+    "P139_CALL_BOUND": "bound",
+    "P139_CALL_UNCONFIRMED": "answer_unconfirmed",
+    "P136_ATTACHED_EXIT_SENT": "exit_sent",
+    "P136_ATTACHED_EXIT_UNCONFIRMED": "hangup_unconfirmed",
+}
+
+
+def parse_native_call_marker(line: str, generation: int) -> str | None:
+    """Match only the exact expected generation; no normalization or state."""
+    key, separator, value = line.partition("=")
+    if generation <= 0 or not separator or value != str(generation):
+        return None
+    return _NATIVE_CALL_MARKERS.get(key)

@@ -402,8 +402,10 @@ def test_webcodecs_extraction_keeps_referenced_module_globals_defined():
     import builtins
     import symtable
 
-    for filename in ("views.py", "webcodecs_session.py", "websocket_sender.py", "webcodecs_audio.py"):
-        path = ROOT / "custom_components/comelit/miniapp" / filename
+    for filename in ("miniapp/views.py", "miniapp/webcodecs_session.py",
+                     "miniapp/websocket_sender.py", "miniapp/webcodecs_audio.py",
+                     "runtime.py", "ring_event.py", "call_state.py", "door_outcome.py"):
+        path = ROOT / "custom_components/comelit" / filename
         table = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
         allowed = {
             symbol.get_name() for symbol in table.get_symbols()
