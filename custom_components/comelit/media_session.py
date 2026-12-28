@@ -336,7 +336,7 @@ class ComelitMediaSessionManager:
             callback()
 
     def _notify_diagnostic_terminal(self) -> None:
-        """Publish only terminal ledger changes, contained from lifecycle."""
+        """Publish terminal diagnostic changes without affecting lifecycle."""
         callback = self._diagnostic_status_notify
         if callback is None:
             return

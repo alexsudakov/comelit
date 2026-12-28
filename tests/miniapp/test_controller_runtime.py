@@ -329,6 +329,13 @@ webcodecs_mod = _load(
     MINIAPP_ROOT / "webcodecs.py",
     "custom_components.comelit.miniapp.webcodecs",
 )
+# The helper is imported under multiple test identities. Bind the new
+# session module to this helper's isolated aiohttp/controller stubs too.
+_miniapp.webcodecs = webcodecs_mod
+_miniapp.webcodecs_session = _load(
+    MINIAPP_ROOT / "webcodecs_session.py",
+    "custom_components.comelit.miniapp.webcodecs_session",
+)
 views_mod = _load(
     MINIAPP_ROOT / "views.py",
     "custom_components.comelit.miniapp.views",
@@ -1987,7 +1994,7 @@ def test_webcodecs_entrance_live_path_uses_manager_local_sdp_and_releases(monkey
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -2032,8 +2039,8 @@ def test_webcodecs_preview_owner_loss_before_rtp_retires_exact_session(monkeypat
     token, _session = controller.sessions.create(424242, 12345678)
     view = views_mod.MiniAppCameraWebCodecsView(controller)
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.01)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.01)
 
     async def run():
         source_waiting = asyncio.Event()
@@ -2061,7 +2068,7 @@ def test_webcodecs_preview_owner_loss_before_rtp_retires_exact_session(monkeypat
                     await allow_source_cleanup.wait()
             return Source()
 
-        monkeypatch.setattr(views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+        monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
         with _MSEWebSocketPatch(
             monkeypatch,
             _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
@@ -2098,7 +2105,7 @@ def test_webcodecs_entrance_eos_reports_call_handoff_after_a_ring(monkeypatch):
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -2146,7 +2153,7 @@ def test_attached_webcodecs_active_ring_selects_miniapp_sdp_without_second_media
     asyncio.run(activate_ring())
     start_calls_before_viewer = coordinator.attached_transport.start_calls
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -2215,7 +2222,7 @@ def test_attached_webcodecs_waits_for_proven_random_access(monkeypatch, start_ki
             monkeypatch, _attached_command(), messages=("wait_forever",),
         ):
             monkeypatch.setattr(
-                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp,
+                views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp,
             )
             view = views_mod.MiniAppCameraWebCodecsView(controller)
             await view.get(_mse_request(controller, token), "camera.comelit_entrance")
@@ -2314,7 +2321,7 @@ def test_attached_call_end_requires_exact_explicit_command(
     opened = asyncio.Event()
     if followup == "activity_timeout":
         monkeypatch.setattr(
-            views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
+            views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
         )
 
     async def end_call(owner):
@@ -2362,7 +2369,7 @@ def test_attached_call_end_requires_exact_explicit_command(
         ):
             monkeypatch.setattr(_CaptureWebSocket, "__anext__", next_after_admission)
             monkeypatch.setattr(
-                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
+                views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
             )
             if host == "ha":
                 view = views_mod.HAEntranceWebCodecsView(controller)
@@ -2438,7 +2445,7 @@ def test_attached_webcodecs_close_preserves_camera_view_until_final_owner(monkey
             messages=(_FakeWSMessage(views_mod.WSMsgType.CLOSE),),
         ):
             monkeypatch.setattr(
-                views_mod.webcodecs_mod,
+                views_mod.webcodecs_session_mod.webcodecs_mod,
                 "open_h264_sdp_access_unit_source",
                 slow_sdp,
             )
@@ -2476,7 +2483,7 @@ def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_termina
         raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         failing_sdp,
     )
@@ -2494,7 +2501,7 @@ def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_termina
     )
 
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
 
     async def session_limited():
         lease = await registry.acquire("camera.comelit_entrance")
@@ -2541,7 +2548,7 @@ def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason
 
     asyncio.run(activate_ring())
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         closing_after_open,
     )
@@ -2678,7 +2685,7 @@ def test_webcodecs_entrance_client_close_releases_manager_immediately(monkeypatc
         return _SlowSource([])
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         slow_sdp,
     )
@@ -2705,7 +2712,7 @@ def test_webcodecs_view_happy_path_secret_free_logs_and_messages(monkeypatch, ca
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), fixture_url)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         _single_webcodecs_source,
     )
@@ -2788,7 +2795,7 @@ def test_webcodecs_non_rtsp_unit_too_large_duration_and_source_failure(monkeypat
 
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         too_large,
     )
@@ -2813,7 +2820,7 @@ def test_webcodecs_non_rtsp_unit_too_large_duration_and_source_failure(monkeypat
         raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         failing,
     )
@@ -2844,9 +2851,9 @@ def test_webcodecs_non_rtsp_unit_too_large_duration_and_source_failure(monkeypat
         return _SlowSource([unit async for unit in _single_webcodecs_unit(_source)])
 
     session.expires_at = int(time.time()) + 60
-    monkeypatch.setattr(views_mod.webcodecs_mod, "WEBCODECS_MAX_SESSION_SECONDS", 0.01)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_MAX_SESSION_SECONDS", 0.01)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         slow_after_one,
     )
@@ -2867,7 +2874,7 @@ def test_webcodecs_session_limit_and_backlog_cleanup(monkeypatch):
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
     async def session_limited():
@@ -2903,7 +2910,7 @@ def test_webcodecs_session_limit_and_backlog_cleanup(monkeypatch):
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         many_units,
     )
@@ -2926,7 +2933,7 @@ def test_webcodecs_send_connection_error_keeps_unproven_peer_reason(monkeypatch,
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         _single_webcodecs_source,
     )
@@ -3184,9 +3191,11 @@ def test_webcodecs_zero_transcode_and_no_forbidden_media_paths_static():
     )[1].split("class MiniAppCameraDiagnosticsView", 1)[0]
 
     forbidden_backend = ("decode(", "libx264", "scale=", "async_request_stream", "HLS_PROVIDER")
+    session = _read_file("custom_components/comelit/miniapp/webcodecs_session.py")
     for token in forbidden_backend:
         assert token not in backend
         assert token not in view_slice
+        assert token not in session
     assert "container.demux(video_stream)" in backend
     assert "import av" in backend
 
@@ -4799,7 +4808,7 @@ def test_streaming_session_interrupted_by_a_call_is_explained_as_handoff(monkeyp
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         streaming_then_failing,
     )
@@ -4839,7 +4848,7 @@ def test_streaming_failure_without_a_ring_keeps_its_diagnostic(monkeypatch, scop
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         streaming_then_failing,
     )
@@ -4880,7 +4889,7 @@ def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypa
 
     asyncio.run(activate_ring())
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         closing_after_open,
     )
@@ -4999,12 +5008,12 @@ def test_webcodecs_client_close_releases_lease_when_send_stalls(monkeypatch, cap
         return source
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         endless,
     )
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "WEBCODECS_SEND_TIMEOUT_SECONDS",
         0.05,
         raising=False,
@@ -5098,15 +5107,15 @@ def test_webcodecs_client_close_releases_before_source_join(monkeypatch, caplog)
 
     monkeypatch.setattr(manager, "async_release", release)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         stubborn,
     )
-    monkeypatch.setattr(views_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.05)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.05)
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
     async def run():
-        registry = views_mod.webcodecs_mod.SESSION_REGISTRY
+        registry = views_mod.webcodecs_session_mod.webcodecs_mod.SESSION_REGISTRY
         assert registry.active_count() == 0
         with caplog.at_level(
             logging.INFO, logger="custom_components.comelit.miniapp.views"
@@ -5158,9 +5167,9 @@ def test_webcodecs_registry_waits_for_pyav_owner_after_source_cancel(monkeypatch
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT",
         0.01,
     )
@@ -5184,7 +5193,7 @@ def test_webcodecs_registry_waits_for_pyav_owner_after_source_cancel(monkeypatch
         return source_box["source"]
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         open_source,
     )
@@ -5363,7 +5372,7 @@ def test_webcodecs_client_close_drives_real_manager_teardown_without_listener_pa
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -5415,7 +5424,7 @@ def test_webcodecs_handler_cancellation_still_releases_the_lease(
         return source
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -5498,7 +5507,7 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
 
     monkeypatch.setattr(manager, "async_release", stuck_release)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "WEBCODECS_RELEASE_JOIN_SECONDS",
         0.05,
         raising=False,
@@ -5513,7 +5522,7 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -5521,7 +5530,7 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
     async def run():
-        registry = views_mod.webcodecs_mod.SESSION_REGISTRY
+        registry = views_mod.webcodecs_session_mod.webcodecs_mod.SESSION_REGISTRY
         assert registry.active_count() == 0
         try:
             with caplog.at_level(
@@ -5659,7 +5668,7 @@ def test_webcodecs_cancellation_during_watcher_join_still_stops_the_producer(
         return source
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -6660,7 +6669,7 @@ def test_attached_panel_decoder_seed_is_scoped_and_first_live_frame_unchanged(
         else:
             token, _ = controller.sessions.create(424242, 12345678)
         await coordinator.attached_session.async_acquire(panel="entrance", reason="camera_view")
-        monkeypatch.setattr(views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+        monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
         with _MSEWebSocketPatch(monkeypatch, _attached_command(), messages=("wait_forever",)):
             await views_mod.MiniAppCameraWebCodecsView(controller).get(Request(token), "camera.comelit_entrance")
     asyncio.run(run())

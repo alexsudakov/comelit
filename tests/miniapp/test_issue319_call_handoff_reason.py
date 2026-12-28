@@ -91,18 +91,18 @@ def test_exit_error_is_normal_only_when_real_pyav_handoff_is_confirmed():
 
 def _webcodecs_handler_ast():
     tree = ast.parse(
-        (ROOT / "custom_components/comelit/miniapp/views.py").read_text(
+        (ROOT / "custom_components/comelit/miniapp/webcodecs_session.py").read_text(
             encoding="utf-8"
         )
     )
     klass = next(
         node for node in tree.body
         if isinstance(node, ast.ClassDef)
-        and node.name == "MiniAppCameraWebCodecsView"
+        and node.name == "WebCodecsViewerSession"
     )
     return next(
         node for node in klass.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "_serve_webcodecs"
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "run"
     )
 
 
