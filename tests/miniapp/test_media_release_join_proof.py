@@ -54,7 +54,7 @@ class ExitDuringCleanupTransport:
         self.cleanup_finished.set()
 
 
-def test_native_exit_does_not_resume_listener_before_transport_cleanup():
+def test_native_exit_waits_for_transport_cleanup_without_listener_restart():
     async def run():
         media = _load_component_module(str(ROOT), "media_session")
         listener = Listener()
@@ -75,8 +75,8 @@ def test_native_exit_does_not_resume_listener_before_transport_cleanup():
             transport.cleanup_allowed.set()
         await release
         assert transport.cleanup_finished.is_set()
-        assert listener.resume_count == 1
-        assert listener.proofs[0]["teardown_confirmed"] is True
+        assert listener.resume_count == 0
+        assert listener.proofs == []
         assert manager.phase == media.MEDIA_PHASE_INACTIVE
     asyncio.run(run())
 
@@ -95,7 +95,7 @@ def test_failed_cleanup_after_native_exit_never_issues_release_proof():
         assert listener.resume_count == 0
         assert listener.proofs == []
         assert manager.phase == media.MEDIA_PHASE_ERROR
-        assert listener.media_paused
+        assert not listener.media_paused
     asyncio.run(run())
 
 

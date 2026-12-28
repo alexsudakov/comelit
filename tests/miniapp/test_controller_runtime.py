@@ -5330,13 +5330,13 @@ class _RealManagerTransport:
         self.local_sdp_ready = False
 
 
-def test_webcodecs_client_close_drives_real_manager_teardown_and_listener_resume(
+def test_webcodecs_client_close_drives_real_manager_teardown_without_listener_pause(
     monkeypatch,
 ):
     """The view's close path must reach the production lease release.
 
     Uses the real ``ComelitMediaSessionManager`` so the ordering that matters --
-    transport stopped, release proof, listener resumed -- is the production one.
+    transport stopped, unified lease released, listener uninterrupted -- is the production one.
     """
 
     controller, hass = _controller(surveillance_label="Outside")
@@ -5380,21 +5380,9 @@ def test_webcodecs_client_close_drives_real_manager_teardown_and_listener_resume
             view.get(_mse_request(controller, token), "camera.comelit_entrance")
         )
 
-    assert events == [
-        "pause",
-        "transport_start",
-        "transport_stop",
-        "release_proof",
-        "resume",
-    ]
-    assert listener.proofs == [
-        {
-            "phase": "stopping",
-            "transport_active": False,
-            "leases_empty": True,
-            "teardown_confirmed": True,
-        }
-    ]
+    assert events == ["transport_start", "transport_stop"]
+    assert listener.proofs == []
+    assert listener.media_paused is False
     assert transport.active is False
     assert manager.phase == "inactive"
     assert manager.active is False

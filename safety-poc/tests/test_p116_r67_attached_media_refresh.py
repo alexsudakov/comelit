@@ -740,7 +740,7 @@ static gboolean g_source_remove(guint source_id);
                 re.S,
             ),
         )
-        self.assertIn("return await media_transport.async_open_door(event_id=event_id)", supervisor)
+        self.assertNotIn("media_transport.async_open_door(", supervisor)
 
 
 if __name__ == "__main__":

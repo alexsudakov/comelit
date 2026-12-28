@@ -314,34 +314,11 @@ class DoorLifecycleBusyTests(unittest.TestCase):
         self.assertEqual(runtime.open_calls, 1)
         self.assertEqual(runtime.opened, ["entrance"])
 
-    def test_rejected_listener_request_cannot_switch_to_media_owner_after_release(self) -> None:
-        _, supervisor, runtime = self._make()
-        media = _Media()
-
-        async def scenario() -> None:
-            await supervisor._lifecycle_lock.acquire()
-            try:
-                task = asyncio.create_task(supervisor.async_open_entrance_door(media))
-                await asyncio.sleep(0)
-                supervisor._media_paused = True
-                with self.assertRaisesRegex(RuntimeError, "lifecycle_busy"):
-                    await task
-            finally:
-                supervisor._lifecycle_lock.release()
-            await asyncio.sleep(0)
-            self.assertEqual(runtime.open_calls, 0)
-            self.assertEqual(media.open_calls, 0)
-            result = await supervisor.async_open_entrance_door(media)
-            self.assertEqual(result["path"], "ON_DEMAND_MEDIA_SINGLE")
-
-        asyncio.run(scenario())
-        self.assertEqual(runtime.open_calls, 0)
-        self.assertEqual(media.open_calls, 1)
 
     def test_buttons_map_lifecycle_busy_to_distinct_ha_error(self) -> None:
         button_module, HomeAssistantError = _load_button()
 
-        async def entrance_busy(media: object) -> dict[str, object]:
+        async def entrance_busy() -> dict[str, object]:
             raise RuntimeError("lifecycle_busy")
 
         async def gate_busy() -> dict[str, object]:

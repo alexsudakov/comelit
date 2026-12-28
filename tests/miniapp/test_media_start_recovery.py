@@ -99,7 +99,7 @@ class HangingResumeListener(Listener):
         self.cancel_calls += 1
 
 
-def test_cancelled_start_reaches_terminal_phase_and_restores_listener() -> None:
+def test_cancelled_start_reaches_terminal_phase_without_listener_restart() -> None:
     async def run() -> None:
         media = _load_component_module(str(ROOT), "media_session")
         listener = Listener()
@@ -120,7 +120,7 @@ def test_cancelled_start_reaches_terminal_phase_and_restores_listener() -> None:
 
         assert manager.phase == media.MEDIA_PHASE_INACTIVE
         assert transport.stop_called >= 1
-        assert listener.resume_count == 1
+        assert listener.resume_count == 0
         assert manager.status()["leases"] == {}
         failure = manager.last_start_failure
         assert failure is not None
@@ -158,7 +158,7 @@ def test_native_exit_before_active_is_terminal_and_records_exit_code() -> None:
 
         assert manager.phase == media.MEDIA_PHASE_INACTIVE
         assert transport.stop_called == 1
-        assert listener.resume_count == 1
+        assert listener.resume_count == 0
         failure = manager.last_start_failure
         assert failure is not None
         assert failure["stage"] == "transport_start"
@@ -193,7 +193,7 @@ def test_cancelled_start_with_unconfirmed_teardown_stays_failed_closed() -> None
         assert manager.phase == media.MEDIA_PHASE_ERROR
         assert manager.last_error == "start_cleanup_timeout"
         assert listener.resume_count == 0
-        assert listener.media_paused is True
+        assert listener.media_paused is False
 
         # A second upstream owner must stay impossible while teardown is open.
         try:
@@ -212,45 +212,6 @@ def test_cancelled_start_with_unconfirmed_teardown_stays_failed_closed() -> None
     asyncio.run(run())
 
 
-def test_recovery_timeout_on_listener_resume_is_terminal() -> None:
-    async def run() -> None:
-        media = _load_component_module(str(ROOT), "media_session")
-        listener = HangingResumeListener()
-        transport = ExitBeforeActiveTransport()
-        manager = media.ComelitMediaSessionManager(
-            listener, transport, recovery_timeout_seconds=0.05
-        )
-
-        try:
-            await manager.async_acquire(panel="entrance", reason="camera")
-        except media.ComelitMediaSessionError:
-            pass
-        else:
-            raise AssertionError("start unexpectedly succeeded")
-
-        assert manager.phase == media.MEDIA_PHASE_ERROR
-        assert manager.last_error == "listener_restore_timeout"
-        assert listener.resume_count == 1
-
-        # The timed-out resume is still running: a new media start would let
-        # it resume the listener next to an active session.  The refusal must
-        # happen before the listener recovery cancel hook can block.
-        listener.cancel_calls = 0
-        try:
-            await manager.async_acquire(panel="entrance", reason="camera")
-        except media.ComelitMediaSessionError as exc:
-            assert str(exc) == "media_listener_recovery_busy"
-        else:
-            raise AssertionError("admission must stay closed while resume runs")
-        assert listener.cancel_calls == 0
-
-        listener.resume_release.set()
-        for _ in range(50):
-            await asyncio.sleep(0)
-            if not listener.media_paused:
-                break
-
-    asyncio.run(run())
 
 
 class SlowStopExitTransport(ExitBeforeActiveTransport):
@@ -260,12 +221,14 @@ class SlowStopExitTransport(ExitBeforeActiveTransport):
         super().__init__()
         self.stop_started = asyncio.Event()
         self.stop_release = asyncio.Event()
+        self.preview_teardown_confirmed = False
 
     async def async_stop(self) -> None:
         self.stop_called += 1
         self.stop_started.set()
         await self.stop_release.wait()
         self.active = False
+        self.preview_teardown_confirmed = True
 
 
 def test_cancel_during_failed_start_recovery_still_reaches_terminal_phase() -> None:
@@ -292,7 +255,7 @@ def test_cancel_during_failed_start_recovery_still_reaches_terminal_phase() -> N
             raise AssertionError("cancelled acquire must raise CancelledError")
 
         assert manager.phase == media.MEDIA_PHASE_INACTIVE
-        assert listener.resume_count == 1
+        assert listener.resume_count == 0
         assert manager.status()["leases"] == {}
 
     asyncio.run(run())
@@ -449,7 +412,6 @@ def test_failed_release_closes_admission() -> None:
             await manager.async_release(reason="camera")
             assert manager.phase == media.MEDIA_PHASE_INACTIVE
 
-    asyncio.run(run(unified=False))
     asyncio.run(run(unified=True))
 
 
@@ -894,41 +856,6 @@ def test_reset_inactive_keeps_the_task_that_is_running_it() -> None:
     asyncio.run(run())
 
 
-def test_unload_fails_while_a_listener_recovery_is_still_running() -> None:
-    """An unload must not succeed while a timed-out resume still runs."""
-
-    async def run() -> None:
-        media = _load_component_module(str(ROOT), "media_session")
-        listener = HangingResumeListener()
-        transport = ExitBeforeActiveTransport()
-        manager = media.ComelitMediaSessionManager(
-            listener, transport, recovery_timeout_seconds=0.05
-        )
-
-        try:
-            await manager.async_acquire(panel="entrance", reason="camera")
-        except media.ComelitMediaSessionError:
-            pass
-        else:
-            raise AssertionError("start unexpectedly succeeded")
-
-        resume = manager._resume_task
-        assert resume is not None and not resume.done()
-
-        try:
-            await asyncio.wait_for(manager.async_shutdown(), timeout=2.0)
-        except TimeoutError:
-            raise AssertionError("unload must fail fast, not hang") from None
-        except media.ComelitMediaSessionError as exc:
-            assert "listener_recovery" in str(exc)
-        else:
-            raise AssertionError("unload must fail while resume is running")
-        assert manager.phase == media.MEDIA_PHASE_ERROR
-
-        listener.resume_release.set()
-        await asyncio.sleep(0.1)
-
-    asyncio.run(run())
 
 
 def test_release_waits_for_a_stop_left_by_a_recovery_timeout() -> None:

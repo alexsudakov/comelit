@@ -139,19 +139,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         door = str(call.data[ATTR_DOOR])
         event_id = call.data.get(ATTR_EVENT_ID)
         if door == DOOR_ENTRANCE:
-            media_transports = domain_data.get(DATA_MEDIA_TRANSPORTS, {})
-            media_transport: ComelitEntranceMediaTransport | None = (
-                media_transports.get(entry_id)
-            )
             try:
                 return await supervisor.async_open_entrance_door(
-                    media_transport,
                     event_id=str(event_id) if event_id else None,
                 )
             except RuntimeError as exc:
                 raise HomeAssistantError(
-                    "Comelit Door is unavailable while the on-demand media "
-                    "session owns the exclusive connection"
+                    "Comelit Door is unavailable through the persistent listener"
                 ) from exc
 
         if door == DOOR_GATE:
@@ -161,8 +155,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 )
             except RuntimeError as exc:
                 raise HomeAssistantError(
-                    "Comelit Door is unavailable while the on-demand media "
-                    "session owns the exclusive connection"
+                    "Comelit Door is unavailable through the persistent listener"
                 ) from exc
         raise HomeAssistantError("Unsupported Comelit Door target")
 

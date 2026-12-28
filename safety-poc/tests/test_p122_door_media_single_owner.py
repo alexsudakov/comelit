@@ -400,74 +400,9 @@ class DoorMediaSingleOwnerContracts(unittest.TestCase):
         self.assertEqual(result["state"], "FAILED_SAFE")
         self.assertEqual(events, [])
 
-    def test_listener_door_active_then_media_pause_keeps_one_owner(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        supervisor._set_state(module.LISTENER_STATE_READY)
-        async def race() -> None:
-            await asyncio.gather(
-                supervisor.async_open_entrance_door(None),
-                supervisor.async_pause_for_media(),
-            )
-        asyncio.run(race())
-        self.assertLessEqual(meter.maximum, 1)
 
-    def test_media_first_then_listener_door_fails_without_listener_start(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        async def run() -> None:
-            await supervisor.async_pause_for_media()
-            with self.assertRaises(RuntimeError):
-                await supervisor.async_open_entrance_door(None)
-        asyncio.run(run())
-        self.assertEqual(runtime.open_calls, 0)
-        self.assertEqual(runtime.start_calls, 0)
-        self.assertLessEqual(meter.maximum, 1)
 
-    def test_entrance_door_during_active_media_uses_media_transport(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        media = _MediaTransportOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        async def run() -> dict[str, object]:
-            await supervisor.async_pause_for_media()
-            return await supervisor.async_open_entrance_door(media)
-        result = asyncio.run(run())
-        self.assertEqual(result["path"], "ON_DEMAND_MEDIA_SINGLE")
-        self.assertEqual(media.open_calls, 1)
-        self.assertEqual(runtime.open_calls, 0)
-        self.assertEqual(runtime.start_calls, 0)
 
-    def test_gate_during_media_fails_closed_and_button_maps_to_ha_error(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        async def direct() -> None:
-            await supervisor.async_pause_for_media()
-            with self.assertRaisesRegex(RuntimeError, "media_owns_connection"):
-                await supervisor.async_open_gate_door()
-        asyncio.run(direct())
-        button_module, HomeAssistantError = _load_button_module()
-        async def raise_media_owner() -> None:
-            raise RuntimeError("media_owns_connection")
-        fake_supervisor = types.SimpleNamespace(
-            media_paused=True,
-            async_add_status_listener=lambda callback: lambda: None,
-            async_open_gate_door=raise_media_owner,
-        )
-        button = button_module.ComelitGateDoorButton(object(), fake_supervisor)
-        with self.assertRaises(HomeAssistantError):
-            asyncio.run(button.async_press())
 
     def test_reconnect_cannot_start_on_top_of_in_flight_door(self) -> None:
         module = _load_supervisor_module()

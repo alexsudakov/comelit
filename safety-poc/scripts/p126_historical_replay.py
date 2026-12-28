@@ -18,6 +18,10 @@ BASE = "4b24e1aebef3b165cf49abb17fb74d6848168f9e"
 BINARY_SHA = "b046e50bc9927c8947e9811cee20276d945c989389abe5ac37a6ee46a5416dab"
 # Includes mixed legacy/current tests in their complete original baseline.
 PYTEST_FILES = (
+    "tests/miniapp/test_controller_runtime.py",
+    "tests/miniapp/test_media_session_start_failure_diagnostics.py",
+    "tests/miniapp/test_listener_release_recovery.py",
+    "tests/miniapp/test_media_owner_exclusivity_paths.py",
     "tests/miniapp/test_media_transport_cancel_safety.py",
     "tests/miniapp/test_media_start_recovery.py",
     "tests/miniapp/test_media_release_join_proof.py",
@@ -32,6 +36,12 @@ PYTEST_FILES = (
     "tests/miniapp/test_ring_sha_observability.py",
 )
 UNIT_FILES = (
+    "test_door_dispatch_lifecycle_busy.py",
+    "test_door_dispatch_listener_ready_guard.py",
+    "test_p116_r65_recovery_state_correction.py",
+    "test_p116_r67_attached_media_refresh.py",
+    "test_p80_media_exclusivity_static_contract.py",
+    "test_p80_media_session_manager.py",
     "test_p126_native_proof_matrix.py",
     "test_p80_media_transport_static_contract.py",
     "test_p116_r24_recovery_shim_lifecycle.py",

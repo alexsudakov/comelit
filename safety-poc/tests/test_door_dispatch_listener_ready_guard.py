@@ -339,65 +339,7 @@ class DoorDispatchListenerReadyGuardTests(unittest.TestCase):
                 self.assertFalse(entrance.available)
                 self.assertFalse(gate.available)
 
-    def test_media_paused_active_transport_keeps_entrance_available_and_uses_media_owner(self) -> None:
-        supervisor_module, button_module, _ = self._load_modules()
-        media = _MediaTransport(active=True)
-        supervisor, entrance, _, runtime = self._buttons(
-            supervisor_module,
-            button_module,
-            state=supervisor_module.LISTENER_STATE_STOPPED,
-            running=False,
-            listener_ready=False,
-            media=media,
-        )
-        supervisor._media_paused = True
-        self.assertTrue(entrance.available)
-        logger, capture = self._capture_supervisor_logs()
-        try:
-            result = asyncio.run(supervisor.async_open_entrance_door(media))
-        finally:
-            logger.removeHandler(capture)
-        self.assertEqual(result["path"], "ON_DEMAND_MEDIA_SINGLE")
-        self.assertEqual(media.open_calls, 1)
-        self.assertEqual(runtime.open_calls, 0)
-        self._assert_markers(
-            capture.messages,
-            "DOOR_DISPATCH_REQUESTED",
-            "DOOR_LIFECYCLE_LOCK_ACQUIRED",
-            "DOOR_DISPATCH_OWNER=ON_DEMAND_MEDIA",
-        )
 
-    def test_media_paused_without_active_owner_makes_entrance_unavailable(self) -> None:
-        supervisor_module, button_module, _ = self._load_modules()
-        for media in (None, _MediaTransport(active=False)):
-            with self.subTest(media=media):
-                supervisor, entrance, _, _ = self._buttons(
-                    supervisor_module,
-                    button_module,
-                    state=supervisor_module.LISTENER_STATE_READY,
-                    media=media,
-                )
-                supervisor._media_paused = True
-                self.assertFalse(entrance.available)
-        supervisor, _, _, _ = self._buttons(
-            supervisor_module,
-            button_module,
-            state=supervisor_module.LISTENER_STATE_READY,
-            media=None,
-        )
-        supervisor._media_paused = True
-        logger, capture = self._capture_supervisor_logs()
-        try:
-            with self.assertRaisesRegex(RuntimeError, "media_door_not_ready"):
-                asyncio.run(supervisor.async_open_entrance_door(None))
-        finally:
-            logger.removeHandler(capture)
-        self._assert_markers(
-            capture.messages,
-            "DOOR_DISPATCH_REQUESTED",
-            "DOOR_LIFECYCLE_LOCK_ACQUIRED",
-            "DOOR_DISPATCH_REJECT_REASON=MEDIA_NOT_READY",
-        )
 
     def test_listener_dies_between_availability_and_press_rejects_fast_without_runtime_wait(self) -> None:
         supervisor_module, button_module, _ = self._load_modules()

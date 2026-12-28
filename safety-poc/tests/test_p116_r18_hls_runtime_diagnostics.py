@@ -227,7 +227,7 @@ class P116R18HlsRuntimeDiagnosticsTests(unittest.TestCase):
         # lifecycle behavior.
         session = SESSION.read_text(encoding="utf-8")
         self.assertIn("MEDIA_SESSION_HARD_LIMIT_SECONDS = 600", session)
-        self.assertIn("await self._listener.async_pause_for_media()", session)
+        self.assertNotIn("await self._listener.async_pause_for_media()", session)
         self.assertIn("await self._transport.async_start(panel)", session)
 
 

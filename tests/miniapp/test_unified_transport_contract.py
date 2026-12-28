@@ -550,3 +550,33 @@ def test_unified_supervisor_dispatches_explicit_ambiguous_door_once():
         ]
 
     asyncio.run(scenario())
+
+
+def test_unified_supervisor_status_keeps_retired_keys_without_reading_media_shadow():
+    supervisor_module = _load_component_module(str(ROOT), "supervisor")
+    def forbidden():
+        raise AssertionError("retired standalone media ledger must not supply status")
+    runtime = SimpleNamespace(
+        running=True, listener_ready=True, preview_transport_ready=True,
+        status=lambda: {"running": True, "listener_ready": True, "attached_media_busy": False},
+    )
+    supervisor = supervisor_module.ComelitRuntimeSupervisor(
+        SimpleNamespace(), runtime, entry=SimpleNamespace(),
+        ring_shadow=SimpleNamespace(snapshot_view=forbidden),
+    )
+    supervisor._state = supervisor_module.LISTENER_STATE_READY
+    status = supervisor.status()
+    assert status["ring_episode"] is None
+    assert status["media_paused"] is False
+    assert status["recovery_pending"] is False
+    assert status["recovery_attempts"] == status["recovery_deadline_seconds"] == 0
+    assert status["preview_transport_ready"] is True
+
+
+def test_unified_manager_rejects_retired_pause_option():
+    import pytest
+    manager_module = _load_component_module(str(ROOT), "media_session")
+    with pytest.raises(ValueError, match="standalone listener pause"):
+        manager_module.ComelitMediaSessionManager(
+            SimpleNamespace(), SimpleNamespace(), requires_listener_pause=True,
+        )

@@ -96,7 +96,7 @@ class P116R24RecoveryShimStaticLifecycleTests(unittest.TestCase):
         # R24 owns the recovery shim and P115 transport, not the future
         # attached-media arbitration policy in media_session.py.
         session = SESSION.read_text(encoding="utf-8")
-        self.assertIn("await self._listener.async_pause_for_media()", session)
+        self.assertNotIn("await self._listener.async_pause_for_media()", session)
         self.assertIn("await self._transport.async_start(panel)", session)
 
     def test_no_second_upstream_session_is_introduced(self) -> None:

@@ -680,17 +680,6 @@ class MediaSessionListenerPauseLatencyTests(unittest.IsolatedAsyncioTestCase):
             del when
             self.marks.append(boundary)
 
-    async def test_pause_requested_then_confirmed_are_marked_in_order(self) -> None:
-        manager = self.media_session.ComelitMediaSessionManager(
-            self._FakeListener(), self._FakeTransport()
-        )
-        timeline = self._FakeTimeline()
-        manager.set_latency_timeline(timeline)
-        await manager.async_acquire(panel="entrance", reason="camera_view")
-        self.assertEqual(
-            timeline.marks,
-            ["T02_LISTENER_PAUSE_REQUESTED", "T03_LISTENER_PAUSED_CONFIRMED"],
-        )
 
     async def test_no_timeline_bound_is_a_silent_no_op(self) -> None:
         manager = self.media_session.ComelitMediaSessionManager(

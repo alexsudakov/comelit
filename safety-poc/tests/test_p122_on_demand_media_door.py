@@ -173,11 +173,6 @@ class P122OnDemandMediaDoorTests(unittest.TestCase):
         self.assertIn("door == DOOR_ENTRANCE", self.init_py)
         self.assertIn("await supervisor.async_open_entrance_door(", self.init_py)
 
-    def test_gate_is_still_fail_closed_while_media_owns_connection(self) -> None:
-        gate = self.button.split("class ComelitGateDoorButton", 1)[1]
-        self.assertIn("media_paused=self._supervisor.media_paused", gate)
-        self.assertIn("async_open_gate_door", gate)
-        self.assertNotIn("async_open_door()", gate)
 
     def test_whole_generated_translation_unit_compiles(self) -> None:
         cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")

@@ -9,7 +9,6 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
-    DATA_MEDIA_TRANSPORTS,
     DATA_RUNTIMES,
     DATA_SUPERVISORS,
     DOMAIN,
@@ -37,18 +36,12 @@ async def async_setup_entry(
     supervisor: ComelitRuntimeSupervisor | None = (
         hass.data.get(DOMAIN, {}).get(DATA_SUPERVISORS, {}).get(entry.entry_id)
     )
-    media_transport: ComelitEntranceMediaTransport | None = (
-        hass.data.get(DOMAIN, {})
-        .get(DATA_MEDIA_TRANSPORTS, {})
-        .get(entry.entry_id)
-    )
     if runtime is not None and supervisor is not None:
         async_add_entities(
             [
                 ComelitEntranceDoorButton(
                     runtime,
                     supervisor,
-                    media_transport,
                 ),
                 ComelitGateDoorButton(runtime, supervisor),
             ]
@@ -67,19 +60,15 @@ class ComelitEntranceDoorButton(ButtonEntity):
         self,
         runtime: ComelitRingRuntime,
         supervisor: ComelitRuntimeSupervisor,
-        media_transport: ComelitEntranceMediaTransport | None,
+        media_transport: ComelitEntranceMediaTransport | None = None,
     ) -> None:
         self._runtime = runtime
         self._supervisor = supervisor
-        self._media_transport = media_transport
         self.entity_id = MAIN_ENTRANCE_ENTITY_ID
         self._last_result: dict[str, object] | None = None
 
     @property
     def available(self) -> bool:
-        if self._supervisor.media_paused:
-            transport = self._media_transport
-            return transport is not None and transport.active
         return resolve_door_capability(
             DOOR_ENTRANCE,
             media_paused=False,
@@ -88,29 +77,11 @@ class ComelitEntranceDoorButton(ButtonEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         result = self._last_result or self._runtime.last_door_result or {}
-        media_door_available = bool(
-            self._supervisor.media_paused
-            and self._media_transport is not None
-            and self._media_transport.active
-        )
-        capability = resolve_door_capability(
-            DOOR_ENTRANCE,
-            media_paused=(
-                self._supervisor.media_paused and not media_door_available
-            ),
-        )
+        capability = resolve_door_capability(DOOR_ENTRANCE, media_paused=False)
         return {
-            "standard_press_allowed": (
-                media_door_available or capability.press_allowed
-            ),
-            "blocked_by_media_session": (
-                self._supervisor.media_paused and not media_door_available
-            ),
-            "door_dispatch_profile": (
-                "ON_DEMAND_MEDIA_SINGLE"
-                if media_door_available
-                else "LISTENER"
-            ),
+            "standard_press_allowed": capability.press_allowed,
+            "blocked_by_media_session": False,
+            "door_dispatch_profile": "LISTENER",
             "listener_dispatch_ready": self._supervisor.listener_dispatch_ready,
             "one_shot_operation_required": True,
             "automatic_retry_allowed": False,
@@ -142,21 +113,13 @@ class ComelitEntranceDoorButton(ButtonEntity):
         self.async_on_remove(
             self._supervisor.async_add_status_listener(self._handle_status_update)
         )
-        if self._media_transport is not None:
-            self.async_on_remove(
-                self._media_transport.async_add_status_listener(
-                    self._handle_status_update
-                )
-            )
 
     def _handle_status_update(self) -> None:
         self.async_write_ha_state()
 
     async def async_press(self) -> None:
         try:
-            result = await self._supervisor.async_open_entrance_door(
-                self._media_transport,
-            )
+            result = await self._supervisor.async_open_entrance_door()
         except RuntimeError as exc:
             if str(exc) == "lifecycle_busy":
                 raise HomeAssistantError(
@@ -216,7 +179,7 @@ class ComelitGateDoorButton(ButtonEntity):
     def available(self) -> bool:
         return resolve_door_capability(
             DOOR_GATE,
-            media_paused=self._supervisor.media_paused,
+            media_paused=False,
         ).available and self._supervisor.listener_dispatch_ready
 
     @property
@@ -224,12 +187,12 @@ class ComelitGateDoorButton(ButtonEntity):
         result = self._last_result or {}
         capability = resolve_door_capability(
             DOOR_GATE,
-            media_paused=self._supervisor.media_paused,
+            media_paused=False,
         )
         return {
             "door": DOOR_GATE,
             "standard_press_allowed": capability.press_allowed,
-            "blocked_by_media_session": self._supervisor.media_paused,
+            "blocked_by_media_session": False,
             "listener_dispatch_ready": self._supervisor.listener_dispatch_ready,
             "one_shot_operation_required": True,
             "automatic_retry_allowed": False,
