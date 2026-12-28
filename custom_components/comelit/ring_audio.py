@@ -20,7 +20,10 @@ _SAMPLES = 160
 _FRAME_BYTES = _SAMPLES * 2
 _LEGACY_MAX_SECONDS = 20
 _MAX_SECONDS = 30
-_EXTENDED_MAX_SECONDS = 45
+_EXTENDED_CAPTURE_SECONDS = 120
+# HA records whole segments (including one possible lookback segment), so
+# reserve a bounded timeline margin without admitting extra RX.
+_EXTENDED_MAX_SECONDS = 130
 _MAX_VIDEO_BYTES = 48 * 1024 * 1024
 _MAX_ANCHORS = 8
 _MAX_VIDEO_AUDIT_PACKETS = 2000
@@ -251,8 +254,10 @@ class RingAudioCapture:
             return b"", 0
         # In the explicitly authorised full-clip mode reserve audio timeline
         # over the actual video length (up to the selected cap). Real RX is still collected
-        # only while the original HA record runs, at most the selected 30 s
-        # or explicitly opted-in 45 s from admission.
+        # only while the original HA record runs (30 s ordinary full clip, or
+        # at most 120 s when explicitly opting in). The 130 s extended audio
+        # timeline cap accommodates HA's segment/pre-roll margin; it does not
+        # admit RX past the recording deadline.
         # Uncaptured leading/trailing intervals are silence, never speech.
         if self.full_clip:
             end = min(start + duration, start + self.max_seconds)
