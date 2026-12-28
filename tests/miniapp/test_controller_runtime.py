@@ -55,6 +55,10 @@ _install_module("homeassistant").__path__ = []
 _install_module("homeassistant.components").__path__ = []
 
 
+class _ClientError(Exception):
+    """Distinct aiohttp transport error, not a catch-all Exception."""
+
+
 class _HTTPException(Exception):
     status = 500
 
@@ -138,7 +142,7 @@ _aiohttp_web = types.SimpleNamespace(
 )
 _install_module(
     "aiohttp",
-    ClientError=Exception,
+    ClientError=_ClientError,
     ClientSession=object,
     ClientTimeout=lambda **kwargs: kwargs,
     WSMsgType=types.SimpleNamespace(
@@ -745,6 +749,49 @@ def test_media_proxy_tail_is_closed_set():
     ):
         with pytest.raises(controller_mod.MiniAppOperationError, match="unsupported"):
             controller.resolve_media_upstream_path(media_id, token, unsafe)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "expected_type"),
+    [(_ClientError, _HTTPBadGateway),
+     (TimeoutError, _HTTPGatewayTimeout),
+     (asyncio.CancelledError, asyncio.CancelledError)],
+)
+def test_media_proxy_upstream_error_and_cancellation(monkeypatch, error_type, expected_type):
+    controller, _ = _controller()
+    token, session = controller.sessions.create(424242, 12345678)
+    media_id = controller.media_grants.create(
+        token, "/api/hls/deadbeef/", session.expires_at,
+    )
+    request = _FakeRequest({}, token=token)
+    request.query_string = ""
+    error = error_type("synthetic upstream failure")
+    attempted = []
+
+    class Context:
+        async def __aenter__(self):
+            raise error
+
+        async def __aexit__(self, *args):
+            raise AssertionError("entry failed; no context was acquired")
+
+    class Client:
+        def get(self, url, *, headers, allow_redirects):
+            attempted.append((url, headers, allow_redirects))
+            return Context()
+
+    monkeypatch.setattr(views_mod, "async_get_clientsession", lambda hass: Client())
+    view = views_mod.MiniAppMediaView(controller)
+    with pytest.raises(expected_type) as caught:
+        asyncio.run(view.get(request, media_id, "master_playlist.m3u8"))
+    assert attempted == [(
+        "http://127.0.0.1:8123/api/hls/deadbeef/master_playlist.m3u8", {}, False,
+    )]
+    if expected_type is asyncio.CancelledError:
+        assert caught.value is error
+    else:
+        assert caught.value.status == expected_type.status
+        assert caught.value.__cause__ is error
 
 
 def test_webrtc_surveillance_camera_allows_ordinary_labeled_camera():

@@ -394,3 +394,28 @@ def test_panel_viewport_matrix_selects_layout_by_available_space():
         layout = "columns" if card_width >= wide else "stack"
         assert ("compact " if height <= compact else "") + layout == expected
     assert 320 < wide  # A narrow HA Card remains stacked on a wide viewport.
+
+
+def test_webcodecs_extraction_keeps_referenced_module_globals_defined():
+    """Compilation alone does not catch a removed exception-handler import."""
+    import builtins
+    import symtable
+
+    for filename in ("views.py", "webcodecs_session.py", "websocket_sender.py"):
+        path = ROOT / "custom_components/comelit/miniapp" / filename
+        table = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
+        allowed = {
+            symbol.get_name() for symbol in table.get_symbols()
+            if symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace()
+        } | set(dir(builtins)) | {"__name__", "__file__"}
+
+        def global_refs(scope):
+            refs = {
+                symbol.get_name() for symbol in scope.get_symbols()
+                if symbol.is_global() and symbol.is_referenced()
+            }
+            for child in scope.get_children():
+                refs.update(global_refs(child))
+            return refs
+
+        assert not global_refs(table) - allowed, filename
