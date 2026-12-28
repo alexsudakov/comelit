@@ -22,6 +22,18 @@ _LOGGER = logging.getLogger(__name__)
 _ATTACHED_RUN_DIR = Path("/run/comelit-p2p")
 _ATTACHED_LOCAL_SDP_FILE = _ATTACHED_RUN_DIR / "attached-local-rtp.sdp"
 _ATTACHED_MINIAPP_SDP_FILE = _ATTACHED_RUN_DIR / "attached-miniapp-rtp.sdp"
+# One authenticated Telegram principal per slot 0–2, plus the paired panel
+# (slot 3). The upstream remains the original call-owned RTP shim.
+_ATTACHED_MINIAPP_RTP_PORTS = (MEDIA_VIDEO_MINIAPP_RTP_PORT, 18399, 18499, 18599)
+
+def _miniapp_slot(slot: int) -> tuple[int, Path]:
+    if type(slot) is not int or not 0 <= slot < len(_ATTACHED_MINIAPP_RTP_PORTS):
+        raise ValueError("invalid_miniapp_slot")
+    path = (_ATTACHED_MINIAPP_SDP_FILE if slot == 0 else
+            _ATTACHED_MINIAPP_SDP_FILE.with_name(
+                f"{_ATTACHED_MINIAPP_SDP_FILE.stem}-{slot}{_ATTACHED_MINIAPP_SDP_FILE.suffix}"
+            ))
+    return _ATTACHED_MINIAPP_RTP_PORTS[slot], path
 _ATTACHED_MEDIA_OPEN_TIMEOUT_SECONDS = 15.0
 _ATTACHED_MEDIA_STOP_TIMEOUT_SECONDS = 10.0
 _MINIAPP_UDP_LISTENER_WAIT_TIMEOUT_SECONDS = 1.5
@@ -87,14 +99,20 @@ def _write_local_sdps() -> None:
     tmp.write_text(_LOCAL_RTP_SDP, encoding="ascii")
     tmp.chmod(0o600)
     tmp.replace(_ATTACHED_LOCAL_SDP_FILE)
-    miniapp_tmp = _ATTACHED_MINIAPP_SDP_FILE.with_suffix(".tmp")
-    miniapp_tmp.write_text(_MINIAPP_RTP_SDP, encoding="ascii")
-    miniapp_tmp.chmod(0o600)
-    miniapp_tmp.replace(_ATTACHED_MINIAPP_SDP_FILE)
+    for slot in range(len(_ATTACHED_MINIAPP_RTP_PORTS)):
+        port, path = _miniapp_slot(slot)
+        miniapp_tmp = path.with_suffix(".tmp")
+        miniapp_tmp.write_text(_MINIAPP_RTP_SDP.replace(
+            f"m=video {MEDIA_VIDEO_MINIAPP_RTP_PORT} ", f"m=video {port} "
+        ), encoding="ascii")
+        miniapp_tmp.chmod(0o600)
+        miniapp_tmp.replace(path)
 
 
 def _remove_local_sdps() -> None:
-    for path in (_ATTACHED_LOCAL_SDP_FILE, _ATTACHED_MINIAPP_SDP_FILE):
+    paths = (_ATTACHED_LOCAL_SDP_FILE, *(_miniapp_slot(slot)[1]
+             for slot in range(len(_ATTACHED_MINIAPP_RTP_PORTS))))
+    for path in paths:
         try:
             path.unlink()
         except FileNotFoundError:
@@ -193,12 +211,17 @@ class ComelitAttachedRingMediaTransport:
 
     @property
     def miniapp_local_sdp_ready(self) -> bool:
+        return self.miniapp_slot_sdp_ready(0)
+
+    def miniapp_slot_sdp_path(self, slot: int) -> Path:
+        return _miniapp_slot(slot)[1]
+
+    def miniapp_slot_sdp_ready(self, slot: int) -> bool:
         shim = self._video_recovery_shim
         return (
-            self.active
-            and shim is not None
-            and shim.running
-            and _ATTACHED_MINIAPP_SDP_FILE.is_file()
+            self.active and shim is not None and shim.running
+            and _miniapp_slot(slot)[0] in shim.available_output_ports
+            and self.miniapp_slot_sdp_path(slot).is_file()
         )
 
     @property
@@ -258,11 +281,9 @@ class ComelitAttachedRingMediaTransport:
             shim = H264RecoveryRtpShim(
                 input_port=MEDIA_VIDEO_RTP_PORT,
                 output_port=MEDIA_VIDEO_HA_RTP_PORT,
-                output_ports=(
-                    MEDIA_VIDEO_HA_RTP_PORT,
-                    MEDIA_VIDEO_MINIAPP_RTP_PORT,
-                ),
-                inactive_output_ports=(MEDIA_VIDEO_MINIAPP_RTP_PORT,),
+                output_ports=(MEDIA_VIDEO_HA_RTP_PORT, *_ATTACHED_MINIAPP_RTP_PORTS),
+                inactive_output_ports=_ATTACHED_MINIAPP_RTP_PORTS,
+                optional_output_ports=_ATTACHED_MINIAPP_RTP_PORTS,
                 retain_decoder_seed=True,
             )
             try:
@@ -307,18 +328,21 @@ class ComelitAttachedRingMediaTransport:
     async def async_activate_miniapp_output(
         self, *, owner: NativeMediaReservation | None = None,
         still_current: Callable[[], bool] | None = None,
+        slot: int = 0,
     ) -> None:
+        port, _path = _miniapp_slot(slot)
         async with self._lock:
             if (
                 not self.active
                 or self._video_recovery_shim is None
+                or port not in self._video_recovery_shim.available_output_ports
                 or (owner is not None and owner is not self._owner)
                 or (still_current is not None and not still_current())
             ):
                 raise ComelitAttachedMediaError("attached_media_not_active")
             shim = self._video_recovery_shim
         ready = await async_wait_for_udp_listener(
-            MEDIA_VIDEO_MINIAPP_RTP_PORT,
+            port,
             probe=self._udp_listener_probe,
             timeout_seconds=_MINIAPP_UDP_LISTENER_WAIT_TIMEOUT_SECONDS,
             interval_seconds=_MINIAPP_UDP_LISTENER_WAIT_INTERVAL_SECONDS,
@@ -338,17 +362,19 @@ class ComelitAttachedRingMediaTransport:
                 or (still_current is not None and not still_current())
             ):
                 raise ComelitAttachedMediaError("attached_media_not_active")
-            await shim.async_activate_output_port(MEDIA_VIDEO_MINIAPP_RTP_PORT)
+            await shim.async_activate_output_port(port)
 
     async def async_deactivate_miniapp_output(
-        self, *, owner: NativeMediaReservation | None = None
+        self, *, owner: NativeMediaReservation | None = None, slot: int = 0,
     ) -> None:
+        port, _path = _miniapp_slot(slot)
         async with self._lock:
             shim = self._video_recovery_shim
-            if shim is None or (owner is not None and owner is not self._owner):
+            if (shim is None or port not in shim.available_output_ports
+                or (owner is not None and owner is not self._owner)):
                 return
             try:
-                await shim.async_deactivate_output_port(MEDIA_VIDEO_MINIAPP_RTP_PORT)
+                await shim.async_deactivate_output_port(port)
             except RuntimeError:
                 return
 
@@ -576,16 +602,18 @@ class ComelitAttachedRingMediaSession:
         return self._transport.miniapp_decoder_seed(owner=owner)
 
     async def async_activate_miniapp_output(
-        self, *, owner: NativeMediaReservation, still_current: Callable[[], bool]
+        self, *, owner: NativeMediaReservation, still_current: Callable[[], bool], slot: int = 0,
     ) -> None:
+        args = {"slot": slot} if slot else {}
         await self._transport.async_activate_miniapp_output(
-            owner=owner, still_current=still_current
+            owner=owner, still_current=still_current, **args
         )
 
     async def async_deactivate_miniapp_output(
-        self, *, owner: NativeMediaReservation
+        self, *, owner: NativeMediaReservation, slot: int = 0,
     ) -> None:
-        await self._transport.async_deactivate_miniapp_output(owner=owner)
+        args = {"slot": slot} if slot else {}
+        await self._transport.async_deactivate_miniapp_output(owner=owner, **args)
 
     async def async_wait_inactive(self, timeout: float) -> bool:
         """Wait for the authoritative inbound call media lifetime to end."""

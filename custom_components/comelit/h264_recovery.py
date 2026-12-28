@@ -1500,6 +1500,7 @@ class H264RecoveryRtpShim:
         output_port: int,
         output_ports: Sequence[int] | None = None,
         inactive_output_ports: Sequence[int] = (),
+        optional_output_ports: Sequence[int] = (),
         host: str = "127.0.0.1",
         endpoint_factory: Callable[..., Awaitable[tuple[asyncio.DatagramTransport, Any]]]
         | None = None,
@@ -1520,6 +1521,10 @@ class H264RecoveryRtpShim:
         self._inactive_output_ports = tuple(
             port for port in dict.fromkeys(inactive_output_ports) if port in ports
         )
+        self._optional_output_ports = frozenset(optional_output_ports) & set(ports)
+        if output_port in self._optional_output_ports:
+            raise ValueError("primary_output_must_be_required")
+        self._available_output_ports: tuple[int, ...] = ()
         self._output_port = output_port
         self._endpoint_factory = endpoint_factory
         self._rewriter = H264RecoveryRewriter(on_decodable_frame=on_decodable_frame)
@@ -1550,6 +1555,11 @@ class H264RecoveryRtpShim:
     @property
     def inactive_output_ports(self) -> tuple[int, ...]:
         return self._inactive_output_ports
+
+    @property
+    def available_output_ports(self) -> tuple[int, ...]:
+        """Actual bound/connected outputs for this shim generation."""
+        return self._available_output_ports
 
     def input_rtp_diagnostics(self) -> dict[str, int | str | None]:
         """Expose only bounded input RTP timing/count diagnostics."""
@@ -1589,29 +1599,51 @@ class H264RecoveryRtpShim:
         input_transport: asyncio.DatagramTransport | None = None
         output_transports: list[asyncio.DatagramTransport] = []
         protocol: RecoveryRtpShimProtocol | None = None
+        checked_ports: list[int] = []
+        connected_ports: list[int] = []
+        self._available_output_ports = ()
         for port in self._output_ports:
-            check_transport, _ = await endpoint_factory(
-                asyncio.DatagramProtocol,
-                local_addr=(self._host, port),
-            )
-            # Publish before closing: a close that raises must leave the socket
-            # reachable for the next teardown attempt.
-            self._check_transport = check_transport
-            check_transport.close()
-            if self._check_transport is check_transport:
-                self._check_transport = None
-            await asyncio.sleep(0)
+            try:
+                # The optional SDP receivers may also bind the next RTCP port.
+                for check_port in (port, port + 1) if port in self._optional_output_ports else (port,):
+                    check_transport, _ = await endpoint_factory(
+                        asyncio.DatagramProtocol,
+                        local_addr=(self._host, check_port),
+                    )
+                    # Publish before closing: a close that raises must leave the
+                    # socket reachable for the next teardown attempt.
+                    self._check_transport = check_transport
+                    check_transport.close()
+                    if self._check_transport is check_transport:
+                        self._check_transport = None
+                    await asyncio.sleep(0)
+            except OSError:
+                # A port collision must not prevent the call/HA stream or other
+                # independent viewers opening their own sink. No output is
+                # activated on a failed optional port.
+                if port not in self._optional_output_ports or getattr(self, "_check_transport", None) is not None:
+                    raise
+                _LOGGER.warning("optional_rtp_sink_unavailable port=%d", port)
+                continue
+            checked_ports.append(port)
         try:
-            for port in self._output_ports:
-                output_transport, _ = await endpoint_factory(
-                    asyncio.DatagramProtocol,
-                    remote_addr=(self._host, port),
-                )
+            for port in checked_ports:
+                try:
+                    output_transport, _ = await endpoint_factory(
+                        asyncio.DatagramProtocol,
+                        remote_addr=(self._host, port),
+                    )
+                except OSError:
+                    if port not in self._optional_output_ports:
+                        raise
+                    _LOGGER.warning("optional_rtp_sink_unavailable port=%d", port)
+                    continue
                 output_transports.append(output_transport)
+                connected_ports.append(port)
             protocol = RecoveryRtpShimProtocol(
                 self._rewriter,
                 output_transports,
-                output_ports=self._output_ports,
+                output_ports=connected_ports,
                 inactive_output_ports=self._inactive_output_ports,
                 bootstrap_max_packets=self._bootstrap_max_packets,
                 bootstrap_max_bytes=self._bootstrap_max_bytes,
@@ -1638,6 +1670,7 @@ class H264RecoveryRtpShim:
         self._protocol = protocol
         self._input_transport = input_transport
         self._output_transports = tuple(output_transports)
+        self._available_output_ports = tuple(connected_ports)
         self._check_transport = None
 
     async def async_stop(self) -> None:
@@ -1659,6 +1692,7 @@ class H264RecoveryRtpShim:
         self._check_transport = None
         self._input_transport = None
         self._output_transports = ()
+        self._available_output_ports = ()
         self._protocol = None
         await asyncio.sleep(0)
 

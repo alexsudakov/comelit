@@ -3770,6 +3770,7 @@ class _FakeAttachedRuntime:
 
 class _FakeAttachedShim:
     def __init__(self):
+        self.available_output_ports = (18099, 18399, 18499, 18599)
         self.activations: list[int] = []
         self.deactivations: list[int] = []
         self.deactivate_error: Exception | None = None
@@ -4087,6 +4088,7 @@ class _FakeAttachedTransport:
         self.fail_next_start: str | None = None
         self.fail_next_activate: str | None = None
         self.miniapp_sink_active = False
+        self.miniapp_active_slots: set[int] = set()
         self.events: list[str] = []
 
     async def async_start(self, panel, *, owner=None):
@@ -4108,8 +4110,19 @@ class _FakeAttachedTransport:
         self.local_sdp_ready = False
         self.miniapp_local_sdp_ready = False
         self.miniapp_sink_active = False
+        self.miniapp_active_slots.clear()
 
-    async def async_activate_miniapp_output(self, *, owner, still_current):
+    def miniapp_slot_sdp_path(self, slot):
+        if not slot:
+            return self.miniapp_local_sdp_path
+        return self.miniapp_local_sdp_path.with_name(
+            f"{self.miniapp_local_sdp_path.stem}-{slot}{self.miniapp_local_sdp_path.suffix}"
+        )
+
+    def miniapp_slot_sdp_ready(self, slot):
+        return self.miniapp_local_sdp_ready
+
+    async def async_activate_miniapp_output(self, *, owner, still_current, slot=0):
         assert self.owner is owner and still_current()
         if self.fail_next_activate is not None:
             reason = self.fail_next_activate
@@ -4117,13 +4130,15 @@ class _FakeAttachedTransport:
             raise _attached_media_mod().ComelitAttachedMediaError(reason)
         self.events.append("activate_miniapp_output")
         self.activate_miniapp_output_calls += 1
+        self.miniapp_active_slots.add(slot)
         self.miniapp_sink_active = True
 
-    async def async_deactivate_miniapp_output(self, *, owner):
+    async def async_deactivate_miniapp_output(self, *, owner, slot=0):
         if owner is not self.owner:
             return
         self.deactivate_miniapp_output_calls += 1
-        self.miniapp_sink_active = False
+        self.miniapp_active_slots.discard(slot)
+        self.miniapp_sink_active = bool(self.miniapp_active_slots)
 
     async def async_wait_inactive(self, _timeout):
         return not self.active
@@ -6873,7 +6888,7 @@ def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(m
                 else:
                     assert "decoder_seed" not in ack
                     assert first_frame.payload == idr
-            assert opened == [str(coordinator.attached_transport.miniapp_local_sdp_path)] * 2
+            assert opened == [str(coordinator.attached_transport.miniapp_slot_sdp_path(3 if panel_seed else 0))] * 2
             assert coordinator.attached_transport.activate_miniapp_output_calls == 1
             assert manager.acquire_calls == []
             assert owner.audio_mic_enabled

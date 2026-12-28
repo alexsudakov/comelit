@@ -98,6 +98,8 @@ class _SessionLease:
     registry: "WebCodecsSessionRegistry"
     entity_id: str
     generation: int
+    attached_principal: tuple[str, int | str | None] | None = None
+    attached_slot: int = 0
     released: bool = False
     closing: bool = False
     deferred_release: bool = False
@@ -134,7 +136,7 @@ class WebCodecsSessionRegistry:
     def __init__(self, max_sessions: int = WEBCODECS_MAX_SESSIONS) -> None:
         self._max_sessions = max_sessions
         self._lock = asyncio.Lock()
-        self._entities: dict[str, _SessionLease] = {}
+        self._entities: dict[tuple[str, tuple[str, int | str | None] | None], _SessionLease] = {}
         self._generation = 0
 
     async def acquire(
@@ -143,23 +145,69 @@ class WebCodecsSessionRegistry:
         *,
         wait_timeout: float = WEBCODECS_REOPEN_WAIT_SECONDS,
         on_wait: Any | None = None,
+        attached_principal: tuple[str, int | str | None] | None = None,
+        attached_slots: tuple[int, ...] | None = None,
     ) -> _SessionLease:
+        if attached_principal is not None and not (
+            attached_principal == ("panel", None)
+            or (attached_principal[0] == "telegram"
+                and type(attached_principal[1]) is int and attached_principal[1] > 0)
+            or (attached_principal[0] == "ha"
+                and isinstance(attached_principal[1], str) and bool(attached_principal[1]))
+        ):
+            raise ValueError("invalid_attached_principal")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, wait_timeout)
         notified = False
+        key = (entity_id, attached_principal)
         while True:
             async with self._lock:
-                current = self._entities.get(entity_id)
-                if current is None:
-                    if len(self._entities) >= self._max_sessions:
-                        raise WebCodecsSourceError("session_limit")
-                    self._generation += 1
-                    lease = _SessionLease(self, entity_id, self._generation)
-                    self._entities[entity_id] = lease
-                    return lease
-                if not current.closing:
+                # Ordinary preview and HA camera routes remain exclusive. Only
+                # authenticated Ring viewers can occupy distinct fanout sinks.
+                # A second tab for the same Telegram user/panel still waits/refuses.
+                peers = [
+                    value for (entity, _principal), value in self._entities.items()
+                    if entity == entity_id
+                ]
+                conflicts = [
+                    value for value in peers
+                    if attached_principal is None or value.attached_principal is None
+                    or value.attached_principal == attached_principal
+                ]
+                if not conflicts:
+                    slots = (
+                        (3,) if attached_principal == ("panel", None)
+                        else (0, 1, 2) if attached_principal is not None else (0,)
+                    )
+                    if attached_slots is not None:
+                        slots = tuple(i for i in slots if i in attached_slots)
+                    if not slots:
+                        raise WebCodecsSourceError("attached_webcodecs_bootstrap_not_ready")
+                    occupied = {value.attached_slot for value in peers}
+                    slot = next((i for i in slots if i not in occupied), None)
+                    if slot is None:
+                        # Keep a retired sink reserved until its actual reader
+                        # and deactivation finish; a new user must never rebind it.
+                        conflicts = [value for value in peers if value.attached_slot in slots]
+                    else:
+                        if len(self._entities) >= self._max_sessions:
+                            raise WebCodecsSourceError("session_limit")
+                        self._generation += 1
+                        lease = _SessionLease(
+                            self, entity_id, self._generation, attached_principal, slot,
+                        )
+                        self._entities[key] = lease
+                        return lease
+                closing = [value for value in conflicts if value.closing]
+                # Exclusive/same-principal conflicts require all old owners to
+                # retire. At capacity, one closing slot suffices for another user.
+                same_or_exclusive = any(
+                    attached_principal is None or value.attached_principal is None
+                    or value.attached_principal == attached_principal for value in conflicts
+                )
+                if not closing or (same_or_exclusive and len(closing) != len(conflicts)):
                     raise WebCodecsSourceError("session_limit")
-                released_event = current.released_event
+                released_event = closing[0].released_event
 
             if not notified and callable(on_wait):
                 remaining = deadline - loop.time()
@@ -180,15 +228,16 @@ class WebCodecsSessionRegistry:
 
     async def mark_closing(self, lease: _SessionLease) -> None:
         async with self._lock:
-            if self._entities.get(lease.entity_id) is lease:
+            if self._entities.get((lease.entity_id, lease.attached_principal)) is lease:
                 lease.closing = True
 
     async def release(self, lease: _SessionLease) -> None:
         async with self._lock:
-            current = self._entities.get(lease.entity_id)
+            key = (lease.entity_id, lease.attached_principal)
+            current = self._entities.get(key)
             if current is not lease or current.generation != lease.generation:
                 return
-            self._entities.pop(lease.entity_id, None)
+            self._entities.pop(key, None)
             lease.released = True
             lease.released_event.set()
 
@@ -202,7 +251,8 @@ class WebCodecsSessionRegistry:
         deadline = loop.time() + max(0.0, timeout)
         while True:
             async with self._lock:
-                lease = self._entities.get(entity_id)
+                lease = next((value for (entity, _principal), value in self._entities.items()
+                              if entity == entity_id), None)
                 if lease is None:
                     return
                 released_event = lease.released_event
