@@ -20,6 +20,7 @@ _SAMPLES = 160
 _FRAME_BYTES = _SAMPLES * 2
 _LEGACY_MAX_SECONDS = 20
 _MAX_SECONDS = 30
+_EXTENDED_MAX_SECONDS = 45
 _MAX_VIDEO_BYTES = 48 * 1024 * 1024
 _MAX_ANCHORS = 8
 _MAX_VIDEO_AUDIT_PACKETS = 2000
@@ -57,7 +58,8 @@ class RingAudioCapture:
 
     def __init__(self, owner: Any, current: Callable[[], bool], *,
                  clock: Callable[[], float], wall: Callable[[], float], seconds: int,
-                 consent: Callable[[], bool] = lambda: True, full_clip: bool = False) -> None:
+                 consent: Callable[[], bool] = lambda: True, full_clip: bool = False,
+                 extended_clip: bool = False) -> None:
         self.owner = owner
         self.current = current
         self.consent = consent
@@ -66,7 +68,8 @@ class RingAudioCapture:
         self.started = clock()
         self.wall_offset = self.started - wall()
         self.full_clip = full_clip
-        self.seconds = (_MAX_SECONDS if full_clip and seconds > 0 else
+        self.max_seconds = _EXTENDED_MAX_SECONDS if full_clip and extended_clip else _MAX_SECONDS
+        self.seconds = (self.max_seconds if full_clip and seconds > 0 else
                         max(0, min(seconds, _LEGACY_MAX_SECONDS)))
         self.deadline = self.started + self.seconds
         self.frames: list[tuple[float, bytes]] = []
@@ -247,14 +250,15 @@ class RingAudioCapture:
         if self.revoked or not math.isfinite(duration) or duration <= 0:
             return b"", 0
         # In the explicitly authorised full-clip mode reserve audio timeline
-        # over the actual video length (up to 30 s). Real RX is still collected
-        # only while the original HA record runs, at most 30 s from admission.
+        # over the actual video length (up to the selected cap). Real RX is still collected
+        # only while the original HA record runs, at most the selected 30 s
+        # or explicitly opted-in 45 s from admission.
         # Uncaptured leading/trailing intervals are silence, never speech.
         if self.full_clip:
-            end = min(start + duration, start + _MAX_SECONDS)
+            end = min(start + duration, start + self.max_seconds)
         else:
             end = min(start + duration, self.deadline)
-        size = min(_RATE * _MAX_SECONDS, max(0, round((end - start) * _RATE)))
+        size = min(_RATE * self.max_seconds, max(0, round((end - start) * _RATE)))
         if size <= 0:
             return b"", 0
         pcm = bytearray(size * 2)

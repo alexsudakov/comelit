@@ -48,6 +48,8 @@ from .const import (
     RECORDING_STATE_FAILED,
     RECORDING_STATE_TRUNCATED,
     RECORDING_TARGET_SECONDS,
+    RECORDING_EXTENDED_TARGET_SECONDS,
+    RECORDING_FINALIZE_GRACE_SECONDS,
     RING_MEDIA_HARD_LIMIT_SECONDS,
     SNAPSHOT_REFRESH_TARGET_SECONDS,
 )
@@ -179,6 +181,7 @@ class HAStreamMediaProvider:
         record_visitor_audio: Callable[[], bool] | None = None,
         record_visitor_audio_revision: Callable[[], object] | None = None,
         record_visitor_audio_full_clip: Callable[[], bool] | None = None,
+        record_visitor_audio_extended_clip: Callable[[], bool] | None = None,
     ) -> None:
         self._hass = hass
         self._manager = manager
@@ -190,6 +193,7 @@ class HAStreamMediaProvider:
         self._record_visitor_audio = record_visitor_audio
         self._record_visitor_audio_revision = record_visitor_audio_revision
         self._record_visitor_audio_full_clip = record_visitor_audio_full_clip
+        self._record_visitor_audio_extended_clip = record_visitor_audio_extended_clip
         self._stream: Any | None = None
         self._create_stream_lock: asyncio.Lock | None = None
         self._consumer_lock = asyncio.Lock()
@@ -364,13 +368,19 @@ class HAStreamMediaProvider:
                 admitted_revision = revision() if revision is not None else None
                 full_clip_option = self._record_visitor_audio_full_clip
                 full_clip = full_clip_option is not None and full_clip_option() is True
+                extended_option = self._record_visitor_audio_extended_clip
+                extended_opt_in = extended_option is not None and extended_option() is True
+                extended_clip = full_clip and extended_opt_in and target_seconds == RECORDING_EXTENDED_TARGET_SECONDS
                 capture = RingAudioCapture(
                     owner,
                     lambda: (getattr(self._manager, "owner", None) is owner
-                             and not stop_event.is_set() and not owner.stopping),
+                             and not stop_event.is_set() and not owner.stopping
+                             and not (getattr(owner, "inactive", None) is not None and owner.inactive.is_set())),
                     clock=monotonic, wall=time, seconds=target_seconds, full_clip=full_clip,
+                    extended_clip=extended_clip,
                     consent=lambda: enabled() and (revision is None or revision() == admitted_revision)
-                        and (full_clip_option is None or (full_clip_option() is True) == full_clip),
+                        and (full_clip_option is None or (full_clip_option() is True) == full_clip)
+                        and (extended_option is None or (extended_option() is True) == extended_opt_in),
                 )
                 if capture.start():
                     capture.observe_segments(stream, path)
@@ -462,6 +472,7 @@ class RingMediaCoordinator:
         camera_entity: str = ENTRANCE_CAMERA_ENTITY_ID,
         snapshot_refresh_seconds: int = SNAPSHOT_REFRESH_TARGET_SECONDS,
         recording_target_seconds: int = RECORDING_TARGET_SECONDS,
+        extended_recording_enabled: Callable[[], bool] | None = None,
         remote_close_waiter: Callable[[float], Awaitable[bool]] | None = None,
         hard_limit_seconds: int = RING_MEDIA_HARD_LIMIT_SECONDS,
         task_factory: TaskFactory | None = None,
@@ -482,6 +493,9 @@ class RingMediaCoordinator:
         self._camera_entity = camera_entity
         self._snapshot_refresh_seconds = snapshot_refresh_seconds
         self._recording_target_seconds = recording_target_seconds
+        self._standard_recording_target_seconds = recording_target_seconds
+        self._extended_recording_enabled = extended_recording_enabled
+        self._extended_for_ring = False
         self._remote_close_waiter = remote_close_waiter
         self._hard_limit_seconds = hard_limit_seconds
         self._task_factory = task_factory or _default_task_factory
@@ -577,6 +591,17 @@ class RingMediaCoordinator:
             return False
 
         paths = safe_ring_media_paths(self._media_root, event_id)
+        # Freeze the explicit duration selection at physical Ring admission.
+        # Synthetic/test Rings and installations without the option keep the
+        # old target. This changes neither Answer nor call lifetime.
+        self._extended_for_ring = False
+        if owner is not None and self._extended_recording_enabled is not None:
+            try:
+                self._extended_for_ring = self._extended_recording_enabled() is True
+            except Exception:
+                pass
+        self._recording_target_seconds = (RECORDING_EXTENDED_TARGET_SECONDS
+            if self._extended_for_ring else self._standard_recording_target_seconds)
         self._active_event_id = event_id
         self._snapshot_event_count = 0
         self._snapshot_sequence_last = 0
@@ -757,6 +782,19 @@ class RingMediaCoordinator:
                 recording_waiters,
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            # HA's RecorderOutput finalizes its MP4 on ordinary stream-output
+            # cleanup. Immediate task cancellation can discard the entire
+            # recording after a late/short Answer. In the explicit extended
+            # mode only, allow the *already inactive* owner's exact recording
+            # a short bounded grace to finish naturally. No call is kept
+            # open, no receiver is created and explicit stop still wins.
+            if (self._extended_for_ring and owner is not None and owner.inactive.is_set()
+                    and recording_task not in done and not stop_event.is_set()):
+                done, _ = await asyncio.wait(
+                    {recording_task, stop_task}, timeout=RECORDING_FINALIZE_GRACE_SECONDS,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                _LOGGER.info("Comelit ring extended finalize completed=%s", recording_task in done)
             if recording_task in done:
                 try:
                     recording_state = recording_task.result()

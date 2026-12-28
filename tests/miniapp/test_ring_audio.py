@@ -434,3 +434,34 @@ def test_rtp_sample_clock_preserves_burst_gap_wrap_and_fallback():
     cap.receive(pcm)
     assert len(cap.frames) == before
     cap.close()
+
+
+def test_extended_clip_has_explicit_capture_cap_and_late_answer_coverage():
+    owner = Owner()
+    clock = [100.0]
+    consent = [True]
+    cap = ring.RingAudioCapture(owner, lambda: True, clock=lambda: clock[0],
+        wall=lambda: 100., seconds=35, full_clip=True, extended_clip=True,
+        consent=lambda: consent[0])
+    assert cap.start() and cap.deadline == 145.
+    pcm = bytes([1, 0]) * 160
+    # Match the trial: no early media; first RX 23 s after Ring admission.
+    for i in range(600):
+        clock[0] = 123.02 + i * .02
+        owner.audio_frame_rtp_timestamp = i * 160
+        cap.receive(pcm)
+    assert len(cap.frames) == 600
+    data, covered = cap.pcm_for_video(100., 40.)
+    assert covered == 600 * 160
+    assert data[:23 * 8000 * 2] == bytes(23 * 8000 * 2)
+    assert len(data) == 40 * 8000 * 2
+    clock[0] = 145.
+    cap.receive(pcm)
+    assert len(cap.frames) == 600
+    consent[0] = False
+    assert not cap.permitted() and not cap.frames
+    cap.close()
+    # Selecting extended without explicit full-clip consent is insufficient.
+    legacy = ring.RingAudioCapture(owner, lambda: True, clock=lambda: 100.,
+        wall=lambda: 100., seconds=35, extended_clip=True)
+    assert legacy.deadline == 120.

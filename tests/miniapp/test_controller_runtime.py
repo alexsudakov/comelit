@@ -7202,3 +7202,58 @@ def test_attached_rx_timestamp_only_during_current_frame_callback():
     notify(msg + " 160")
     assert seen == [(4294967295, 320), (0, 320), (None, 320)]
     assert owner.audio_ipc_rx_frames == 3 and owner.audio_frame_rtp_timestamp is None
+
+
+def test_opted_in_extended_ring_allows_inactive_recorder_to_finalize(tmp_path):
+    controller, hass = _controller()
+    ring_media_mod = _ring_media_mod()
+    owner = types.SimpleNamespace(stopping=False, released=True, inactive=asyncio.Event())
+    calls = []
+
+    class Manager(_FakeRingManager):
+        async def async_acquire(self, *, panel, reason, owner=None):
+            calls.append(("acquire", owner))
+            return await super().async_acquire(panel=panel, reason=reason)
+        async def async_force_stop(self, *, reason, owner=None):
+            calls.append(("retire", owner))
+            return await super().async_force_stop(reason=reason)
+
+    class Recorder:
+        last_failure_reason = None
+        started = asyncio.Event()
+        target_seconds = None
+
+        async def async_record_mp4(self, path, *, target_seconds, stop_event, owner=None):
+            self.target_seconds = target_seconds
+            self.started.set()
+            await owner.inactive.wait()
+            # Simulate the already inactive HA stream's natural final MP4
+            # publication a moment after hangup. Do not retain call ownership.
+            await asyncio.sleep(.01)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"finalized")
+            return "completed"
+
+    recorder = Recorder()
+    manager = Manager()
+    coordinator = ring_media_mod.RingMediaCoordinator(
+        hass, manager, snapshot_provider=_FakeSnapshotProvider(),
+        recording_provider=recorder, media_root=tmp_path,
+        extended_recording_enabled=lambda: True,
+        task_factory=lambda coro, name: asyncio.create_task(coro, name=name),
+    )
+
+    async def run():
+        assert await coordinator.async_start_for_ring(
+            {"door": "entrance", "event_id": "evt_extended_grace"}, owner=owner)
+        await asyncio.wait_for(recorder.started.wait(), timeout=1)
+        assert recorder.target_seconds == 35
+        owner.inactive.set()
+        await asyncio.wait_for(_wait_for(lambda: not coordinator.running), timeout=1)
+
+    asyncio.run(run())
+    result = coordinator.status()["recording_result"]
+    assert result["duration_target_seconds"] == 35
+    assert result["state"] == "truncated"  # shorter physical call, still finalized
+    assert (tmp_path / "comelit/rings/evt_extended_grace/recording.mp4").read_bytes() == b"finalized"
+    assert calls == [("acquire", owner), ("retire", owner)]

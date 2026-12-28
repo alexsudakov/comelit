@@ -33,6 +33,7 @@ from .const import (
     CONF_RECORD_VISITOR_AUDIO,
     CONF_RECORD_VISITOR_AUDIO_REVISION,
     CONF_RECORD_VISITOR_AUDIO_FULL_CLIP,
+    CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP,
     CONF_SHARED_SECRET,
     CONF_VIP_TOKEN,
     DATA_ATTACHED_MEDIA_PROVIDERS,
@@ -70,6 +71,14 @@ _FRONTEND_URL = "/api/comelit/frontend"
 _FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 
 
+def _extended_ring_clip_enabled(entry: ConfigEntry) -> bool:
+    return all(entry.options.get(key) is True for key in (
+        CONF_RECORD_VISITOR_AUDIO,
+        CONF_RECORD_VISITOR_AUDIO_FULL_CLIP,
+        CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP,
+    ))
+
+
 def _register_attached_media_providers(
     hass: HomeAssistant,
     domain_data: dict[str, object],
@@ -86,6 +95,7 @@ def _register_attached_media_providers(
         record_visitor_audio=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO) is True,
         record_visitor_audio_revision=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO_REVISION, 0),
         record_visitor_audio_full_clip=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO_FULL_CLIP) is True,
+        record_visitor_audio_extended_clip=lambda: _extended_ring_clip_enabled(entry),
     )
     attached_providers = domain_data.setdefault(
         DATA_ATTACHED_MEDIA_PROVIDERS, {}
@@ -306,6 +316,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             snapshot_provider=ring_media_provider,
             recording_provider=ring_media_provider,
             remote_close_waiter=attached_session.async_wait_inactive,
+            extended_recording_enabled=lambda: _extended_ring_clip_enabled(entry),
             task_factory=lambda coro, name: entry.async_create_background_task(
                 hass, coro, name
             ),
