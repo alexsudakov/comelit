@@ -923,8 +923,6 @@ class NativeMediaReservation:
 
     def set_audio_call_phase(self, phase: str) -> None:
         self.call_phase = phase
-        if phase == "idle":
-            self.call_ended.set()
         if phase != "in_call":
             if self.audio_mic is not None:
                 self.audio_release_mic(self.audio_mic)
@@ -3424,8 +3422,10 @@ class ComelitRingRuntime:
                 pending_ring = None
                 self._cancel_call_state_timeout()
                 if self._call_state_tracker().remote_release():
-                    if owner is not None and owner.generation == dispatched_generation:
+                    if (owner is not None and owner.process is process
+                            and owner.generation == dispatched_generation):
                         owner.set_audio_call_phase("idle")
+                        owner.call_ended.set()
                     self._call_transport_process = None
                     self._attached_call_handoff = True
                     self._notify_status()
