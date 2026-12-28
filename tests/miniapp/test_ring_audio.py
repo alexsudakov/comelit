@@ -511,3 +511,36 @@ def test_extended_clip_real_mp4_retains_late_visitor_audio_and_video(tmp_path):
     assert peak(32, 33) > .05
     assert peak(55, 56) > .05  # previously discarded beyond 45 seconds
     assert peak(64, 69) < .02
+
+def test_extended_video_publication_bound_is_actual_packet_span(tmp_path):
+    av = pytest.importorskip("av")
+    path = tmp_path / "bound.mp4"
+    make_video(av, path, frames=30)  # two seconds, 15 fps
+    assert ring.validate_extended_video_bound(path, 2)
+    assert not ring.validate_extended_video_bound(path, 1)
+    invalid = tmp_path / "incomplete.mp4"
+    invalid.write_bytes(b"not media")
+    assert not ring.validate_extended_video_bound(invalid, 130)
+
+
+def test_exact_final_recorder_anchor_cannot_admit_post_end_audio():
+    owner = Owner()
+    clock = [100.]
+    current = [True]
+    cap = ring.RingAudioCapture(owner, lambda: current[0], clock=lambda: clock[0],
+        wall=lambda: 100., seconds=120, full_clip=True, extended_clip=True)
+    assert cap.start()
+    current[0] = False
+    anchor = SimpleNamespace(start_time=datetime.fromtimestamp(100, timezone.utc),
+                             stream_id=2, sequence=3)
+    recorder = SimpleNamespace(video_path="private.mp4", get_segments=lambda: [anchor])
+    other = SimpleNamespace(video_path="private.mp4", get_segments=lambda: [
+        SimpleNamespace(start_time=datetime.fromtimestamp(102, timezone.utc), stream_id=9, sequence=9)])
+    stream = SimpleNamespace(outputs=lambda: {"recorder": recorder, "hls": other})
+    cap.observe_segments(stream, Path("private.mp4"), final_recorder=other)
+    assert not cap.anchors
+    cap.observe_segments(stream, Path("private.mp4"), final_recorder=recorder)
+    assert list(cap.anchors) == [(2, 3)]
+    cap.receive(bytes(320))
+    assert not cap.frames
+    cap.close()
