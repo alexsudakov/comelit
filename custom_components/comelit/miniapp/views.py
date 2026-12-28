@@ -132,12 +132,12 @@ class _MiniAppView(HomeAssistantView):
             raise web.HTTPForbidden
 
 
-def _while_panel_authorized(handler):
+def _while_panel_authorized(handler, *, include_telegram: bool = False):
     """Bound existing viewers to current authorization without renewing leases."""
     @wraps(handler)
     async def guarded(self, request, *args, **kwargs):
         token, session = self._require_session(request)
-        if session.panel_verifier is None:
+        if session.panel_verifier is None and not include_telegram:
             return await handler(self, request, *args, **kwargs)
 
         loop = asyncio.get_running_loop()
@@ -163,12 +163,17 @@ def _while_panel_authorized(handler):
         except asyncio.CancelledError:
             if not revoked:
                 raise
-            if request.get("comelit_panel_response_started") and request.transport:
+            if (getattr(request, "get", lambda _key: False)("comelit_panel_response_started")
+                and getattr(request, "transport", None)):
                 request.transport.close()
             raise web.HTTPForbidden from None
         finally:
             timer.cancel()
     return guarded
+
+
+def _while_miniapp_authorized(handler):
+    return _while_panel_authorized(handler, include_telegram=True)
 
 
 async def _read_auth_body(request: web.Request) -> dict:
@@ -454,16 +459,21 @@ class MiniAppEntranceParkView(_MiniAppView):
         _, session = self._require_session(request)
         event_id = request.query.get("event_id")
 
-        def authorize_panel_park() -> None:
+        def authorize_viewer_park() -> None:
             self._require_session(request)
             viewer = session.panel_entrance
             if viewer is None or viewer[1] != event_id or viewer[0].released:
                 raise web.HTTPForbidden
+            if event_id is not None and not self.controller.attached_may_end_call(
+                viewer[0], for_park=True
+            ):
+                # A non-answering observer cannot extend a shared call lease.
+                raise web.HTTPConflict
 
         try:
             kwargs = {"event_id": event_id} if event_id is not None else {}
-            if session.panel_verifier is not None:
-                kwargs["authorize"] = authorize_panel_park
+            if session.panel_verifier is not None or event_id is not None:
+                kwargs["authorize"] = authorize_viewer_park
             result = await self.controller.async_park_webcodecs_entrance(**kwargs)
         except MiniAppOperationError as exc:
             return _json_response(
@@ -935,7 +945,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
     url = r"/api/comelit/miniapp/camera/{entity_id}/webcodecs"
     name = "api:comelit:miniapp:camera_webcodecs"
 
-    @_while_panel_authorized
+    @_while_miniapp_authorized
     async def get(
         self,
         request: web.Request,
@@ -951,6 +961,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         return await self._serve_webcodecs(
             request, target, expires_at=session.expires_at,
             panel_session=session if session.panel_verifier is not None else None,
+            miniapp_session=session,
         )
 
     async def _serve_webcodecs(
@@ -958,6 +969,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         expires_at: float | None = None,
         authorize_hangup: Callable[[], MiniAppWebCodecsTarget] | None = None,
         panel_session: MiniAppSession | None = None,
+        miniapp_session: MiniAppSession | None = None,
+        ha_principal: str | None = None,
     ) -> web.StreamResponse:
         lease = None
         entity_id = target.entity_id
@@ -977,7 +990,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             max_msg_size=PANEL_AUDIO_MSG_LIMIT + 1 if panel_session is not None else 512,
         )
         await websocket.prepare(request)
-        if panel_session is not None:
+        if (miniapp_session is not None or authorize_hangup is not None) and hasattr(request, "__setitem__"):
             request["comelit_panel_response_started"] = True
 
         started = time.monotonic()
@@ -1057,6 +1070,15 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             else:
                 raise web.HTTPForbidden
 
+        def ha_access_current() -> bool:
+            if authorize_hangup is None:
+                return True
+            try:
+                authorize_hangup()
+            except web.HTTPException:
+                return False
+            return getattr(request.get("hass_user"), "id", None) == ha_principal
+
         def audio_current() -> bool:
             if (
                 audio_owner is None or not audio_owner.ready or not client_current()
@@ -1073,6 +1095,15 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             except web.HTTPException:
                 return False
             return True
+
+        def tx_authorized() -> bool:
+            return not attached_webcodecs or (
+                entrance_lease is not None
+                and self.controller.attached_control_current(entrance_lease)
+            )
+
+        def tx_binding() -> int | None:
+            return audio_owner.audio_tx_revision if audio_owner is not None and tx_authorized() else None
 
         def independent_current() -> bool:
             if (
@@ -1097,6 +1128,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
         def panel_audio_current(binding: int) -> bool:
             return (not audio_muted
                     and (independent_current() if av_independent else audio_current())
+                    and tx_authorized()
                     and audio_owner.audio_mic is websocket
                     and audio_owner.audio_mic_enabled
                     and audio_owner.audio_tx_revision == binding)
@@ -1162,13 +1194,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             elif action == "claim":
                 audio_status = (
                     audio_owner.audio_claim_mic(websocket)
-                    if type(binding) is int and binding == audio_owner.audio_tx_revision
+                    if tx_authorized() and type(binding) is int and binding == tx_binding()
                     else "unavailable"
                 )
                 audio_muted = audio_status != "ready"
                 if audio_muted:
                     audio_owner.audio_release_mic(websocket)
-            elif audio_owner.audio_mic is websocket:
+            elif tx_authorized() and audio_owner.audio_mic is websocket:
                 if action == "mute":
                     audio_muted = True
                     audio_owner.audio_release_mic(websocket, mute=True)
@@ -1206,6 +1238,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
 
         async def send_json(payload: dict[str, object]) -> bool:
             nonlocal reason, send_stalled
+            if not ha_access_current() and payload.get("type") not in {"error", "eos", "hangup_result"}:
+                return False
             if websocket.closed or client_closed.is_set():
                 # Socket state and failed sends do not prove peer intent.
                 # Preserve an already established server terminal reason.
@@ -1230,6 +1264,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
 
         async def send_bytes(payload: bytes) -> bool:
             nonlocal reason, send_stalled
+            if not ha_access_current():
+                return False
             if websocket.closed or client_closed.is_set():
                 # Socket state and failed sends do not prove peer intent.
                 # Preserve an already established server terminal reason.
@@ -1344,7 +1380,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             continue
                         if len(data) != 1 + _AUDIO_PCM_BYTES or data[:1] != _AUDIO_V1:
                             continue
-                        if not audio_muted and audio_current():
+                        if not audio_muted and audio_current() and tx_authorized():
                             if not audio_owner.audio_frame(websocket, data[1:]):
                                 _LOGGER.info("Comelit audio scope=%s backend_mic=revoked reason=frame_rejected",
                                              audio_owner.audio_scope)
@@ -1447,7 +1483,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
 
         def client_current() -> bool:
             nonlocal reason
-            if websocket.closed or client_closed.is_set():
+            if websocket.closed or client_closed.is_set() or not ha_access_current():
                 return False
             if activity_deadline_first() and not activity_current():
                 if reason == "cancelled":
@@ -1476,7 +1512,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                 activity_deadline = time.monotonic() + webcodecs_mod.WEBCODECS_VIEWER_ACTIVITY_SECONDS
             owner = None
             if event_id is not None:
-                owner = self.controller.attached_webcodecs_owner(event_id)
+                owner = self.controller.attached_webcodecs_owner(event_id, check_sdp=False)
                 if owner is None:
                     await close_with_error("attached_webcodecs_bootstrap_not_ready")
                     return websocket
@@ -1491,14 +1527,35 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         "session_cleanup_timeout"
                     )
 
+            # Select the slot from the server-validated Mini App principal,
+            # never from the WebSocket command or a client-provided lane.
+            attached_principal = None
+            control_identity = None
+            if event_id is not None and miniapp_session is not None:
+                if panel_session is not None:
+                    attached_principal = ("panel", None)
+                    control_identity = ("panel", panel_session.panel_verifier)
+                else:
+                    attached_principal = ("telegram", miniapp_session.user_id)
+                    control_identity = ("telegram", miniapp_session.bot_id, miniapp_session.user_id)
+            elif event_id is not None and isinstance(ha_principal, str) and ha_principal:
+                attached_principal = ("ha", ha_principal)
+                control_identity = attached_principal
+            if event_id is not None and attached_principal is None:
+                await close_with_error("attached_webcodecs_bootstrap_not_ready")
+                return websocket
+
             try:
                 lease = await webcodecs_mod.SESSION_REGISTRY.acquire(
                     entity_id,
                     on_wait=notify_session_closing,
+                    attached_principal=attached_principal,
+                    attached_slots=(self.controller.attached_viewer_slots(event_id, owner)
+                                    if event_id is not None else None),
                 )
             except webcodecs_mod.WebCodecsSourceError as exc:
-                if exc.code == "session_cleanup_timeout":
-                    log_event("session_cleanup_timeout")
+                if exc.code in {"session_cleanup_timeout", "attached_webcodecs_bootstrap_not_ready"}:
+                    log_event(exc.code)
                     await close_with_error(exc.code)
                 else:
                     log_event("session_limit")
@@ -1520,7 +1577,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     try:
                         if event_id is not None:
                             entrance_lease = await self.controller.acquire_attached_webcodecs_entrance(
-                                target, event_id, owner, client_current
+                                target, event_id, owner, client_current,
+                                slot=lease.attached_slot, control_identity=control_identity,
                             )
                             attached_webcodecs = True
                         else:
@@ -1537,8 +1595,8 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                         return websocket
                     if not client_current():
                         return websocket
-                    if panel_session is not None:
-                        panel_session.panel_entrance = (entrance_lease, event_id)
+                    if miniapp_session is not None:
+                        miniapp_session.panel_entrance = (entrance_lease, event_id)
                     source = str(entrance_lease.local_sdp_path)
                     source_kind = (
                         "comelit_attached_miniapp_rtp"
@@ -1558,13 +1616,14 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                             "server_elapsed_ms": webcodecs_mod.monotonic_ms(started),
                             **({"viewer_activity": True} if activity_required else {}),
                             **({"av_independent": True} if av_independent else {}),
-                            **({"hangup": True} if attached_webcodecs else {}),
+                            **({"hangup": self.controller.attached_may_end_call(entrance_lease)}
+                               if attached_webcodecs else {}),
                             **({"call_phase": audio_owner.call_phase}
                                if attached_webcodecs and audio_owner else {}),
                             **({
                                 "audio": 1, "talk": True,
-                                "audio_tx": audio_owner.audio_tx_revision is not None,
-                                "binding": audio_owner.audio_tx_revision,
+                                "audio_tx": tx_binding() is not None,
+                                "binding": tx_binding(),
                                 "audio_scope": audio_owner.audio_scope,
                             } if audio_owner else {}),
                         }
@@ -1753,13 +1812,17 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 send_source_eof = False
                                 await queue.put(("video_error", "source_unavailable"))
                         finally:
-                            if unit_source is not None:
-                                try:
-                                    await unit_source.aclose()
-                                except Exception:
-                                    if av_independent:
-                                        await queue.put(("unexpected_error", "source_open_failed"))
-                                    raise
+                            try:
+                                if attached_webcodecs and entrance_lease is not None:
+                                    await entrance_lease.retire_output()
+                            finally:
+                                if unit_source is not None:
+                                    try:
+                                        await unit_source.aclose()
+                                    except Exception:
+                                        if av_independent:
+                                            await queue.put(("unexpected_error", "source_open_failed"))
+                                        raise
                         if send_source_eof:
                             await queue.put(("eos", "source_eof"))
 
@@ -1891,21 +1954,30 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                         elif (
                                             str(entrance_lease.local_sdp_path) != source
                                             or (attached_webcodecs and (
-                                                self.controller.attached_webcodecs_owner(event_id) is not audio_owner
-                                                or not entrance_lease.activation_task.done()
-                                                or entrance_lease.activation_task.cancelled()
-                                                or entrance_lease.activation_task.exception() is not None
+                                                self.controller.attached_webcodecs_owner(event_id, check_sdp=False) is not audio_owner
+                                                or not entrance_lease.output_retired
                                             ))
                                             or (not attached_webcodecs and not entrance_lease.transport.local_sdp_ready)
                                         ):
                                             retry_error = "retry_not_ready"
                                         else:
                                             retry_error = None
-                                            video_retry_count += 1
-                                            video_state = "streaming"
-                                            video_needs_key = True
-                                            source_owner_finished = None
-                                            source_task = self.controller.hass.async_create_task(produce_units())
+                                            if attached_webcodecs:
+                                                if owner_watch_task is not None:
+                                                    owner_watch_task.cancel()
+                                                    await asyncio.gather(owner_watch_task, return_exceptions=True)
+                                                try:
+                                                    await entrance_lease.restart_output()
+                                                except MiniAppOperationError:
+                                                    retry_error = "retry_not_ready"
+                                                else:
+                                                    owner_watch_task = self.controller.hass.async_create_task(watch_native_output())
+                                            if retry_error is None:
+                                                video_retry_count += 1
+                                                video_state = "streaming"
+                                                video_needs_key = True
+                                                source_owner_finished = None
+                                                source_task = self.controller.hass.async_create_task(produce_units())
                                         if retry_error is not None and not await send_json({
                                             "type": "video_unavailable", "code": retry_error,
                                             "generation": video_generation,
@@ -1936,12 +2008,13 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                                 "pending" if audio_listening else
                                                 "unavailable" if audio_listen_failed else "off"
                                             ),
-                                            "tx": audio_owner.audio_tx_revision is not None,
-                                            "binding": audio_owner.audio_tx_revision,
+                                            "tx": tx_binding() is not None,
+                                            "binding": tx_binding(),
                                             "mic": audio_status,
                                             "audio_scope": audio_owner.audio_scope,
                                             "subscribed": audio_listening,
-                                            **({"call_phase": audio_owner.call_phase}
+                                            **({"call_phase": audio_owner.call_phase,
+                                                "hangup": self.controller.attached_may_end_call(entrance_lease)}
                                                if attached_webcodecs else {}),
                                         }):
                                             break
@@ -2014,6 +2087,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                 if kind == "app_exit":
                                     exit_pending = None
                                     confirmed = False
+                                    local_only = False
                                     if (
                                         expires_at is not None
                                         and client_current()
@@ -2026,9 +2100,16 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                             # before sending a semantic action.
                                             self._require_session(request)
                                             if attached_webcodecs:
-                                                confirmed = await self.controller.async_exit_attached_call(
-                                                    event_id, entrance_lease
+                                                # App exit is always a viewer-local operation.
+                                                # Only an explicit authorized hangup may end
+                                                # the shared native call, even for its owner.
+                                                release_task = asyncio.ensure_future(
+                                                    entrance_lease.release()
                                                 )
+                                                async with asyncio.timeout(16.0):
+                                                    await asyncio.shield(release_task)
+                                                confirmed = True
+                                                local_only = True
                                             else:
                                                 # Ordinary preview uses its existing
                                                 # owner-scoped lease release. Do not
@@ -2057,6 +2138,7 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                                     delivered = await send_json({
                                         "type": "app_exit_result",
                                         "released": bool(confirmed),
+                                        **({"release_scope": "viewer"} if local_only else {}),
                                     })
                                     _LOGGER.info("Comelit call_exit app_exit released=%s sent=%s", confirmed, delivered)
                                     await send_eos(
@@ -2294,10 +2376,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
             raise
         finally:
             if (
-                panel_session is not None and panel_session.panel_entrance is not None
-                and panel_session.panel_entrance[0] is entrance_lease
+                miniapp_session is not None and miniapp_session.panel_entrance is not None
+                and miniapp_session.panel_entrance[0] is entrance_lease
             ):
-                panel_session.panel_entrance = None
+                miniapp_session.panel_entrance = None
             if exit_pending:
                 _LOGGER.info("Comelit call_exit dropped_before_dispatch=%s", exit_pending)
             audio_revoke(detach=True, cause="viewer_teardown")
@@ -2449,6 +2531,10 @@ class MiniAppCameraWebCodecsView(_MiniAppView):
                     ]
                     if owners:
                         await asyncio.gather(*owners, return_exceptions=True)
+                    if attached_webcodecs and entrance_lease is not None:
+                        if not await entrance_lease.ensure_output_retired():
+                            log_event("output_retirement_unconfirmed")
+                            return
                     if lease is not None:
                         await lease.release()
 
@@ -2487,8 +2573,20 @@ class HAEntranceWebCodecsView(MiniAppCameraWebCodecsView):
     ) -> MiniAppWebCodecsTarget:
         if request.headers.get("Origin") != f"{request.scheme}://{request.host}":
             raise web.HTTPForbidden
+        # A long-lived WSS request carries a cached user object. Check the
+        # exact live HA refresh token as well, including signed authSig paths.
+        from homeassistant.components.http.auth_util import async_user_not_allowed_do_auth
+        from homeassistant.components.http.const import KEY_HASS_REFRESH_TOKEN_ID
+
         user = request.get("hass_user")
-        if user is None or not user.permissions.check_entity(entity_id, "read"):
+        token_id = request.get(KEY_HASS_REFRESH_TOKEN_ID)
+        if (user is None or not isinstance(getattr(user, "id", None), str) or not user.id
+            or not isinstance(token_id, str) or not token_id):
+            raise web.HTTPForbidden
+        token = self.controller.hass.auth.async_get_refresh_token(token_id)
+        if (token is None or token.user is not user
+            or async_user_not_allowed_do_auth(self.controller.hass, user, request)
+            or not user.permissions.check_entity(entity_id, "read")):
             raise web.HTTPForbidden
         try:
             return self.controller.get_ha_entrance_target(entity_id)
@@ -2499,19 +2597,62 @@ class HAEntranceWebCodecsView(MiniAppCameraWebCodecsView):
         if "authSig" not in request.query or request.headers.get("Authorization"):
             raise web.HTTPForbidden
         target = self._require_entrance_access(request, entity_id)
-        return await self._serve_webcodecs(
-            request, target,
-            authorize_hangup=lambda: self._require_entrance_access(request, entity_id),
-        )
+        principal = request["hass_user"].id
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        timer = None
+        revoked = False
+
+        def authorize():
+            self._require_entrance_access(request, entity_id)
+            if request["hass_user"].id != principal:
+                raise web.HTTPForbidden
+
+        def check():
+            nonlocal timer, revoked
+            try:
+                authorize()
+            except web.HTTPException:
+                revoked = True
+                task.cancel()
+            else:
+                timer = loop.call_later(1, check)
+
+        timer = loop.call_later(1, check)
+        try:
+            return await self._serve_webcodecs(
+                request, target, authorize_hangup=authorize, ha_principal=principal,
+            )
+        except asyncio.CancelledError:
+            if not revoked:
+                raise
+            if request.get("comelit_panel_response_started") and getattr(request, "transport", None):
+                request.transport.close()
+            raise web.HTTPForbidden from None
+        finally:
+            timer.cancel()
 
     async def post(self, request: web.Request, entity_id: str) -> web.Response:
         if "authSig" in request.query:
             raise web.HTTPForbidden
         self._require_entrance_access(request, entity_id)
+        event_id = request.query.get("event_id")
+        identity = ("ha", request["hass_user"].id)
+
+        def authorize_attached_park():
+            self._require_entrance_access(request, entity_id)
+            if request["hass_user"].id != identity[1]:
+                raise web.HTTPForbidden
+            lease = self.controller.attached_viewer_for_identity(event_id, identity)
+            if lease is None:
+                raise web.HTTPForbidden
+            if not self.controller.attached_may_end_call(lease, for_park=True):
+                raise web.HTTPConflict
+
         try:
-            event_id = request.query.get("event_id")
             result = await self.controller.async_park_webcodecs_entrance(
-                **({"event_id": event_id} if event_id is not None else {})
+                **({"event_id": event_id, "authorize": authorize_attached_park}
+                   if event_id is not None else {})
             )
         except MiniAppOperationError as exc:
             return _json_response({"error": str(exc)}, status=HTTPStatus.CONFLICT)

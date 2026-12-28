@@ -628,6 +628,13 @@ class ComelitMiniAppController:
                 owner = self.attached_webcodecs_owner(event_id, check_sdp=False)
 
                 def still_current() -> bool:
+                    if authorize is not None:
+                        # Revalidate the exact requesting viewer at the native
+                        # session admission point, not just before awaiting it.
+                        try:
+                            authorize()
+                        except Exception:
+                            return False
                     return (
                         self.attached_webcodecs_owner(event_id, check_sdp=False) is owner
                         and bool(manager.status()["miniapp_attached_viewers"])

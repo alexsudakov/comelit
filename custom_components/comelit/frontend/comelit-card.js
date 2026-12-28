@@ -1530,10 +1530,10 @@ class ComelitCard extends HTMLElement {
     set("answer", ringing, state.answer, "Ответить", "phone");
     set("listen", inCall || idle, state.listen, state.listening ? "Звук вкл." : state.rxPending ? "Звук …" : "Звук выкл.", state.rxRequested ? "volume" : "volumeOff", Boolean(state.rxRequested));
     set("mic", inCall || idle, state.mic, state.micOn ? "Микр. вкл." : state.micPending ? "Микр. …" : "Микр. выкл.", state.micOn ? "mic" : "micOff", Boolean(state.micOn || state.micPending));
-    // Telegram has an existing one-shot scoped app-exit operation. It is
-    // not the panel's native Hangup command (which does not close Telegram).
+    // Telegram closes the SDK only after either an explicit authorized
+    // call end or this observer's own viewer-release acknowledgement.
     set("hangup", !idle, panel ? state.hangup : Boolean(this._hass.comelitCompactClose),
-      ringing ? "Отклонить" : "Отбой", "end");
+      !panel && !state.endCall ? "Закрыть" : ringing ? "Отклонить" : "Отбой", "end");
     const home = this.shadowRoot.querySelector("[data-wall-home]");
     // Only the local panel has a separate launcher action during a call.
     if (home) home.hidden = !panel && !idle && fresh;
@@ -1715,7 +1715,7 @@ class ComelitCard extends HTMLElement {
               this._hass?.comelitHostActive?.() === false) return;
           if (button.dataset.wallAction === "mute-ring") this._hass.comelitPanelMute?.();
           else if (button.dataset.wallAction === "hangup" && !this._hass.comelitPanel)
-            this._hass.comelitCompactClose?.();
+            this._hass.comelitCompactClose?.(this._intercomViewerElement?.wallControlState?.().endCall === true);
           else this._intercomViewerElement?.wallAction?.(button.dataset.wallAction);
         });
       }
@@ -2048,7 +2048,7 @@ class ComelitCard extends HTMLElement {
     }
   }
 
-  requestMiniAppExit() {
+  requestMiniAppExit(endCall = false) {
     // This is intentionally not called from tab switch, visibility handlers,
     // component disconnect or the ordinary viewer close control.
     if (!this._hass?.comelitMiniApp) return null;
@@ -2058,7 +2058,7 @@ class ComelitCard extends HTMLElement {
     // use an ordinary preview or another Ring's socket as a fallback.
     if (call.active || call.mediaAttached || call.state === "error") {
       if (!call.eventId || call.eventId !== viewer?.eventId) return Promise.resolve(false);
-      return viewer.requestAppExit?.() ?? Promise.resolve(false);
+      return viewer.requestAppExit?.(endCall === true) ?? Promise.resolve(false);
     }
     return viewer?.requestAppExit?.() ?? null;
   }

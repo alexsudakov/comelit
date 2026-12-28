@@ -2974,15 +2974,15 @@ async function main() {
       document.getElementById("comelitCard")._hass.comelitCompactClose();
       Telegram.WebApp.isActive = true;
     });
-    assert.equal(await phone.evaluate(() => window.__panel.sockets[2].sent.some(x=>x.type==="app_exit")), false);
+    assert.equal(await phone.evaluate(() => window.__panel.sockets[2].sent.some(x=>["hangup","app_exit"].includes(x.type))), false);
     await phoneCard.locator("[data-hangup]").click();
-    await phone.waitForFunction(() => window.__panel.sockets[2].sent.some(x=>x.type==="app_exit"));
+    await phone.waitForFunction(() => window.__panel.sockets[2].sent.some(x=>x.type==="hangup"));
     assert.deepEqual(await phone.evaluate(() => ({
       closed:!!window.__panel.telegramClosed,
-      exits:window.__panel.sockets[2].sent.filter(x=>x.type==="app_exit").length,
+      exits:window.__panel.sockets[2].sent.filter(x=>x.type==="hangup").length,
       panelAccess:window.__panel.requests.filter(([ep])=>ep.startsWith("panel/")).length,
     })), {closed:false,exits:1,panelAccess:0});
-    await phone.evaluate(() => window.__panel.sockets[2].emit({type:"app_exit_result",released:true}));
+    await phone.evaluate(() => window.__panel.sockets[2].emit({type:"hangup_result",released:true}));
     await phone.waitForFunction(() => window.__panel.telegramClosed);
     await phone.close();
 

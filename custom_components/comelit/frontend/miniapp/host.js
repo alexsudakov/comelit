@@ -2333,7 +2333,7 @@
     }, 2000);
   }
 
-  async function closeMiniApp() {
+  async function closeMiniApp(endCall = false) {
     if (exitInFlight || document.hidden || !hostAdapter.isActive()) return;
     // Stop ordinary surveillance immediately, including invalidating any
     // pending legacy helper. SDK close may throw or never deactivate.
@@ -2356,7 +2356,7 @@
     startupStatus.textContent = "Завершение сеанса…";
     let released = false;
     try {
-      const result = card?.requestMiniAppExit?.();
+      const result = card?.requestMiniAppExit?.(endCall === true);
       if (result === null || await result === true) {
         released = true;
         card?.endEntranceViewing?.();

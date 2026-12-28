@@ -801,3 +801,67 @@ def test_input_summary_reports_forward_holes_and_late_packets_without_filtering(
     assert len(ha.packets) == 8 and late.packets == []
     line = next(r.message for r in caplog.records if "input_rtp_summary" in r.message)
     assert "gap_events=1 gap_slots=2 late_or_duplicate=2 ssrc_changes=1 fanout_send_errors=0" in line
+
+
+def test_four_attached_sinks_and_ha_receive_one_upstream_without_cross_teardown():
+    ports = (17999, 18099, 18399, 18499, 18599)
+    optional_ports = ports[1:]
+    sinks = [_FakeDatagramTransport() for _ in ports]
+    protocol = h264.RecoveryRtpShimProtocol(
+        h264.H264RecoveryRewriter(), sinks, output_ports=ports,
+        inactive_output_ports=optional_ports,
+    )
+    first = _rtp_packet(100, 90_000, b"\x65\x88", marker=True)
+    protocol.datagram_received(first, ("127.0.0.1", 1))
+    for port in optional_ports:
+        assert protocol.activate_output_port(port)
+    live = _rtp_packet(101, 180_000, b"\x41\xa1", marker=True)
+    protocol.datagram_received(live, ("127.0.0.1", 1))
+    assert all(sink.packets == [first, live] for sink in sinks)
+    assert protocol.deactivate_output_port(ports[2])
+    next_live = _rtp_packet(102, 270_000, b"\x41\xa2", marker=True)
+    protocol.datagram_received(next_live, ("127.0.0.1", 1))
+    assert sinks[2].packets == [first, live]
+    assert all(sink.packets == [first, live, next_live]
+               for index, sink in enumerate(sinks) if index != 2)
+
+
+def test_optional_port_collision_does_not_prevent_required_ha_or_other_viewers():
+    async def run():
+        outputs = {}
+        probes = []
+        async def endpoint_factory(factory, *, local_addr=None, remote_addr=None):
+            protocol = factory()
+            if local_addr is not None:
+                probes.append(local_addr[1])
+                # Simulate another process occupying one viewer's RTCP neighbor.
+                if local_addr[1] == 18400:
+                    raise OSError("address in use")
+            transport = _FakeDatagramTransport()
+            if remote_addr is not None:
+                outputs[remote_addr[1]] = transport
+            return transport, protocol
+        shim = h264.H264RecoveryRtpShim(
+            input_port=17899, output_port=17999,
+            output_ports=(17999, 18099, 18399, 18499, 18599),
+            inactive_output_ports=(18099, 18399, 18499, 18599),
+            optional_output_ports=(18099, 18399, 18499, 18599),
+            endpoint_factory=endpoint_factory,
+        )
+        await shim.async_start()
+        try:
+            assert shim.running
+            assert 18400 in probes
+            assert shim.available_output_ports == (17999, 18099, 18499, 18599)
+            assert 18399 not in outputs
+            with pytest.raises(ValueError, match="unknown_output_port"):
+                await shim.async_activate_output_port(18399)
+            await shim.async_activate_output_port(18499)
+            packet = _rtp_packet(100, 90_000, b"\x65\x88", marker=True)
+            shim._protocol.datagram_received(packet, ("127.0.0.1", 1))
+            assert outputs[17999].packets == [packet]
+            assert outputs[18499].packets == [packet]
+        finally:
+            await shim.async_stop()
+        assert shim.available_output_ports == ()
+    asyncio.run(run())

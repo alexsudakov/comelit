@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+from itertools import count
 import logging
 from pathlib import Path
 import re
@@ -180,7 +181,13 @@ _install_module(
     "homeassistant.components.http",
     HomeAssistantView=object,
     StaticPathConfig=lambda *args, **kwargs: (args, kwargs),
-)
+).__path__ = []
+_install_module("homeassistant.components.http.const",
+                KEY_HASS_REFRESH_TOKEN_ID="hass_refresh_token_id")
+_install_module("homeassistant.components.http.auth_util",
+                async_user_not_allowed_do_auth=lambda hass, user, request: (
+                    None if user.is_active else "User is not active"
+                ))
 _install_module("homeassistant.components.frontend", add_extra_js_url=lambda *_: None)
 _install_module(
     "homeassistant.components.stream",
@@ -484,6 +491,10 @@ class FakeServices:
         self.calls.append((domain, service, data, blocking))
 
 
+_HA_TEST_REFRESH_TOKENS = {}
+_HA_TEST_TOKEN_COUNTER = count()
+
+
 class FakeHass:
     def __init__(
         self,
@@ -497,6 +508,7 @@ class FakeHass:
         self.label_registry = FakeLabelRegistry(labels)
         self.services = FakeServices()
         self.cameras = {}
+        self.auth = types.SimpleNamespace(async_get_refresh_token=_HA_TEST_REFRESH_TOKENS.get)
         self.data = {}
         self.bus = types.SimpleNamespace(async_fire=lambda *args, **kwargs: None)
 
@@ -1732,12 +1744,17 @@ class _HAEntranceRequest(dict):
 
     def __init__(self, *, allow=True, signed=True, same_origin=True):
         super().__init__(hass_user=types.SimpleNamespace(
+            id="ha-fixture-user",
+            is_active=True,
             permissions=types.SimpleNamespace(
                 check_entity=lambda entity, policy: (
                     allow and entity == "camera.comelit_entrance" and policy == "read"
                 ),
             ),
         ))
+        token_id = f"token-{next(_HA_TEST_TOKEN_COUNTER)}"
+        self["hass_refresh_token_id"] = token_id
+        _HA_TEST_REFRESH_TOKENS[token_id] = types.SimpleNamespace(user=self["hass_user"])
         self.query = {"authSig": "native-signature"} if signed else {}
         self.headers = {"Origin": f"https://{self.host}" if same_origin else "https://other.invalid"}
 
@@ -2367,7 +2384,7 @@ def test_attached_call_end_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         reason = "intercom_media_ended" if hangup else "client_close"
-        if followup == "unconfirmed":
+        if followup == "unconfirmed" and hangup:
             reason = "intercom_media_uncertain"
         assert len(summaries) == 1 and f"reason={reason}" in summaries[0]
     if followup == "activity_timeout":
@@ -2376,19 +2393,22 @@ def test_attached_call_end_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         assert len(summaries) == 1 and "reason=viewer_inactive" in summaries[0]
-    assert len(sent) == int(expected)
+    assert len(sent) == int(expected and hangup)
     result_type = "hangup_result" if hangup else "app_exit_result"
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
                if r["type"] == result_type]
-    assert results == (
-        [{"type": result_type, "released": expected and followup != "unconfirmed"}]
-        if expected or followup == "permission_revoked" else []
-    )
+    result = {
+        "type": result_type,
+        "released": expected and (not hangup or followup != "unconfirmed"),
+    }
+    if expected and not hangup:
+        result["release_scope"] = "viewer"
+    assert results == ([result] if expected or followup == "permission_revoked" else [])
     if expected:
         action = message["type"]
         assert caplog.text.count(f"call_exit received={action} attached=True") == 1
         if followup != "cancel_result":
-            released = followup != "unconfirmed"
+            released = not hangup or followup != "unconfirmed"
             assert f"call_exit {action} released={released} sent=True" in caplog.text
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
@@ -3770,6 +3790,7 @@ class _FakeAttachedRuntime:
 
 class _FakeAttachedShim:
     def __init__(self):
+        self.available_output_ports = (18099, 18399, 18499, 18599)
         self.activations: list[int] = []
         self.deactivations: list[int] = []
         self.deactivate_error: Exception | None = None
@@ -4087,6 +4108,7 @@ class _FakeAttachedTransport:
         self.fail_next_start: str | None = None
         self.fail_next_activate: str | None = None
         self.miniapp_sink_active = False
+        self.miniapp_active_slots: set[int] = set()
         self.events: list[str] = []
 
     async def async_start(self, panel, *, owner=None):
@@ -4108,8 +4130,19 @@ class _FakeAttachedTransport:
         self.local_sdp_ready = False
         self.miniapp_local_sdp_ready = False
         self.miniapp_sink_active = False
+        self.miniapp_active_slots.clear()
 
-    async def async_activate_miniapp_output(self, *, owner, still_current):
+    def miniapp_slot_sdp_path(self, slot):
+        if not slot:
+            return self.miniapp_local_sdp_path
+        return self.miniapp_local_sdp_path.with_name(
+            f"{self.miniapp_local_sdp_path.stem}-{slot}{self.miniapp_local_sdp_path.suffix}"
+        )
+
+    def miniapp_slot_sdp_ready(self, slot):
+        return self.miniapp_local_sdp_ready
+
+    async def async_activate_miniapp_output(self, *, owner, still_current, slot=0):
         assert self.owner is owner and still_current()
         if self.fail_next_activate is not None:
             reason = self.fail_next_activate
@@ -4117,13 +4150,15 @@ class _FakeAttachedTransport:
             raise _attached_media_mod().ComelitAttachedMediaError(reason)
         self.events.append("activate_miniapp_output")
         self.activate_miniapp_output_calls += 1
+        self.miniapp_active_slots.add(slot)
         self.miniapp_sink_active = True
 
-    async def async_deactivate_miniapp_output(self, *, owner):
+    async def async_deactivate_miniapp_output(self, *, owner, slot=0):
         if owner is not self.owner:
             return
         self.deactivate_miniapp_output_calls += 1
-        self.miniapp_sink_active = False
+        self.miniapp_active_slots.discard(slot)
+        self.miniapp_sink_active = bool(self.miniapp_active_slots)
 
     async def async_wait_inactive(self, _timeout):
         return not self.active
@@ -6854,7 +6889,8 @@ def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(m
                 sock.command({"type": "app_exit"})
                 await asyncio.wait_for(task, timeout=2)
                 await _wait_for(lambda: registry.active_count() == 0, ticks=100)
-                assert exits == [owner]
+                assert exits == []
+                assert {"type": "app_exit_result", "released": True, "release_scope": "viewer"} in _json_texts(sock)
                 assert len(opened) == 1
                 assert not any(x["type"] == "video_retry_ready" for x in _json_texts(sock))
                 assert not owner.audio_mic_enabled and not owner.audio_listeners
@@ -6880,8 +6916,9 @@ def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(m
                 else:
                     assert "decoder_seed" not in ack
                     assert first_frame.payload == idr
-            assert opened == [str(coordinator.attached_transport.miniapp_local_sdp_path)] * 2
-            assert coordinator.attached_transport.activate_miniapp_output_calls == 1
+            assert opened == [str(coordinator.attached_transport.miniapp_slot_sdp_path(3 if panel_seed else 0))] * 2
+            assert coordinator.attached_transport.activate_miniapp_output_calls == 2
+            assert coordinator.attached_transport.deactivate_miniapp_output_calls == 1
             assert manager.acquire_calls == []
             assert owner.audio_mic_enabled
             assert registry.active_count() == 1

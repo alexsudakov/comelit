@@ -250,7 +250,7 @@
       return this._socket?.readyState === WebSocket.OPEN ? this._socket : null;
     }
 
-    requestAppExit() {
+    requestAppExit(endCall = false) {
       if (this._appExitPromise) return this._appExitPromise;
       const socket = this.liveSocket;
       if (!this._embedded || !this._hass?.comelitMiniApp ||
@@ -276,7 +276,7 @@
         this._finishAppExit = finish;
         timer = setTimeout(() => finish(false), 20000);
         try {
-          socket.send(JSON.stringify({type: "app_exit"}));
+          socket.send(JSON.stringify({type: endCall && this._callControl ? "hangup" : "app_exit"}));
         } catch (_) {
           finish(false);
         }
@@ -385,7 +385,8 @@
       const stagedMic = Boolean(stage && !stage.txDone);
       const micOn = Boolean(this._audioStream && ["ready", "active"].includes(this._micState));
       return {phase: this._callPhase, answer: Boolean(this.eventId) && current && this._audioAvailable && this._callPhase === "ringing" && !this._answerAttempted,
-        hangup: Boolean(this.eventId) && current && this._hangupAvailable, listen: current && active && this._audioAvailable,
+        hangup: Boolean(this.eventId) && current && this._hangupAvailable,
+        endCall: Boolean(this.eventId) && current && this._callControl, listen: current && active && this._audioAvailable,
         mic: current && active && ((this._audioTx && this._micBinding !== null) || this._micState === "pending" || stagedMic),
         listening, rxRequested, rxPending: rxRequested && !listening, micOn, micPending: this._micState === "pending" || stagedMic,
         videoRetry: current && this._independentVideo && this._videoFailed,
@@ -1275,6 +1276,12 @@
 
     _audioStatus(message) {
       if (message.call_phase) this._setCallPhase(message.call_phase);
+      if (typeof message.hangup === "boolean") {
+        this._callControl = message.hangup;
+        this._hangupAvailable = this._embedded &&
+          (!this._hass?.comelitMiniApp || this._hass.comelitPanel) &&
+          this._selectedCamera()?.kind === "intercom_entrance" && message.hangup;
+      }
       const binding = Number.isInteger(message.binding) ? message.binding : null;
       const bindingChanged = binding !== this._micBinding;
       this._micBinding = binding;
@@ -1729,6 +1736,7 @@
       this._answerAttempted = false;
       this._answerMessage = "";
       this._hangupAvailable = false;
+      this._callControl = false;
       this._hangupAttempted = false;
       this._hangupConfirmed = false;
       this._hangupSettled = false;
@@ -1945,6 +1953,10 @@
         }
         return;
       }
+      if (message.type === "hangup_result" && this._finishAppExit) {
+        this._finishAppExit(message.released === true);
+        return;
+      }
       if (message.type === "hangup_result" && this._hangupAttempted) {
         this._hangupSettled = true;
         this._hangupConfirmed = message.released === true;
@@ -1996,9 +2008,10 @@
         this._micBinding = Number.isInteger(message.binding) ? message.binding : null;
         this._audioTx = this._audioTalk && message.audio_tx === true && this._micBinding !== null;
         if (this._audioAvailable && message.call_phase) this._setCallPhase(message.call_phase);
+        this._callControl = message.hangup === true;
         this._hangupAvailable = this._embedded &&
           (!this._hass?.comelitMiniApp || this._hass.comelitPanel) &&
-          this._selectedCamera()?.kind === "intercom_entrance" && message.hangup === true;
+          this._selectedCamera()?.kind === "intercom_entrance" && this._callControl;
         this._commitPanelAnswerAudio();
         this._syncControls();
         if (message.viewer_activity === true) {

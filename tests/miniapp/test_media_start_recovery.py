@@ -667,6 +667,7 @@ def test_shim_start_keeps_created_sockets_when_cleanup_fails() -> None:
         shim._input_port = 17008
         shim._output_ports = (17099,)
         shim._inactive_output_ports = ()
+        shim._optional_output_ports = frozenset()
         shim._rewriter = object()
         shim._bootstrap_max_packets = 1
         shim._bootstrap_max_bytes = 1
@@ -717,6 +718,7 @@ def test_check_socket_is_kept_until_its_close_is_confirmed() -> None:
         shim._input_port = 17108
         shim._output_ports = (17199,)
         shim._inactive_output_ports = ()
+        shim._optional_output_ports = frozenset()
         shim._rewriter = object()
         shim._bootstrap_max_packets = 1
         shim._bootstrap_max_bytes = 1
