@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+from itertools import count
 import logging
 from pathlib import Path
 import re
@@ -180,7 +181,13 @@ _install_module(
     "homeassistant.components.http",
     HomeAssistantView=object,
     StaticPathConfig=lambda *args, **kwargs: (args, kwargs),
-)
+).__path__ = []
+_install_module("homeassistant.components.http.const",
+                KEY_HASS_REFRESH_TOKEN_ID="hass_refresh_token_id")
+_install_module("homeassistant.components.http.auth_util",
+                async_user_not_allowed_do_auth=lambda hass, user, request: (
+                    None if user.is_active else "User is not active"
+                ))
 _install_module("homeassistant.components.frontend", add_extra_js_url=lambda *_: None)
 _install_module(
     "homeassistant.components.stream",
@@ -484,6 +491,10 @@ class FakeServices:
         self.calls.append((domain, service, data, blocking))
 
 
+_HA_TEST_REFRESH_TOKENS = {}
+_HA_TEST_TOKEN_COUNTER = count()
+
+
 class FakeHass:
     def __init__(
         self,
@@ -497,6 +508,7 @@ class FakeHass:
         self.label_registry = FakeLabelRegistry(labels)
         self.services = FakeServices()
         self.cameras = {}
+        self.auth = types.SimpleNamespace(async_get_refresh_token=_HA_TEST_REFRESH_TOKENS.get)
         self.data = {}
         self.bus = types.SimpleNamespace(async_fire=lambda *args, **kwargs: None)
 
@@ -1733,12 +1745,16 @@ class _HAEntranceRequest(dict):
     def __init__(self, *, allow=True, signed=True, same_origin=True):
         super().__init__(hass_user=types.SimpleNamespace(
             id="ha-fixture-user",
+            is_active=True,
             permissions=types.SimpleNamespace(
                 check_entity=lambda entity, policy: (
                     allow and entity == "camera.comelit_entrance" and policy == "read"
                 ),
             ),
         ))
+        token_id = f"token-{next(_HA_TEST_TOKEN_COUNTER)}"
+        self["hass_refresh_token_id"] = token_id
+        _HA_TEST_REFRESH_TOKENS[token_id] = types.SimpleNamespace(user=self["hass_user"])
         self.query = {"authSig": "native-signature"} if signed else {}
         self.headers = {"Origin": f"https://{self.host}" if same_origin else "https://other.invalid"}
 

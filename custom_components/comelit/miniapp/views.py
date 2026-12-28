@@ -2573,8 +2573,19 @@ class HAEntranceWebCodecsView(MiniAppCameraWebCodecsView):
     ) -> MiniAppWebCodecsTarget:
         if request.headers.get("Origin") != f"{request.scheme}://{request.host}":
             raise web.HTTPForbidden
+        # A long-lived WSS request carries a cached user object. Check the
+        # exact live HA refresh token as well, including signed authSig paths.
+        from homeassistant.components.http.auth_util import async_user_not_allowed_do_auth
+        from homeassistant.components.http.const import KEY_HASS_REFRESH_TOKEN_ID
+
         user = request.get("hass_user")
+        token_id = request.get(KEY_HASS_REFRESH_TOKEN_ID)
         if (user is None or not isinstance(getattr(user, "id", None), str) or not user.id
+            or not isinstance(token_id, str) or not token_id):
+            raise web.HTTPForbidden
+        token = self.controller.hass.auth.async_get_refresh_token(token_id)
+        if (token is None or token.user is not user
+            or async_user_not_allowed_do_auth(self.controller.hass, user, request)
             or not user.permissions.check_entity(entity_id, "read")):
             raise web.HTTPForbidden
         try:

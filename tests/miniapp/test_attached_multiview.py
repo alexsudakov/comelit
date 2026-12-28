@@ -303,6 +303,26 @@ def test_four_authenticated_ring_viewers_share_native_upstream_and_one_answer(mo
             assert transport.miniapp_active_slots == {0, 1, 3}
             assert owner.audio_mic is winner and not ends
 
+            # Also exercise revocation that does not alter cached permissions:
+            # disable the user, remove the token/user record and token rotation.
+            for revoke in ("disabled_user", "deleted_user", "revoked_token"):
+                revoked_task, revoked_socket = await open_view(ha=True)
+                await wait(lambda: len(revoked_socket.binaries) == 1)
+                revoked_request = ha_requests[-1]
+                token_id = revoked_request["hass_refresh_token_id"]
+                if revoke == "disabled_user":
+                    revoked_request["hass_user"].is_active = False
+                elif revoke == "deleted_user":
+                    base._HA_TEST_REFRESH_TOKENS.pop(token_id)
+                else:
+                    # Token now absent while the request retains its cached user.
+                    base._HA_TEST_REFRESH_TOKENS[token_id] = None
+                with pytest.raises(base.views_mod.web.HTTPForbidden):
+                    await asyncio.wait_for(revoked_task, timeout=3)
+                await wait(lambda: registry.active_count() == 3)
+                assert transport.miniapp_active_slots == {0, 1, 3}
+                assert owner.audio_mic is winner and not ends
+
             # Revoking one observer's authenticated session only retires that sink.
             controller.sessions.delete(tokens[0])
             with pytest.raises(base.views_mod.web.HTTPForbidden):
