@@ -54,6 +54,7 @@ from .const import (
     RECORDING_EXTENDED_MAX_VIDEO_SECONDS,
     RECORDING_FINALIZE_GRACE_SECONDS,
     RECORDING_OUTPUT_FINALIZE_SECONDS,
+    RECORDING_RELEASE_CLASSIFICATION_GRACE_SECONDS,
     RING_MEDIA_HARD_LIMIT_SECONDS,
     SNAPSHOT_REFRESH_TARGET_SECONDS,
 )
@@ -796,6 +797,39 @@ class HAStreamMediaProvider:
                     if not extended_allowed():
                         self.last_failure_reason = "extended_recording_consent_revoked"
                         return RECORDING_STATE_FAILED
+                    # Media may become inactive slightly before the native
+                    # reader sees the release for this exact owner/generation.
+                    # RX and the exact recorder have already been closed.
+                    # Wait only for classification (never extend capture),
+                    # bounded from the actual recording finish; validation
+                    # and mux time also consume this grace.
+                    call_ended = getattr(owner, "call_ended", None)
+                    if (extended_reason in ("owner_inactive", "natural")
+                            and isinstance(call_ended, asyncio.Event)):
+                        remaining = (self.last_recording_finished_at
+                                     + RECORDING_RELEASE_CLASSIFICATION_GRACE_SECONDS
+                                     - monotonic())
+                        if (not call_ended.is_set() and owner.inactive.is_set()
+                                and remaining > 0):
+                            waiters = {asyncio.create_task(call_ended.wait()),
+                                       asyncio.create_task(stop_event.wait())}
+                            try:
+                                await asyncio.wait(
+                                    waiters, timeout=remaining,
+                                    return_when=asyncio.FIRST_COMPLETED)
+                            finally:
+                                for waiter in waiters:
+                                    waiter.cancel()
+                                await asyncio.gather(*waiters, return_exceptions=True)
+                        if call_ended.is_set():
+                            extended_reason = "call_ended"
+                    # Explicit stop and consent revision dominate even when
+                    # the exact release arrived during classification.
+                    if stop_event.is_set():
+                        raise asyncio.CancelledError
+                    if not extended_allowed():
+                        self.last_failure_reason = "extended_recording_consent_revoked"
+                        return RECORDING_STATE_FAILED
                     stat = record_path.stat()
                     identity = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
                     os.replace(record_path, path)
@@ -803,6 +837,8 @@ class HAStreamMediaProvider:
                     self._extended_publication_guard = extended_allowed
                     self._extended_publication_identity = identity
                     self.last_recording_ended_normally = extended_reason == "call_ended"
+                    _LOGGER.info("Comelit ring extended recording publication reason=%s",
+                                 extended_reason)
                 return RECORDING_STATE_COMPLETED
             self.last_failure_reason = "recording_file_missing"
             return RECORDING_STATE_FAILED

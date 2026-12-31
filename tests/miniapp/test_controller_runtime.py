@@ -3852,7 +3852,7 @@ class _FakeAttachedShim:
         self.deactivate_error: Exception | None = None
         self.events: list[str] | None = None
 
-    async def async_activate_output_port(self, port):
+    async def async_activate_output_port(self, port, *, still_current=None):
         if self.events is not None:
             self.events.append("shim_activate_output_port")
         self.activations.append(port)
@@ -7815,5 +7815,75 @@ def test_extended_consent_revocation_between_rename_and_event_suppresses_deliver
         actual = coordinator.status()["recording_result"]
         assert actual["state"] == "failed"
         assert actual["reason"] == "extended_recording_consent_revoked"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["release", "late_validation", "unconfirmed", "other_owner", "stop", "revoke"])
+def test_extended_recorder_classifies_scoped_release_after_capture_closed(tmp_path, monkeypatch, action):
+    mod = _ring_media_mod()
+    monkeypatch.setattr(mod, "validate_extended_video_bound", lambda *_: True)
+    monkeypatch.setattr(mod, "RECORDING_RELEASE_CLASSIFICATION_GRACE_SECONDS", .15)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set())
+        revision = [1]
+        provider = _extended_ha_provider(mod, stream, owner, revision)
+        path = tmp_path / "call/recording.mp4"
+        stop = asyncio.Event()
+        validated, resume = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def executor(fn, *args):
+            nonlocal calls
+            if fn is mod.validate_extended_video_bound:
+                calls += 1
+                if calls == 2:
+                    validated.set()
+                    if action == "late_validation":
+                        await resume.wait()
+            return fn(*args)
+
+        provider._hass.async_add_executor_job = executor
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=120, stop_event=stop, owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.inactive.set()
+        await asyncio.wait_for(validated.wait(), 1)
+        assert stream.removed == [stream.recorder]  # exact capture stopped now
+        assert stream.current == {"hls": stream.hls}
+        assert not path.exists()
+        finished_at = provider.last_recording_finished_at
+        assert finished_at is not None
+        if action in ("release", "late_validation"):
+            await asyncio.sleep(.089)
+            owner.call_ended.set()
+            resume.set()
+        elif action == "other_owner":
+            other = types.SimpleNamespace(call_ended=asyncio.Event())
+            provider._manager.owner = other
+            other.call_ended.set()
+        elif action == "stop":
+            stop.set()
+            owner.call_ended.set()
+        elif action == "revoke":
+            revision[0] += 1
+            owner.call_ended.set()
+        if action == "stop":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, 1)
+            assert not path.exists()
+        elif action == "revoke":
+            assert await asyncio.wait_for(pending, 1) == "failed"
+            assert not path.exists()
+        else:
+            assert await asyncio.wait_for(pending, 1) == "completed"
+            assert path.exists()
+        assert provider.last_recording_finished_at == finished_at
+        assert provider.last_recording_ended_normally == (action in ("release", "late_validation"))
+        assert not list(path.parent.glob(".ring-video-*"))
 
     asyncio.run(run())

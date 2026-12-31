@@ -212,7 +212,7 @@ async def run(directory: Path, work: Path) -> None:
     load("custom_components.comelit.ring_audio", source / "ring_audio.py")
     comelit = load("custom_components.comelit.ring_media", source / "ring_media.py")
 
-    async def one(name, *, with_segment, late=False, with_hls=True, visitor_rx=False):
+    async def one(name, *, with_segment, late=False, with_hls=True, visitor_rx=False, inactive_first=None):
         stream = StreamFixture(late=late, with_hls=with_hls)
         owner = types.SimpleNamespace(ready=visitor_rx, stopping=False, inactive=asyncio.Event(),
             call_ended=asyncio.Event(), audio_listeners=set(), audio_listen=lambda: True,
@@ -243,7 +243,16 @@ async def run(directory: Path, work: Path) -> None:
                 owner.audio_frame_rtp_timestamp = index * 160
                 listener(pcm)
             assert len(capture.frames) == 10
-        owner.call_ended.set()
+        release_task = None
+        if inactive_first is None:
+            owner.call_ended.set()
+        else:
+            owner.inactive.set()
+            if inactive_first >= 0:
+                async def release():
+                    await asyncio.sleep(inactive_first)
+                    owner.call_ended.set()
+                release_task = asyncio.create_task(release())
         if visitor_rx:
             # Immediate post-release RX is not admitted even before local
             # recorder cleanup is scheduled.
@@ -252,10 +261,12 @@ async def run(directory: Path, work: Path) -> None:
         result = await asyncio.wait_for(pending, 5.)
         assert stream.outputs() == ({"hls": stream.hls} if with_hls else {})
         assert stream.stop_count == int(not with_hls)
-        assert not owner.inactive.is_set()
+        assert owner.inactive.is_set() == (inactive_first is not None)
         assert not provider._extended_finalizers
         if with_segment:
-            assert result == "completed" and provider.last_recording_ended_normally
+            assert result == "completed"
+            assert provider.last_recording_ended_normally == (
+                inactive_first is None or inactive_first >= 0)
             with av.open(path) as output:
                 assert bool(output.streams.audio) == visitor_rx
                 frames = list(output.decode(video=0))
@@ -272,12 +283,18 @@ async def run(directory: Path, work: Path) -> None:
             assert result == "failed" and not path.exists()
             print(f"HA_RECORDER_CONTRACT={name}:PASS:no_video")
         assert not list(path.parent.glob(".ring-video-*"))
+        if release_task is not None:
+            await release_task
 
     await one("short_release", with_segment=True)
     await one("queued_old_callback", with_segment=True, late=True)
     await one("before_first_segment", with_segment=False)
     await one("last_output_only", with_segment=True, with_hls=False)
     await one("short_release_visitor_rx", with_segment=True, visitor_rx=True)
+    for delay_ms in (5, 89, 150):
+        await one(f"inactive_first_{delay_ms}ms", with_segment=True, visitor_rx=True,
+                  inactive_first=delay_ms/1000)
+    await one("inactive_without_release", with_segment=True, visitor_rx=True, inactive_first=-1)
 
 
 if __name__ == "__main__":

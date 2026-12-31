@@ -511,8 +511,12 @@ def test_failed_sink_retirement_stays_quarantined_until_proven_off():
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux/PyAV real local RTP qualification")
-def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("profile", ["small", "forced_mid_fu_640x480", "cold_sole_idr_640x480"])
+def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path, capsys, profile):
     """One synthetic upstream, five real receivers; no camera/HA required."""
+    forced_mid_fu = profile == "forced_mid_fu_640x480"
+    cold_start = profile == "cold_sole_idr_640x480"
+    large = forced_mid_fu or cold_start
     import av
     import struct
     import time
@@ -531,26 +535,47 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
     # Generate independent synthetic GOPs. No personal data, recording,
     # network other than 127.0.0.1, or external media assets.
     encoder = av.CodecContext.create("libx264", "w")
-    encoder.width, encoder.height = 160, 96
+    width, height, fps = (640, 480, 25) if large else (160, 96, 10)
+    encoder.width, encoder.height = width, height
     encoder.pix_fmt = "yuv420p"
-    encoder.time_base, encoder.framerate = Fraction(1, 10), Fraction(10, 1)
+    encoder.time_base, encoder.framerate = Fraction(1, fps), Fraction(fps, 1)
     encoder.thread_count = 1
+    keyint = 250 if cold_start else fps
     encoder.options = {
         "preset": "ultrafast", "tune": "zerolatency",
-        "x264-params": "repeat-headers=1:annexb=1:keyint=10:min-keyint=10:scenecut=0:bframes=0",
+        "x264-params": f"repeat-headers=1:annexb=1:keyint={keyint}:min-keyint={keyint}:scenecut=0:bframes=0",
     }
+    if large:
+        encoder.bit_rate = 1_000_000
+        encoder.options = {**encoder.options, "x264-params":
+                           encoder.options["x264-params"] + ":vbv-maxrate=1000:vbv-bufsize=500"}
+    if cold_start:
+        encoder.options = {**encoder.options, "x264-params": encoder.options["x264-params"] + ":aud=1"}
     encoded = []
-    for index in range(30):
-        frame = av.VideoFrame(160, 96, "yuv420p")
+    texture = None
+    for index in range(3 * fps):
+        frame = av.VideoFrame(width, height, "yuv420p")
         frame.pts = index
-        frame.time_base = Fraction(1, 10)
-        for plane, value in zip(frame.planes, (32 + index * 6, 112, 145)):
-            plane.update(bytes([value]) * plane.buffer_size)
+        frame.time_base = Fraction(1, fps)
+        if large:
+            if texture is None:
+                texture = [bytes((x * (2+i) + y * (3+i) + (x//8 ^ y//8)*9) % 256
+                                 for y in range(p.height) for x in range(p.line_size))
+                           for i, p in enumerate(frame.planes)]
+            shift = bytes((n + index * 7) % 256 for n in range(256))
+            for plane, pattern in zip(frame.planes, texture):
+                plane.update(pattern.translate(shift))
+        else:
+            for plane, value in zip(frame.planes, (32 + index * 6, 112, 145)):
+                plane.update(bytes([value]) * plane.buffer_size)
         encoded.extend(bytes(packet) for packet in encoder.encode(frame))
     encoded.extend(bytes(packet) for packet in encoder.encode(None))
-    assert len(encoded) == 30
+    assert len(encoded) == 3 * fps
     access_units = [wc._annexb_nals(packet) for packet in encoded]
-    assert all(access_units) and sum(wc.has_idr(packet) for packet in encoded) >= 3
+    assert all(access_units)
+    assert sum(wc.has_idr(packet) for packet in encoded) == (1 if cold_start else 3)
+    if large:
+        assert max(len(nal) for au in access_units for nal in au) > 2000
 
     def rtp(seq, ts, ssrc, payload_type, payload, marker=False):
         return struct.pack("!BBHII", 0x80, payload_type | (0x80 if marker else 0),
@@ -583,26 +608,49 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
         readers = {}
         open_tasks = []
         sent_frames = 0
+        sent_packets = 0
+        request_mid, at_mid, release_mid = (asyncio.Event() for _ in range(3))
+        forced = False
+        armed = set()
+        start_feed = asyncio.Event()
+        if not cold_start:
+            start_feed.set()
 
         async def feed():
-            nonlocal sent_frames
+            nonlocal sent_frames, sent_packets, forced
+            await start_feed.wait()
             sequence = 1
             index = 0
             while True:
                 access_unit = access_units[index % len(access_units)]
                 payloads = [payload for nal in access_unit for payload in nal_payloads(nal)]
                 for n, payload in enumerate(payloads):
-                    sender.sendto(rtp(sequence, 90000 + index * 9000, 0x12233445, 99,
+                    sender.sendto(rtp(sequence, 90000 + index * (90000 // fps), 0x12233445, 99,
                                       payload, marker=n == len(payloads)-1),
                                   ("127.0.0.1", upstream_port))
                     sequence += 1
+                    sent_packets += 1
+                    if (request_mid.is_set() and (payload[0] & 0x1F) == 28
+                            and (payload[1] & 0xC0) == 0x80):
+                        # Prove the real shim received a FU start, pause the
+                        # synthetic sender before its continuation, then
+                        # invoke the production activation path.
+                        async with asyncio.timeout(2):
+                            while shim.input_rtp_diagnostics()["input_packets"] < sent_packets:
+                                await asyncio.sleep(0)
+                        forced = True
+                        request_mid.clear()
+                        at_mid.set()
+                        await release_mid.wait()
+                    if large and n % 4 == 3:
+                        await asyncio.sleep(0)
                 # HA SDP includes the native audio stream, so feed strictly
                 # synthetic A-law silence to its real loopback audio port.
-                sender.sendto(rtp(index+1, 8000 + index*800, 0x22334455, 8, bytes([0xD5])*800),
+                sender.sendto(rtp(index+1, 8000 + index*(8000//fps), 0x22334455, 8, bytes([0xD5])*(8000//fps)),
                               ("127.0.0.1", audio_port))
                 sent_frames += 1
                 index += 1
-                await asyncio.sleep(0.10)
+                await asyncio.sleep(1/fps)
 
         async def consume(record):
             source = record["source"]
@@ -616,7 +664,7 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
                 if record["keyframes"]:
                     decoded = decoder.decode(av.Packet(unit.payload))
                     record["frames"] += len(decoded)
-                    assert all(frame.width == 160 and frame.height == 96 for frame in decoded)
+                    assert all(frame.width == width and frame.height == height for frame in decoded)
 
         async def prepare(label, slot):
             path = attached._ATTACHED_LOCAL_SDP_FILE if slot is None else attached._miniapp_slot(slot)[1]
@@ -625,7 +673,25 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
             if slot is not None:
                 # The actual HA transport checks /proc ownership of each
                 # PyAV UDP socket before enabling that exact shim sink.
-                await transport.async_activate_miniapp_output(slot=slot)
+                if forced_mid_fu and label == "1-rejoined":
+                    async with asyncio.timeout(4):
+                        while not attached._udp_listener_bound(slots[slot]):
+                            await asyncio.sleep(.005)
+                    request_mid.set()
+                    try:
+                        await asyncio.wait_for(at_mid.wait(), 4)
+                        await transport.async_activate_miniapp_output(slot=slot)
+                    finally:
+                        release_mid.set()
+                else:
+                    await transport.async_activate_miniapp_output(slot=slot)
+                armed.add(slot)
+                if cold_start and len(armed) == 4:
+                    async with asyncio.timeout(4):
+                        while not (attached._udp_listener_bound(ha_port)
+                                   and attached._udp_listener_bound(audio_port)):
+                            await asyncio.sleep(.005)
+                    start_feed.set()
             source = await asyncio.wait_for(asyncio.shield(task), timeout=12)
             record = {"source": source, "stop": asyncio.Event(),
                       "units": 0, "keyframes": 0, "frames": 0, "slot": slot}
@@ -666,7 +732,15 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
             assert shim.available_output_ports == (ha_port, *slots)
             feeder = asyncio.create_task(feed())
             await asyncio.gather(prepare("ha", None), *(prepare(str(i), i) for i in range(4)))
-            await wait_for(lambda: all(r["frames"] >= 15 and r["keyframes"] >= 2 for r in readers.values()))
+            await wait_for(lambda: all(r["frames"] >= 15 and r["keyframes"] >= (1 if cold_start else 2)
+                                       for r in readers.values()))
+            if cold_start:
+                # The only first IDR has an AUD, in-band parameter sets and
+                # FU-A slices; every actual PyAV decoder got it without
+                # waiting for a later IDR or reopening the source.
+                assert sent_frames < len(encoded)
+                assert all(r["keyframes"] == 1 for r in readers.values())
+                return
             initial = {label: {k: rec[k] for k in ("units", "keyframes", "frames")}
                        for label, rec in readers.items()}
             # First recipient exits and reopens its own exact slot. All other
@@ -680,6 +754,7 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
             await wait_for(lambda: readers["1-rejoined"]["frames"] >= 15
                            and readers["1-rejoined"]["keyframes"] >= 2)
             assert all(readers[label]["frames"] > count for label, count in prior.items())
+            assert forced == forced_mid_fu
             assert shim.running and shim.input_rtp_diagnostics()["input_packets"] > sent_frames
             final = {label: {k: rec[k] for k in ("units", "keyframes", "frames")}
                      for label, rec in readers.items()}
@@ -689,6 +764,8 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
                     "initial": initial, "final": final,
                 }, sort_keys=True))
         finally:
+            release_mid.set()
+            start_feed.set()
             # Let pending reads resolve while the feeder runs; then deactivate
             # all sinks before closing and joining every exact PyAV owner.
             for record in readers.values():

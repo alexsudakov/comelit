@@ -106,7 +106,7 @@ def test_fu_a_fragmented_idr_bootstrap_replays_complete_access_unit():
     protocol, _rewriter, _ha, late = _protocol()
     sps = _rtp_packet(10, 90_000, _stap_a(b"\x67\x64", b"\x68\xee"), marker=True)
     fragments = [
-        _rtp_packet(11, 180_000, _fu_a(5, b"start", start=True)),
+        _rtp_packet(11, 180_000, _fu_a(5, b"\x88start", start=True)),
         _rtp_packet(12, 180_000, _fu_a(5, b"middle")),
         _rtp_packet(13, 180_000, _fu_a(5, b"end", end=True), marker=True),
     ]
@@ -457,7 +457,7 @@ def test_activation_bootstrap_is_not_interleaved_by_reentrant_live_packet():
     assert late.packets == [*bootstrap, live]
 
 
-def test_empty_cache_activation_diagnostics_record_current_behavior(caplog):
+def test_empty_cache_activation_reports_pending_boundary(caplog):
     protocol, _rewriter, _ha, late = _protocol()
 
     with caplog.at_level(
@@ -473,8 +473,8 @@ def test_empty_cache_activation_diagnostics_record_current_behavior(caplog):
     assert "bootstrap_has_sps=false" in text
     assert "bootstrap_has_pps=false" in text
     assert "bootstrap_has_complete_idr=false" in text
-    assert "activation_result=activated" in text
-    assert "output_sink_bootstrap_sent port=18099 attempted_packets=0" in text
+    assert "activation_result=pending_au_boundary" in text
+    assert "output_sink_bootstrap_sent port=18099" not in text
 
 
 def test_bootstrap_diagnostics_report_stap_sps_pps_and_complete_fua_idr():
@@ -552,8 +552,8 @@ def test_activation_markers_distinguish_ha_and_miniapp_ports(caplog):
     assert "output_sink_activation port=17999" in text
     assert "activation_result=already_active" in text
     assert "output_sink_activation port=18099" in text
-    assert "activation_result=activated" in text
-    assert "output_sink_bootstrap_sent port=18099" in text
+    assert "activation_result=pending_au_boundary" in text
+    assert "output_sink_bootstrap_sent port=18099" not in text
 
 
 @pytest.mark.parametrize(
@@ -587,9 +587,12 @@ def test_stale_idr_is_not_replayed_after_current_delta_or_late_duplicate(caplog)
         assert protocol.activate_output_port(18099)
     assert late.packets == []
     protocol.datagram_received(later, addr)
-    assert late.packets == [later]
-    assert ha.packets == [original, delta, original, later]
-    assert any("activation_result=activated_live_only" in msg for msg in caplog.messages)
+    assert late.packets == []  # reacquire a fresh boundary after reordering
+    next_au = _rtp_packet(203, 100_800, b"\x41\xc0", marker=True)
+    protocol.datagram_received(next_au, addr)
+    assert late.packets == [next_au]
+    assert ha.packets == [original, delta, original, later, next_au]
+    assert any("activation_result=pending_au_boundary" in msg for msg in caplog.messages)
 
 
 def test_current_bootstrap_contiguous_across_sequence_wrap():
@@ -865,3 +868,219 @@ def test_optional_port_collision_does_not_prevent_required_ha_or_other_viewers()
             await shim.async_stop()
         assert shim.available_output_ports == ()
     asyncio.run(run())
+
+
+def test_pending_join_skips_untouched_fu_tail_and_prejoin_late_packet():
+    protocol, _, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    # A delta AU already in progress, with two fragmented slices.
+    packets = [
+        _rtp_packet(65533, 100, b"\x41\xc0", marker=True),
+        _rtp_packet(65534, 200, _fu_a(1, b"\xc0", start=True)),
+        _rtp_packet(65535, 200, _fu_a(1, b"x", end=True)),
+        _rtp_packet(0, 200, _fu_a(1, b"\x40", start=True)),
+        _rtp_packet(1, 200, _fu_a(1, b"x", end=True), marker=True),
+        _rtp_packet(2, 300, _fu_a(1, b"\xc0", start=True)),
+        _rtp_packet(3, 300, _fu_a(1, b"x", end=True), marker=True),
+    ]
+    for pkt in packets[:2]:
+        protocol.datagram_received(pkt, addr)
+    assert protocol.activate_output_port(18099)
+    assert protocol.activate_output_port(18099)
+    for pkt in packets[2:5]:
+        protocol.datagram_received(pkt, addr)
+    assert not late.packets
+    protocol.datagram_received(packets[5], addr)
+    # An old tail arrives after the new AU began. Only newly joined sink
+    # excludes it; HA remains byte-for-byte unchanged.
+    protocol.datagram_received(packets[4], addr)
+    protocol.datagram_received(packets[6], addr)
+    assert late.packets == packets[5:]
+    assert ha.packets == [*packets[:6], packets[4], packets[6]]
+
+
+def test_cold_pending_join_replays_first_complete_fragmented_idr():
+    protocol, _, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    packets = [
+        _rtp_packet(10, 100, _stap_a(b"\x67\x64", b"\x68\xee")),
+        _rtp_packet(11, 100, _fu_a(5, b"\x88", start=True)),
+        _rtp_packet(12, 100, _fu_a(5, b"x", end=True), marker=True),
+    ]
+    protocol.activate_output_port(18099)
+    for pkt in packets[:-1]:
+        protocol.datagram_received(pkt, addr)
+        assert not late.packets
+    protocol.datagram_received(packets[-1], addr)
+    assert late.packets == ha.packets == packets
+    live = _rtp_packet(13, 200, b"\x41\xc0", marker=True)
+    protocol.datagram_received(live, addr)
+    assert late.packets == [*packets, live]
+
+
+@pytest.mark.parametrize("defect", ["gap", "marker_on_start", "bad_stap", "ssrc", "orphan"])
+def test_pending_join_requires_proven_contiguous_boundary(defect):
+    protocol, _, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    prior = _rtp_packet(10, 100, b"\x41\xc0", marker=True)
+    protocol.datagram_received(prior, addr)
+    protocol.activate_output_port(18099)
+    if defect == "gap":
+        bad = _rtp_packet(12, 200, _fu_a(1, b"\xc0", start=True))
+        boundary = _rtp_packet(13, 200, _fu_a(1, b"x", end=True), marker=True)
+    elif defect == "marker_on_start":
+        bad = _rtp_packet(11, 200, _fu_a(1, b"\xc0", start=True), marker=True)
+        boundary = _rtp_packet(12, 300, b"\x41\xc0", marker=True)
+    elif defect == "bad_stap":
+        bad = _rtp_packet(11, 200, b"\x78\x00\x10\x41", marker=True)
+        boundary = _rtp_packet(12, 300, b"\x41\xc0", marker=True)
+    elif defect == "ssrc":
+        bad = _rtp_packet(11, 200, _fu_a(1, b"\xc0", start=True), ssrc=3)
+        boundary = _rtp_packet(12, 200, _fu_a(1, b"x", end=True), marker=True, ssrc=3)
+    else:
+        bad = _rtp_packet(11, 200, _fu_a(1, b"x"))
+        boundary = _rtp_packet(12, 200, _fu_a(1, b"y", end=True), marker=True)
+    protocol.datagram_received(bad, addr)
+    protocol.datagram_received(boundary, addr)
+    assert not late.packets
+    parsed = h264._parse_rtp(boundary)
+    future = _rtp_packet((parsed.sequence+1)&65535, 400, b"\x41\xc0", marker=True,
+                         ssrc=parsed.ssrc)
+    protocol.datagram_received(future, addr)
+    assert late.packets == [future]
+    assert ha.packets == [prior, bad, boundary, future]
+
+
+@pytest.mark.parametrize("action", ["revoke", "deactivate", "exception"])
+def test_pending_guard_revocation_or_retirement_cannot_send_then_rearm(action):
+    protocol, _, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    current = True
+    def guard():
+        if not current and action == "exception":
+            raise RuntimeError("stale principal")
+        return current
+    first = _rtp_packet(10, 100, _fu_a(1, b"\xc0", start=True))
+    end = _rtp_packet(11, 100, _fu_a(1, b"x", end=True), marker=True)
+    live = _rtp_packet(12, 200, b"\x41\xc0", marker=True)
+    next_live = _rtp_packet(13, 300, b"\x41\xc0", marker=True)
+    protocol.datagram_received(first, addr)
+    assert protocol.activate_output_port(18099, still_current=guard)
+    current = False
+    if action == "deactivate":
+        assert protocol.deactivate_output_port(18099)
+    for pkt in (end, live):
+        protocol.datagram_received(pkt, addr)
+    assert not late.packets
+    assert protocol.activate_output_port(18099, still_current=lambda: True)
+    protocol.datagram_received(next_live, addr)
+    assert late.packets == [next_live]
+    assert ha.packets == [first, end, live, next_live]
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_cold_pending_preserves_aud_and_parameter_order_at_sole_random_access(recovery):
+    protocol, _, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    packets = [
+        _rtp_packet(65533, 100, b"\x09\xf0"),
+        _rtp_packet(65534, 100, b"\x67\x64\x00\x29"),
+        _rtp_packet(65535, 100, b"\x68\xee"),
+    ]
+    if recovery:
+        packets += [
+            _rtp_packet(0, 100, h264.build_recovery_point_sei_nal()),
+            _rtp_packet(1, 100, _fu_a(1, b"\xb8", start=True)),
+            _rtp_packet(2, 100, _fu_a(1, b"x", end=True), marker=True),
+        ]
+    else:
+        packets += [
+            _rtp_packet(0, 100, _fu_a(5, b"\xb8", start=True)),
+            _rtp_packet(1, 100, _fu_a(5, b"x", end=True), marker=True),
+        ]
+    protocol.activate_output_port(18099)
+    for pkt in packets[:-1]:
+        protocol.datagram_received(pkt, addr)
+        assert not late.packets
+    protocol.datagram_received(packets[-1], addr)
+    assert late.packets == ha.packets == packets
+
+
+def test_explicit_activation_preserves_aud_before_inband_parameters():
+    protocol, _, ha, late = _protocol()
+    packets = [
+        _rtp_packet(1, 100, b"\x09\xf0"),
+        _rtp_packet(2, 100, b"\x67\x64"),
+        _rtp_packet(3, 100, b"\x68\xee"),
+        _rtp_packet(4, 100, b"\x65\x88", marker=True),
+    ]
+    for pkt in packets:
+        protocol.datagram_received(pkt, ("127.0.0.1", 1))
+    protocol.activate_output_port(18099)
+    assert late.packets == ha.packets == packets
+
+
+def test_pending_at_marked_parameter_prefix_does_not_lose_sps_pps():
+    protocol, _, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    # Both parameter packets are already present but the IDR is not.
+    packets = [
+        _rtp_packet(1, 100, b"\x67\x64", marker=True),
+        _rtp_packet(2, 100, b"\x68\xee", marker=True),
+        _rtp_packet(3, 200, _fu_a(5, b"\x88", start=True)),
+        _rtp_packet(4, 200, _fu_a(5, b"x", end=True), marker=True),
+    ]
+    for pkt in packets[:2]:
+        protocol.datagram_received(pkt, addr)
+    protocol.activate_output_port(18099)
+    assert not late.packets
+    protocol.datagram_received(packets[2], addr)
+    assert late.packets == packets[:3]
+    protocol.datagram_received(packets[3], addr)
+    assert late.packets == ha.packets == packets
+
+
+def test_parameter_prefix_never_splices_prior_rtp_sequence_epoch():
+    cache = h264._H264BootstrapCache()
+    # Sparse observations can traverse a full wrap without retaining media.
+    old_sps = _rtp_packet(65000, 100, b"\x67\x64", marker=True)
+    cache.observe_packet(old_sps)
+    for seq, ts in ((1000, 200), (20000, 300), (40000, 400), (65000, 500)):
+        cache.observe_packet(_rtp_packet(seq, ts, b"\x41\xc0", marker=True))
+    next_live = h264._parse_rtp(_rtp_packet(65001, 600, b"\x41\xc0", marker=True))
+    assert cache.can_start_live(next_live)
+    assert cache.adjacent_parameter_prefix(next_live) == ()
+    complete = cache.observe_packet(_rtp_packet(65001, 600, b"\x65\x88", marker=True),
+                                    collect_complete=True)
+    assert cache.activation_snapshot(complete) == ()
+
+
+def test_cached_idr_identity_cannot_alias_after_sequence_and_timestamp_reuse():
+    cache = h264._H264BootstrapCache()
+    cache.observe_packet(_rtp_packet(65000, 100, b"\x65\x88", marker=True))
+    assert cache.activation_snapshot()
+    for seq, ts in ((1000, 200), (20000, 300), (40000, 400), (65000, 100)):
+        cache.observe_packet(_rtp_packet(seq, ts, b"\x41\xc0", marker=True))
+    assert cache.activation_snapshot() == ()
+
+
+def test_pending_admission_guard_not_polled_for_every_dropped_fragment():
+    protocol, _, ha, late = _protocol()
+    addr = ("127.0.0.1", 1)
+    calls = 0
+
+    def guard():
+        nonlocal calls
+        calls += 1
+        return True
+
+    protocol.datagram_received(_rtp_packet(1, 100, _fu_a(1, b"\xc0", start=True)), addr)
+    protocol.activate_output_port(18099, still_current=guard)
+    assert calls == 1
+    for sequence in range(2, 102):
+        protocol.datagram_received(_rtp_packet(sequence, 100, _fu_a(1, b"x")), addr)
+    protocol.datagram_received(_rtp_packet(102, 100, _fu_a(1, b"x", end=True), marker=True), addr)
+    assert not late.packets and calls == 1
+    live = _rtp_packet(103, 200, b"\x41\xc0", marker=True)
+    protocol.datagram_received(live, addr)
+    assert late.packets == [live] and calls == 2 and len(ha.packets) == 103

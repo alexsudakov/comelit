@@ -383,7 +383,13 @@ class ComelitAttachedRingMediaTransport:
                 or (still_current is not None and not still_current())
             ):
                 raise ComelitAttachedMediaError("attached_media_not_active")
-            await shim.async_activate_output_port(port)
+            def activation_current() -> bool:
+                return (
+                    self.active and self._video_recovery_shim is shim
+                    and (owner is None or owner is self._owner)
+                    and (still_current is None or still_current())
+                )
+            await shim.async_activate_output_port(port, still_current=activation_current)
 
     async def async_deactivate_miniapp_output(
         self, *, owner: NativeMediaReservation | None = None, slot: int = 0,

@@ -66,7 +66,11 @@ class MiniAppAttachedWebCodecsEntranceLease:
         return bool(self.native_owner.call_handoff)
 
     async def wait_activation(self) -> None:
-        """Wait until consumer readiness and RTP output activation complete."""
+        """Wait until the consumer is ready and its RTP admission is armed.
+
+        With no safe cached bootstrap, the shim waits for an AU boundary;
+        the existing source-open timeout owns teardown if video never arrives.
+        """
         await asyncio.shield(self.activation_task)
 
     def decoder_seed(self) -> bytes | None:
