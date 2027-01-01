@@ -92,6 +92,19 @@ _DOOR_LOG_TARGETS = frozenset({"entrance", "gate"})
 _NATIVE_ENV_PASSTHROUGH = frozenset({"HOME", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"})
 _SUPPORTED_NATIVE_ARCHITECTURES = frozenset({"x86_64", "amd64"})
 _CALL_STATE_TIMEOUT_SECONDS = 120.0
+_PREVIEW_RECOVERY_COOLDOWN_SECONDS = 120.0
+_PREVIEW_RECOVERY_RESULTS = frozenset({
+    "ACCEPTED", "REFUSED_SCOPE", "REFUSED_BUSY", "REFUSED_PENDING", "REFUSED_TRANSPORT",
+})
+_PREVIEW_STEP_RE = re.compile(
+    r"(INVITE|PEER_CAPS|PEER_ACK|RTPC_OPEN|RTPC_REPLY|MEDIA_OPEN) "
+    r"([0-9]{1,6}) ([0-9]{1,6}) (NONE|QUEUED|FLUSHED) "
+    r"(NONE|PREVIEW|CONTROL_ACK|OTHER) (NONE|ZERO|PARTIAL) "
+    r"(NONE|INVITE_ACK|PEER_CAPS|LOCAL_CAPS_ACK|CONTROL|RTPC_OPEN_OK|RTPC_OPEN_REJECT|PEER_RELEASE) "
+    r"([0-9]{1,3}) "
+    r"(NONE|BAD_ENVELOPE|OTHER_SCOPE|ACK_MISMATCH|CAPABILITY_MISMATCH|RTPC_MISMATCH|"
+    r"UNEXPECTED_SCOPED|CONTROL_MISMATCH|WRITE_PENDING) ([0-9]{1,3}) (-1|[0-9]{1,6})"
+)
 _DOOR_LOG_WRITE_RE = re.compile(
     r"^V4_DOOR_OPERATION_WRITE_([1-5])_SENT=(true|false)$"
 )
@@ -813,6 +826,10 @@ class NativeMediaReservation:
         self.stopping = False
         self.released = False
         self.terminal_cause: str | None = None
+        self.preview_preopen_deadline = False
+        self.preview_step_diagnostic = False
+        self.preview_recovery_requested = False
+        self.preview_recovery_result: str | None = None
         # Diagnostic provenance for this reservation, never admission proof.
         self.call_handoff = False
         # A distinct, explicit user operation; never retry an uncertain write.
@@ -966,6 +983,7 @@ class ComelitRingRuntime:
         self._preview_control_process: asyncio.subprocess.Process | None = None
         self._preview_admission_proof: tuple[asyncio.subprocess.Process, str] | None = None
         self._preview_generation = 0
+        self._preview_recovery_last_attempt: float | None = None
         self._preview_owner: NativeMediaReservation | None = None
         self._attached_owner: NativeMediaReservation | None = None
         self._attached_media_busy = asyncio.Event()
@@ -2272,8 +2290,11 @@ class ComelitRingRuntime:
         return self._preview_owner
 
     def _preview_control_ready(self, process: asyncio.subprocess.Process) -> bool:
+        owner = getattr(self, "_preview_owner", None)
+        retiring = (owner is not None and owner.process is process
+                    and getattr(owner, "preview_recovery_result", None) == "ACCEPTED")
         return (
-            process is self._process and process is self._preview_control_process
+            not retiring and process is self._process and process is self._preview_control_process
             and self.listener_ready and not self._stopping
             and not self._stop_unconfirmed and process.returncode is None
             and process.stdin is not None and not process.stdin.is_closing()
@@ -2443,6 +2464,41 @@ class ComelitRingRuntime:
             raise ComelitRingRuntimeError("media_teardown_not_confirmed")
         return owner
 
+    def request_preview_recovery(self, owner: NativeMediaReservation) -> bool:
+        """One cooperative local retirement request, never a stop/kill or OPEN.
+
+        The native loop owns the final call/door/transport admission decision.
+        A refused or lost response is not a retry or a remote release.
+        """
+        if (
+            owner is not self._preview_owner or owner.released or not owner.finished.is_set()
+            or owner.terminal_cause != "STEP_DEADLINE" or not owner.preview_preopen_deadline
+            or not owner.preview_step_diagnostic or owner.preview_recovery_requested
+            or owner.call_handoff or not self.preview_transport_ready
+            or not self._preview_control_ready(owner.process)
+            or self._call_state_tracker().state != "idle" or self.attached_media_busy
+            or self._door_lock.locked()
+        ):
+            return False
+        attached = self.attached_media_owner
+        if attached is not None and not attached.released:
+            return False
+        now = monotonic()
+        previous = self._preview_recovery_last_attempt
+        if previous is not None and now - previous < _PREVIEW_RECOVERY_COOLDOWN_SECONDS:
+            _LOGGER.info("Comelit preview recovery owner=%d outcome=COOLDOWN", owner.generation)
+            return False
+        # Mark intent first: even an ambiguous stdin failure cannot be retried.
+        owner.preview_recovery_requested = True
+        self._preview_recovery_last_attempt = now
+        sent = self._send_media_command(owner, "preview-recover")
+        if not sent:
+            owner.preview_recovery_result = "WRITE_FAILED"
+        _LOGGER.info("Comelit preview recovery owner=%d outcome=%s", owner.generation,
+                     "REQUESTED" if sent else "WRITE_FAILED")
+        self._notify_status()
+        return sent
+
     async def async_stop_preview(self, owner: NativeMediaReservation) -> bool:
         if (
             owner is self._preview_owner and not owner.finished.is_set() and not owner.stopping
@@ -2602,6 +2658,26 @@ class ComelitRingRuntime:
                 owner.finish(released=state != "uncertain")
                 _LOGGER.info("Comelit preview terminal owner=%d cause=%s outcome=%s",
                              owner.generation, owner.terminal_cause, state)
+        elif key in {"P470_PREVIEW_STEP", "P470_PREVIEW_RECOVERY"}:
+            generation, _, detail = value.partition(" ")
+            owner = self._preview_owner
+            if owner is None or owner.process is not process or generation != str(owner.generation):
+                return
+            if key == "P470_PREVIEW_STEP":
+                if owner.finished.is_set() or owner.preview_step_diagnostic:
+                    return
+                match = _PREVIEW_STEP_RE.fullmatch(detail)
+                if match is None or any(int(match[index]) > 600000 for index in (2, 3, 11)) or any(
+                    int(match[index]) > 255 for index in (8, 10)
+                ):
+                    return
+                owner.preview_step_diagnostic = True
+                _LOGGER.info("Comelit preview negotiation owner=%d %s", owner.generation, detail)
+            elif (owner.finished.is_set() and not owner.released and owner.preview_recovery_requested
+                  and owner.preview_recovery_result is None and detail in _PREVIEW_RECOVERY_RESULTS):
+                owner.preview_recovery_result = detail
+                _LOGGER.info("Comelit preview recovery owner=%d outcome=%s", owner.generation, detail)
+                self._notify_status()
         elif key in {"P136_PREVIEW_CAUSE", "P136_PREVIEW_PEER_RELEASE", "P136_PREVIEW_FAILURE"}:
             generation, _, detail = value.partition(" ")
             owner = self._preview_owner
@@ -2619,6 +2695,10 @@ class ComelitRingRuntime:
             if cause is not None:
                 if key == "P136_PREVIEW_CAUSE" and owner.terminal_cause is None:
                     owner.terminal_cause = cause[1]
+                    owner.preview_preopen_deadline = (
+                        cause[1] == "STEP_DEADLINE" and cause[5] == "BEFORE_OPEN"
+                        and cause[6] == "BEFORE_RTP" and not owner.stopping and not owner.ready
+                    )
                     _LOGGER.info("Comelit preview first terminal owner=%d %s", owner.generation, detail)
                 elif key == "P136_PREVIEW_PEER_RELEASE" and cause[1] == "PEER_RELEASE":
                     _LOGGER.info("Comelit preview crossed terminal owner=%d %s", owner.generation, detail)
@@ -3115,8 +3195,14 @@ class ComelitRingRuntime:
     def _door_dispatch_allowed(self, process: asyncio.subprocess.Process) -> bool:
         # READY can remain set while the current child drains its transport.
         proof = self._preview_admission_proof
+        owner = getattr(self, "_preview_owner", None)
+        recovery_pending = (
+            owner is not None and owner.process is process
+            and getattr(owner, "preview_recovery_requested", False)
+            and getattr(owner, "preview_recovery_result", None) in {None, "ACCEPTED", "WRITE_FAILED"}
+        )
         return (
-            process is self._process and process.returncode is None
+            not recovery_pending and process is self._process and process.returncode is None
             and self.listener_ready and not self._stopping
             and not self._stop_unconfirmed
             and not (proof is not None and proof[0] is process and proof[1] == "rotation")

@@ -555,7 +555,12 @@ class ComelitMediaSessionManager:
             # shim resources; unload must not report success while it runs.
             await self._await_pending_stop()
             try:
-                await self._transport.async_stop()
+                # This old preview was locally retired through the exact #470
+                # recovery gate; no old owner or local cleanup remains pending.
+                # The remote-release flag stays false; attached shutdown and
+                # the listener's ordinary unload still have to complete.
+                if not getattr(self._transport, "preview_recovery_shutdown_confirmed", False):
+                    await self._transport.async_stop()
                 if self._transport.active:
                     raise ComelitMediaSessionError("media_stop_not_confirmed")
             except Exception as exc:
@@ -721,6 +726,16 @@ class ComelitMediaSessionManager:
             self._teardown_unconfirmed = True
             self._set_phase(MEDIA_PHASE_ERROR)
             self._notify_diagnostic_terminal()
+            # This is the failed-start path only. Transport rechecks exact
+            # owner and positive local cleanup; there is no recovery if stop
+            # is still pending or a different operation is shutting down.
+            if (not self._shutdown_requested and stop_task.done()
+                    and (self._stop_task is None or self._stop_task is stop_task)
+                    and all(task is None or task.done() for task in (
+                        self._expiry_task, self._watchdog_task))):
+                request = getattr(self._transport, "request_failed_preview_recovery", None)
+                if callable(request):
+                    request()
             return
 
         self._teardown_unconfirmed = False

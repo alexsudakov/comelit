@@ -14,7 +14,7 @@ from .ring_shadow import (
     RingShadowHook,
     SHADOW_OWNER_LISTENER,
 )
-from .runtime import ComelitRingRuntime
+from .runtime import ComelitRingRuntime, NativeMediaReservation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -331,6 +331,18 @@ class ComelitRuntimeSupervisor:
             return await self._runtime.async_open_door(DOOR_GATE, event_id=event_id)
         finally:
             self._lifecycle_lock.release()
+
+    def request_preview_recovery(self, owner: NativeMediaReservation) -> bool:
+        """Admit only a nonblocking cooperative request on the current listener.
+
+        No sleep, wait for a competing Door/lifecycle operation, force-stop or
+        reconnect here. The native event loop is the final arbitration point;
+        the existing supervisor reconnects only after actual process exit.
+        """
+        if (self._lifecycle_lock.locked() or self._shutdown_requested or self._stopping
+                or self._attached_stop_recovery_required or not self.running):
+            return False
+        return self._runtime.request_preview_recovery(owner)
 
     async def async_recover_attached_media_stop_failure(self) -> None:
         """Recycle the listener after attached media stop was not confirmed."""
