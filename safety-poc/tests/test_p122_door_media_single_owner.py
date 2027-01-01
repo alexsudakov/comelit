@@ -400,74 +400,9 @@ class DoorMediaSingleOwnerContracts(unittest.TestCase):
         self.assertEqual(result["state"], "FAILED_SAFE")
         self.assertEqual(events, [])
 
-    def test_listener_door_active_then_media_pause_keeps_one_owner(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        supervisor._set_state(module.LISTENER_STATE_READY)
-        async def race() -> None:
-            await asyncio.gather(
-                supervisor.async_open_entrance_door(None),
-                supervisor.async_pause_for_media(),
-            )
-        asyncio.run(race())
-        self.assertLessEqual(meter.maximum, 1)
 
-    def test_media_first_then_listener_door_fails_without_listener_start(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        async def run() -> None:
-            await supervisor.async_pause_for_media()
-            with self.assertRaises(RuntimeError):
-                await supervisor.async_open_entrance_door(None)
-        asyncio.run(run())
-        self.assertEqual(runtime.open_calls, 0)
-        self.assertEqual(runtime.start_calls, 0)
-        self.assertLessEqual(meter.maximum, 1)
 
-    def test_entrance_door_during_active_media_uses_media_transport(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        media = _MediaTransportOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        async def run() -> dict[str, object]:
-            await supervisor.async_pause_for_media()
-            return await supervisor.async_open_entrance_door(media)
-        result = asyncio.run(run())
-        self.assertEqual(result["path"], "ON_DEMAND_MEDIA_SINGLE")
-        self.assertEqual(media.open_calls, 1)
-        self.assertEqual(runtime.open_calls, 0)
-        self.assertEqual(runtime.start_calls, 0)
 
-    def test_gate_during_media_fails_closed_and_button_maps_to_ha_error(self) -> None:
-        module = _load_supervisor_module()
-        events: list[str] = []
-        meter = OwnerMeter()
-        runtime = _RuntimeOwner(events, meter)
-        supervisor = module.ComelitRuntimeSupervisor(object(), runtime, entry=_Entry(events))
-        async def direct() -> None:
-            await supervisor.async_pause_for_media()
-            with self.assertRaisesRegex(RuntimeError, "media_owns_connection"):
-                await supervisor.async_open_gate_door()
-        asyncio.run(direct())
-        button_module, HomeAssistantError = _load_button_module()
-        async def raise_media_owner() -> None:
-            raise RuntimeError("media_owns_connection")
-        fake_supervisor = types.SimpleNamespace(
-            media_paused=True,
-            async_add_status_listener=lambda callback: lambda: None,
-            async_open_gate_door=raise_media_owner,
-        )
-        button = button_module.ComelitGateDoorButton(object(), fake_supervisor)
-        with self.assertRaises(HomeAssistantError):
-            asyncio.run(button.async_press())
 
     def test_reconnect_cannot_start_on_top_of_in_flight_door(self) -> None:
         module = _load_supervisor_module()
@@ -527,86 +462,7 @@ class DoorMediaSingleOwnerContracts(unittest.TestCase):
         self.assertEqual(runtime.start_calls, 1)
         self.assertLessEqual(meter.maximum, 1)
 
-    def test_p122_write_count_values_are_preserved_and_fail_closed(self) -> None:
-        module = _load_media_transport_module()
-        original_kill = module.os.kill
-        observed: dict[str, dict[str, object]] = {}
-        kill_events: list[tuple[int, signal.Signals | int]] = []
-        module.os.kill = lambda pid, sig: kill_events.append((pid, sig))
-        try:
-            for value in ("0", "1", "2", "5", "abc"):
-                transport = module.ComelitEntranceMediaTransport.__new__(
-                    module.ComelitEntranceMediaTransport
-                )
-                transport._door_lock = asyncio.Lock()
-                transport._process = types.SimpleNamespace(pid=123, returncode=None)
-                transport._media_active = asyncio.Event()
-                transport._media_active.set()
-                transport._door_result_future = None
-                transport._door_diagnostics = {}
-                transport._hass = types.SimpleNamespace(bus=_Bus())
-                transport._remember_native_marker = lambda line: None
-                transport._observe_latency_marker = lambda line: None
-                transport._observe_native_stage_marker = lambda line: None
-                lines = [
-                    "P122_ONDEMAND_DOOR_SENT=true",
-                    f"P122_ONDEMAND_DOOR_WRITE_COUNT={value}",
-                    "P122_ONDEMAND_DOOR_RESULT=UNKNOWN_OUTCOME",
-                ]
-                async def run_one() -> dict[str, object]:
-                    task = asyncio.create_task(transport.async_open_door())
-                    await asyncio.sleep(0)
-                    await transport._async_read_output(_ReadProcess(lines))
-                    return await task
-                observed[value] = asyncio.run(run_one())
-        finally:
-            module.os.kill = original_kill
 
-        self.assertEqual(observed["0"]["write_count"], 0)
-        self.assertFalse(observed["0"]["one_shot_sequence_sent"])
-        self.assertEqual(observed["1"]["write_count"], 1)
-        self.assertTrue(observed["1"]["one_shot_sequence_sent"])
-        for value in ("2", "5"):
-            self.assertEqual(observed[value]["write_count"], int(value))
-            self.assertFalse(observed[value]["one_shot_sequence_sent"])
-            self.assertFalse(observed[value]["protocol_acked"])
-            self.assertEqual(observed[value]["state"], "UNKNOWN_OUTCOME")
-        self.assertIsNone(observed["abc"]["write_count"])
-        self.assertFalse(observed["abc"]["one_shot_sequence_sent"])
-        self.assertEqual(len(kill_events), 5)
-
-    def test_no_automatic_retry_after_ambiguous_media_door_outcome(self) -> None:
-        module = _load_media_transport_module()
-        original_kill = module.os.kill
-        kill_events: list[tuple[int, signal.Signals | int]] = []
-        module.os.kill = lambda pid, sig: kill_events.append((pid, sig))
-        try:
-            transport = module.ComelitEntranceMediaTransport.__new__(
-                module.ComelitEntranceMediaTransport
-            )
-            transport._door_lock = asyncio.Lock()
-            transport._process = types.SimpleNamespace(pid=123, returncode=None)
-            transport._media_active = asyncio.Event()
-            transport._media_active.set()
-            transport._door_result_future = None
-            transport._door_diagnostics = {}
-            transport._hass = types.SimpleNamespace(bus=_Bus())
-            transport._remember_native_marker = lambda line: None
-            transport._observe_latency_marker = lambda line: None
-            transport._observe_native_stage_marker = lambda line: None
-            async def run_one() -> dict[str, object]:
-                task = asyncio.create_task(transport.async_open_door())
-                await asyncio.sleep(0)
-                await transport._async_read_output(
-                    _ReadProcess(["P122_ONDEMAND_DOOR_RESULT=UNKNOWN_OUTCOME"])
-                )
-                return await task
-            result = asyncio.run(run_one())
-        finally:
-            module.os.kill = original_kill
-        self.assertEqual(result["state"], "UNKNOWN_OUTCOME")
-        self.assertFalse(result["automatic_retry_allowed"])
-        self.assertEqual(len(kill_events), 1)
 
     def test_static_dispatch_shape_still_uses_supervisor_arbiter(self) -> None:
         self.assertIn("await self._supervisor.async_open_entrance_door(", self.button)

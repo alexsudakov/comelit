@@ -120,19 +120,20 @@ def test_a_cancelled_pending_start_keeps_admission_closed_until_proof() -> None:
         # The native child was never assigned and no marker ran, yet the
         # manager must still refuse a second owner while the stop is unproven.
         assert manager.status()["phase"] != "inactive"
-        with pytest.raises(media_session.ComelitMediaSessionError) as exc:
-            await manager.async_acquire(panel="entrance", reason="camera_view")
-        assert str(exc.value) == "media_teardown_unconfirmed"
-
+        # Unified admission may wait on the manager lock. It must not
+        # enter transport while the previous reservation cleanup is pending.
+        follow_up = asyncio.create_task(
+            manager.async_acquire(panel="entrance", reason="camera_view")
+        )
+        await _settle()
+        assert transport.events == ["start_enter", "stop_enter"]
+        assert not follow_up.done()
         transport.stop_release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(start, 2)
-        assert transport.events == ["start_enter", "stop_enter", "stop_exit"]
-        assert transport.active is False
-
-        # Only a confirmed teardown admits the next owner.
         transport.start_release.set()
-        await manager.async_acquire(panel="entrance", reason="camera_view")
+        await asyncio.wait_for(follow_up, 2)
+        assert transport.events[:3] == ["start_enter", "stop_enter", "stop_exit"]
         assert transport.active is True
         assert transport.events.count("start_enter") == 2
 

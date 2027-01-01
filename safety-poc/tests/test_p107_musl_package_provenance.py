@@ -629,63 +629,23 @@ class P107MuslPackageProvenanceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assertEqual(corrupted_head_sha, HEAD_P116_SOURCE_SHA256)
 
-    def test_p106_terminal_classes_are_diagnostic_allowlist_only(self) -> None:
-        pattern = _marker_value_pattern(self.transport_source)
-        self.assertIsNotNone(pattern.fullmatch("EXPECTED_TERMINAL_SHUTDOWN"))
-        self.assertIsNotNone(pattern.fullmatch("FATAL"))
-        self.assertIsNone(pattern.fullmatch("UNBOUNDED_ARBITRARY_VALUE"))
-        self.assertEqual(self.transport_source.count("EXPECTED_TERMINAL_SHUTDOWN"), 1)
-        self.assertEqual(self.transport_source.count("FATAL"), 1)
-        for node in ast.walk(self.transport_tree):
-            if not isinstance(node, ast.If):
-                continue
-            condition = ast.get_source_segment(self.transport_source, node.test) or ""
-            self.assertNotIn("EXPECTED_TERMINAL_SHUTDOWN", condition)
-            self.assertNotIn("FATAL", condition)
 
     def test_media_lifecycle_invariants_remain_static(self) -> None:
         source = self.transport_source
-        self.assertEqual(source.count("async_negotiate_p2p("), 1)
-        self.assertEqual(source.count("asyncio.create_subprocess_exec("), 1)
-        self.assertIn('line == "P80_MEDIA_ACTIVE=true"', source)
+        self.assertNotIn("async_negotiate_p2p(", source)
+        self.assertNotIn("asyncio.create_subprocess_exec(", source)
+        self.assertNotIn("os.kill(", source)
+        self.assertIn("self._runtime.request_preview(", source)
+        self.assertIn("self._runtime.async_stop_preview(owner)", source)
         self.assertIn('line == "P80_VIDEO_RTP_FORWARDING=PASS"', source)
         self.assertIn('line == "P80_AUDIO_RTP_FORWARDING=PASS"', source)
-        self.assertEqual(source.count("async def async_open_door("), 1)
-        self.assertIn("os.kill(process.pid, signal.SIGUSR1)", source)
-        self.assertIn('"automatic_retry_allowed": False', source)
-        self.assertIn('"physical_effect_asserted": False', source)
-        self.assertIn('"path": "ON_DEMAND_MEDIA_SINGLE"', source)
-        for forbidden in (
-            "for attempt",
-            "force_refresh=True",
-            "create_door_message",
-            "homeassistant.restart",
-            "systemctl",
-            'panel == "gate"',
-            'panel != "entrance"',
-            "LEN=24",
-            "async_pause_for_media",
-            "async_resume_after_media",
-        ):
-            if forbidden == 'panel != "entrance"':
-                self.assertIn(forbidden, source)
-            else:
-                self.assertNotIn(forbidden, source)
+        self.assertNotIn('return await self._runtime.async_open_door("entrance"', source)
+        self.assertIn('panel != "entrance"', source)
+        for forbidden in ("for attempt", "force_refresh=True", "create_door_message",
+                          "homeassistant.restart", "systemctl", "LEN=24",
+                          "async_pause_for_media", "async_resume_after_media"):
+            self.assertNotIn(forbidden, source)
 
-    def test_native_gate_still_hashes_before_launch(self) -> None:
-        gate_start = self.transport_source.index("def _native_gate() -> None:")
-        gate_end = self.transport_source.index(
-            "\n\n\nclass ComelitEntranceMediaTransport", gate_start
-        )
-        gate = self.transport_source[gate_start:gate_end]
-        self.assertIn("actual_sha256 = _sha256_file(_MEDIA_NATIVE_BINARY)", gate)
-        self.assertIn("media_native_binary_sha256_mismatch", gate)
-        cycle_start = self.transport_source.index("async def _async_run_cycle(self) -> None:")
-        cycle = self.transport_source[cycle_start:]
-        self.assertLess(
-            cycle.index("await self._hass.async_add_executor_job(_native_gate)"),
-            cycle.index("asyncio.create_subprocess_exec("),
-        )
 
 
 if __name__ == "__main__":

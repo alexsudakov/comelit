@@ -1042,24 +1042,12 @@ class RingShadowController:
         self._media_active_call_init_count = 0
         self._video_packets_at_last_media_call_init: int | None = None
         self._video_progress_after_last_media_call_init = False
-        # Injected by the media transport; this module must stay dependency-free
-        # for the static shadow critical-path contract.
-        self._ring_episode = None
-
-    def attach_ring_episode(self, ledger: object) -> None:
-        """Attach an externally created diagnostics ledger (read-only sink)."""
-        self._ring_episode = ledger
-
     def observe_native_line(self, owner: str, line: str) -> None:
         batcher = self._batchers.get(owner)
         if batcher is None:
             return
         if owner == SHADOW_OWNER_MEDIA:
             self._observe_media_continuity_line(line)
-            if self._ring_episode is not None:
-                self._ring_episode.observe_native_line(
-                    line, self._owner_generation.get(owner, 0)
-                )
         self._observe_probe_line_guarded(owner, line)
         batches = batcher.observe(line)
         if line in SHADOW_REMOTE_RELEASE_LINES:
@@ -1154,8 +1142,6 @@ class RingShadowController:
                 self._video_progress_after_last_media_call_init = False
             self._owner_generation[owner] = self._owner_generation.get(owner, 0) + 1
             owner_generation = (owner, self._owner_generation[owner])
-            if owner == SHADOW_OWNER_MEDIA and self._ring_episode is not None:
-                self._ring_episode.note_media_start(self._owner_generation[owner])
             self._owner_running[owner] = True
             other_owner = (
                 SHADOW_OWNER_MEDIA
@@ -1204,50 +1190,6 @@ class RingShadowController:
             self._media_active_call_init_count = 0
             self._video_packets_at_last_media_call_init = None
             self._video_progress_after_last_media_call_init = False
-            if self._ring_episode is not None:
-                self._ring_episode.reset()
-
-    def note_native_exit(self, owner: str, returncode: int) -> None:
-        if owner == SHADOW_OWNER_MEDIA and self._ring_episode is not None:
-            self._ring_episode.note_native_exit(
-                returncode, self._owner_generation.get(owner, 0)
-            )
-
-    def note_stop_reason(self, owner: str, reason: str) -> None:
-        if owner == SHADOW_OWNER_MEDIA and self._ring_episode is not None:
-            self._ring_episode.note_stop_reason(
-                reason, self._owner_generation.get(owner, 0)
-            )
-
-    def note_teardown(
-        self, owner: str, confirmed: bool
-    ) -> tuple[int, int] | None:
-        if owner == SHADOW_OWNER_MEDIA and self._ring_episode is not None:
-            return self._ring_episode.note_teardown(
-                confirmed, self._owner_generation.get(owner, 0)
-            )
-        return None
-
-    def seal_episode(
-        self,
-        owner: str,
-        reason: str,
-        handle: tuple[int, int] | None,
-    ) -> None:
-        if (
-            owner != SHADOW_OWNER_MEDIA
-            or self._ring_episode is None
-            or handle is None
-        ):
-            return
-        generation, episode_id = handle
-        self._ring_episode.seal_episode(reason, generation, episode_id)
-
-    def note_listener_resume(self, owner: str, resumed: bool) -> None:
-        if owner == SHADOW_OWNER_MEDIA and self._ring_episode is not None:
-            self._ring_episode.note_listener_resume(
-                resumed, self._owner_generation.get(owner, 0)
-            )
 
     def reset(self) -> None:
         self._batchers = {
@@ -1275,8 +1217,6 @@ class RingShadowController:
         self._media_active_call_init_count = 0
         self._video_packets_at_last_media_call_init = None
         self._video_progress_after_last_media_call_init = False
-        if self._ring_episode is not None:
-            self._ring_episode.reset()
 
     def note_watchdog_boundary_crossed(self, owner: str) -> None:
         self._guard.note_watchdog_boundary_crossed(owner)
@@ -1398,11 +1338,7 @@ class RingShadowController:
                 "probe_protocol_write_performed": False,
                 "production_effect": False,
             },
-            "ring_episode": (
-                self._ring_episode.snapshot()
-                if self._ring_episode is not None
-                else {"production_effect": False, "protocol_write_performed": False}
-            ),
+            "ring_episode": {"production_effect": False, "protocol_write_performed": False},
             "unresolved_reason": tuple(
                 decision["reason"]
                 for decision in tuple(decision.as_dict() for decision in self._decisions)
@@ -1478,31 +1414,6 @@ class RingShadowHook:
     def note_watchdog_boundary_crossed(self) -> None:
         """Record the real call-state watchdog boundary diagnostically only."""
         self._invoke("note_watchdog_boundary_crossed")
-
-    def note_native_exit(self, returncode: int) -> None:
-        self._invoke("note_native_exit", returncode)
-
-    def note_stop_reason(self, reason: str) -> None:
-        self._invoke("note_stop_reason", reason)
-
-    def note_teardown(self, confirmed: bool) -> tuple[int, int] | None:
-        handle = self._invoke("note_teardown", confirmed)
-        if (
-            isinstance(handle, tuple)
-            and len(handle) == 2
-            and type(handle[0]) is int
-            and type(handle[1]) is int
-        ):
-            return handle
-        return None
-
-    def seal_episode(
-        self, reason: str, handle: tuple[int, int] | None
-    ) -> None:
-        self._invoke("seal_episode", reason, handle)
-
-    def note_listener_resume(self, resumed: bool) -> None:
-        self._invoke("note_listener_resume", resumed)
 
     @property
     def latched(self) -> bool:

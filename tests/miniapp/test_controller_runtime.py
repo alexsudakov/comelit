@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import importlib.util
 import json
+from itertools import count
 import logging
 from pathlib import Path
 import re
@@ -52,6 +53,10 @@ async def _async_request_stream(hass, entity_id, fmt):
 
 _install_module("homeassistant").__path__ = []
 _install_module("homeassistant.components").__path__ = []
+
+
+class _ClientError(Exception):
+    """Distinct aiohttp transport error, not a catch-all Exception."""
 
 
 class _HTTPException(Exception):
@@ -137,7 +142,7 @@ _aiohttp_web = types.SimpleNamespace(
 )
 _install_module(
     "aiohttp",
-    ClientError=Exception,
+    ClientError=_ClientError,
     ClientSession=object,
     ClientTimeout=lambda **kwargs: kwargs,
     WSMsgType=types.SimpleNamespace(
@@ -180,7 +185,13 @@ _install_module(
     "homeassistant.components.http",
     HomeAssistantView=object,
     StaticPathConfig=lambda *args, **kwargs: (args, kwargs),
-)
+).__path__ = []
+_install_module("homeassistant.components.http.const",
+                KEY_HASS_REFRESH_TOKEN_ID="hass_refresh_token_id")
+_install_module("homeassistant.components.http.auth_util",
+                async_user_not_allowed_do_auth=lambda hass, user, request: (
+                    None if user.is_active else "User is not active"
+                ))
 _install_module("homeassistant.components.frontend", add_extra_js_url=lambda *_: None)
 _install_module(
     "homeassistant.components.stream",
@@ -321,6 +332,13 @@ diagnostics_mod = _load(
 webcodecs_mod = _load(
     MINIAPP_ROOT / "webcodecs.py",
     "custom_components.comelit.miniapp.webcodecs",
+)
+# The helper is imported under multiple test identities. Bind the new
+# session module to this helper's isolated aiohttp/controller stubs too.
+_miniapp.webcodecs = webcodecs_mod
+_miniapp.webcodecs_session = _load(
+    MINIAPP_ROOT / "webcodecs_session.py",
+    "custom_components.comelit.miniapp.webcodecs_session",
 )
 views_mod = _load(
     MINIAPP_ROOT / "views.py",
@@ -484,6 +502,10 @@ class FakeServices:
         self.calls.append((domain, service, data, blocking))
 
 
+_HA_TEST_REFRESH_TOKENS = {}
+_HA_TEST_TOKEN_COUNTER = count()
+
+
 class FakeHass:
     def __init__(
         self,
@@ -497,6 +519,7 @@ class FakeHass:
         self.label_registry = FakeLabelRegistry(labels)
         self.services = FakeServices()
         self.cameras = {}
+        self.auth = types.SimpleNamespace(async_get_refresh_token=_HA_TEST_REFRESH_TOKENS.get)
         self.data = {}
         self.bus = types.SimpleNamespace(async_fire=lambda *args, **kwargs: None)
 
@@ -726,6 +749,49 @@ def test_media_proxy_tail_is_closed_set():
     ):
         with pytest.raises(controller_mod.MiniAppOperationError, match="unsupported"):
             controller.resolve_media_upstream_path(media_id, token, unsafe)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "expected_type"),
+    [(_ClientError, _HTTPBadGateway),
+     (TimeoutError, _HTTPGatewayTimeout),
+     (asyncio.CancelledError, asyncio.CancelledError)],
+)
+def test_media_proxy_upstream_error_and_cancellation(monkeypatch, error_type, expected_type):
+    controller, _ = _controller()
+    token, session = controller.sessions.create(424242, 12345678)
+    media_id = controller.media_grants.create(
+        token, "/api/hls/deadbeef/", session.expires_at,
+    )
+    request = _FakeRequest({}, token=token)
+    request.query_string = ""
+    error = error_type("synthetic upstream failure")
+    attempted = []
+
+    class Context:
+        async def __aenter__(self):
+            raise error
+
+        async def __aexit__(self, *args):
+            raise AssertionError("entry failed; no context was acquired")
+
+    class Client:
+        def get(self, url, *, headers, allow_redirects):
+            attempted.append((url, headers, allow_redirects))
+            return Context()
+
+    monkeypatch.setattr(views_mod, "async_get_clientsession", lambda hass: Client())
+    view = views_mod.MiniAppMediaView(controller)
+    with pytest.raises(expected_type) as caught:
+        asyncio.run(view.get(request, media_id, "master_playlist.m3u8"))
+    assert attempted == [(
+        "http://127.0.0.1:8123/api/hls/deadbeef/master_playlist.m3u8", {}, False,
+    )]
+    if expected_type is asyncio.CancelledError:
+        assert caught.value is error
+    else:
+        assert caught.value.status == expected_type.status
+        assert caught.value.__cause__ is error
 
 
 def test_webrtc_surveillance_camera_allows_ordinary_labeled_camera():
@@ -1732,12 +1798,17 @@ class _HAEntranceRequest(dict):
 
     def __init__(self, *, allow=True, signed=True, same_origin=True):
         super().__init__(hass_user=types.SimpleNamespace(
+            id="ha-fixture-user",
+            is_active=True,
             permissions=types.SimpleNamespace(
                 check_entity=lambda entity, policy: (
                     allow and entity == "camera.comelit_entrance" and policy == "read"
                 ),
             ),
         ))
+        token_id = f"token-{next(_HA_TEST_TOKEN_COUNTER)}"
+        self["hass_refresh_token_id"] = token_id
+        _HA_TEST_REFRESH_TOKENS[token_id] = types.SimpleNamespace(user=self["hass_user"])
         self.query = {"authSig": "native-signature"} if signed else {}
         self.headers = {"Origin": f"https://{self.host}" if same_origin else "https://other.invalid"}
 
@@ -1970,7 +2041,7 @@ def test_webcodecs_entrance_live_path_uses_manager_local_sdp_and_releases(monkey
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -2015,8 +2086,8 @@ def test_webcodecs_preview_owner_loss_before_rtp_retires_exact_session(monkeypat
     token, _session = controller.sessions.create(424242, 12345678)
     view = views_mod.MiniAppCameraWebCodecsView(controller)
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.01)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.01)
 
     async def run():
         source_waiting = asyncio.Event()
@@ -2044,7 +2115,7 @@ def test_webcodecs_preview_owner_loss_before_rtp_retires_exact_session(monkeypat
                     await allow_source_cleanup.wait()
             return Source()
 
-        monkeypatch.setattr(views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+        monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
         with _MSEWebSocketPatch(
             monkeypatch,
             _FakeWSMessage(views_mod.WSMsgType.TEXT, '{"type":"webcodecs","value":"h264"}'),
@@ -2081,7 +2152,7 @@ def test_webcodecs_entrance_eos_reports_call_handoff_after_a_ring(monkeypatch):
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -2129,7 +2200,7 @@ def test_attached_webcodecs_active_ring_selects_miniapp_sdp_without_second_media
     asyncio.run(activate_ring())
     start_calls_before_viewer = coordinator.attached_transport.start_calls
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -2198,7 +2269,7 @@ def test_attached_webcodecs_waits_for_proven_random_access(monkeypatch, start_ki
             monkeypatch, _attached_command(), messages=("wait_forever",),
         ):
             monkeypatch.setattr(
-                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp,
+                views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp,
             )
             view = views_mod.MiniAppCameraWebCodecsView(controller)
             await view.get(_mse_request(controller, token), "camera.comelit_entrance")
@@ -2297,7 +2368,7 @@ def test_attached_call_end_requires_exact_explicit_command(
     opened = asyncio.Event()
     if followup == "activity_timeout":
         monkeypatch.setattr(
-            views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
+            views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
         )
 
     async def end_call(owner):
@@ -2345,7 +2416,7 @@ def test_attached_call_end_requires_exact_explicit_command(
         ):
             monkeypatch.setattr(_CaptureWebSocket, "__anext__", next_after_admission)
             monkeypatch.setattr(
-                views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
+                views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp
             )
             if host == "ha":
                 view = views_mod.HAEntranceWebCodecsView(controller)
@@ -2367,7 +2438,7 @@ def test_attached_call_end_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         reason = "intercom_media_ended" if hangup else "client_close"
-        if followup == "unconfirmed":
+        if followup == "unconfirmed" and hangup:
             reason = "intercom_media_uncertain"
         assert len(summaries) == 1 and f"reason={reason}" in summaries[0]
     if followup == "activity_timeout":
@@ -2376,19 +2447,22 @@ def test_attached_call_end_requires_exact_explicit_command(
             if "COMELIT_MINIAPP_WEBCODECS_SUMMARY" in record.getMessage()
         ]
         assert len(summaries) == 1 and "reason=viewer_inactive" in summaries[0]
-    assert len(sent) == int(expected)
+    assert len(sent) == int(expected and hangup)
     result_type = "hangup_result" if hangup else "app_exit_result"
     results = [r for r in _json_texts(_CaptureWebSocket.instances[-1])
                if r["type"] == result_type]
-    assert results == (
-        [{"type": result_type, "released": expected and followup != "unconfirmed"}]
-        if expected or followup == "permission_revoked" else []
-    )
+    result = {
+        "type": result_type,
+        "released": expected and (not hangup or followup != "unconfirmed"),
+    }
+    if expected and not hangup:
+        result["release_scope"] = "viewer"
+    assert results == ([result] if expected or followup == "permission_revoked" else [])
     if expected:
         action = message["type"]
         assert caplog.text.count(f"call_exit received={action} attached=True") == 1
         if followup != "cancel_result":
-            released = followup != "unconfirmed"
+            released = not hangup or followup != "unconfirmed"
             assert f"call_exit {action} released={released} sent=True" in caplog.text
     assert coordinator.attached_session.status()["leases"] == {"camera_view": 1}
 
@@ -2418,7 +2492,7 @@ def test_attached_webcodecs_close_preserves_camera_view_until_final_owner(monkey
             messages=(_FakeWSMessage(views_mod.WSMsgType.CLOSE),),
         ):
             monkeypatch.setattr(
-                views_mod.webcodecs_mod,
+                views_mod.webcodecs_session_mod.webcodecs_mod,
                 "open_h264_sdp_access_unit_source",
                 slow_sdp,
             )
@@ -2456,7 +2530,7 @@ def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_termina
         raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         failing_sdp,
     )
@@ -2474,7 +2548,7 @@ def test_attached_webcodecs_source_failure_and_second_viewer_use_bounded_termina
     )
 
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
 
     async def session_limited():
         lease = await registry.acquire("camera.comelit_entrance")
@@ -2521,7 +2595,7 @@ def test_attached_webcodecs_transport_close_after_source_open_is_terminal_reason
 
     asyncio.run(activate_ring())
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         closing_after_open,
     )
@@ -2658,7 +2732,7 @@ def test_webcodecs_entrance_client_close_releases_manager_immediately(monkeypatc
         return _SlowSource([])
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         slow_sdp,
     )
@@ -2685,7 +2759,7 @@ def test_webcodecs_view_happy_path_secret_free_logs_and_messages(monkeypatch, ca
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), fixture_url)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         _single_webcodecs_source,
     )
@@ -2768,7 +2842,7 @@ def test_webcodecs_non_rtsp_unit_too_large_duration_and_source_failure(monkeypat
 
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         too_large,
     )
@@ -2793,7 +2867,7 @@ def test_webcodecs_non_rtsp_unit_too_large_duration_and_source_failure(monkeypat
         raise webcodecs_mod.WebCodecsSourceError("source_open_failed")
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         failing,
     )
@@ -2824,9 +2898,9 @@ def test_webcodecs_non_rtsp_unit_too_large_duration_and_source_failure(monkeypat
         return _SlowSource([unit async for unit in _single_webcodecs_unit(_source)])
 
     session.expires_at = int(time.time()) + 60
-    monkeypatch.setattr(views_mod.webcodecs_mod, "WEBCODECS_MAX_SESSION_SECONDS", 0.01)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_MAX_SESSION_SECONDS", 0.01)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         slow_after_one,
     )
@@ -2847,7 +2921,7 @@ def test_webcodecs_session_limit_and_backlog_cleanup(monkeypatch):
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
     async def session_limited():
@@ -2883,7 +2957,7 @@ def test_webcodecs_session_limit_and_backlog_cleanup(monkeypatch):
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         many_units,
     )
@@ -2906,7 +2980,7 @@ def test_webcodecs_send_connection_error_keeps_unproven_peer_reason(monkeypatch,
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         _single_webcodecs_source,
     )
@@ -3164,9 +3238,11 @@ def test_webcodecs_zero_transcode_and_no_forbidden_media_paths_static():
     )[1].split("class MiniAppCameraDiagnosticsView", 1)[0]
 
     forbidden_backend = ("decode(", "libx264", "scale=", "async_request_stream", "HLS_PROVIDER")
+    session = _read_file("custom_components/comelit/miniapp/webcodecs_session.py")
     for token in forbidden_backend:
         assert token not in backend
         assert token not in view_slice
+        assert token not in session
     assert "container.demux(video_stream)" in backend
     assert "import av" in backend
 
@@ -3770,12 +3846,13 @@ class _FakeAttachedRuntime:
 
 class _FakeAttachedShim:
     def __init__(self):
+        self.available_output_ports = (18099, 18399, 18499, 18599)
         self.activations: list[int] = []
         self.deactivations: list[int] = []
         self.deactivate_error: Exception | None = None
         self.events: list[str] | None = None
 
-    async def async_activate_output_port(self, port):
+    async def async_activate_output_port(self, port, *, still_current=None):
         if self.events is not None:
             self.events.append("shim_activate_output_port")
         self.activations.append(port)
@@ -4087,6 +4164,7 @@ class _FakeAttachedTransport:
         self.fail_next_start: str | None = None
         self.fail_next_activate: str | None = None
         self.miniapp_sink_active = False
+        self.miniapp_active_slots: set[int] = set()
         self.events: list[str] = []
 
     async def async_start(self, panel, *, owner=None):
@@ -4108,8 +4186,19 @@ class _FakeAttachedTransport:
         self.local_sdp_ready = False
         self.miniapp_local_sdp_ready = False
         self.miniapp_sink_active = False
+        self.miniapp_active_slots.clear()
 
-    async def async_activate_miniapp_output(self, *, owner, still_current):
+    def miniapp_slot_sdp_path(self, slot):
+        if not slot:
+            return self.miniapp_local_sdp_path
+        return self.miniapp_local_sdp_path.with_name(
+            f"{self.miniapp_local_sdp_path.stem}-{slot}{self.miniapp_local_sdp_path.suffix}"
+        )
+
+    def miniapp_slot_sdp_ready(self, slot):
+        return self.miniapp_local_sdp_ready
+
+    async def async_activate_miniapp_output(self, *, owner, still_current, slot=0):
         assert self.owner is owner and still_current()
         if self.fail_next_activate is not None:
             reason = self.fail_next_activate
@@ -4117,13 +4206,15 @@ class _FakeAttachedTransport:
             raise _attached_media_mod().ComelitAttachedMediaError(reason)
         self.events.append("activate_miniapp_output")
         self.activate_miniapp_output_calls += 1
+        self.miniapp_active_slots.add(slot)
         self.miniapp_sink_active = True
 
-    async def async_deactivate_miniapp_output(self, *, owner):
+    async def async_deactivate_miniapp_output(self, *, owner, slot=0):
         if owner is not self.owner:
             return
         self.deactivate_miniapp_output_calls += 1
-        self.miniapp_sink_active = False
+        self.miniapp_active_slots.discard(slot)
+        self.miniapp_sink_active = bool(self.miniapp_active_slots)
 
     async def async_wait_inactive(self, _timeout):
         return not self.active
@@ -4764,7 +4855,7 @@ def test_streaming_session_interrupted_by_a_call_is_explained_as_handoff(monkeyp
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         streaming_then_failing,
     )
@@ -4804,7 +4895,7 @@ def test_streaming_failure_without_a_ring_keeps_its_diagnostic(monkeypatch, scop
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         streaming_then_failing,
     )
@@ -4845,7 +4936,7 @@ def test_attached_transport_close_after_release_is_explained_as_handoff(monkeypa
 
     asyncio.run(activate_ring())
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         closing_after_open,
     )
@@ -4964,12 +5055,12 @@ def test_webcodecs_client_close_releases_lease_when_send_stalls(monkeypatch, cap
         return source
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         endless,
     )
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "WEBCODECS_SEND_TIMEOUT_SECONDS",
         0.05,
         raising=False,
@@ -5063,15 +5154,15 @@ def test_webcodecs_client_close_releases_before_source_join(monkeypatch, caplog)
 
     monkeypatch.setattr(manager, "async_release", release)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         stubborn,
     )
-    monkeypatch.setattr(views_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.05)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT", 0.05)
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
     async def run():
-        registry = views_mod.webcodecs_mod.SESSION_REGISTRY
+        registry = views_mod.webcodecs_session_mod.webcodecs_mod.SESSION_REGISTRY
         assert registry.active_count() == 0
         with caplog.at_level(
             logging.INFO, logger="custom_components.comelit.miniapp.views"
@@ -5123,9 +5214,9 @@ def test_webcodecs_registry_waits_for_pyav_owner_after_source_cancel(monkeypatch
     token, _session = controller.sessions.create(424242, 12345678)
     hass.cameras["camera.driveway"] = FakeCamera(set(), "rtsp://192.0.2.10/live")
     registry = webcodecs_mod.WebCodecsSessionRegistry(max_sessions=1)
-    monkeypatch.setattr(views_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
+    monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "SESSION_REGISTRY", registry)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT",
         0.01,
     )
@@ -5149,7 +5240,7 @@ def test_webcodecs_registry_waits_for_pyav_owner_after_source_cancel(monkeypatch
         return source_box["source"]
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_access_unit_source",
         open_source,
     )
@@ -5295,13 +5386,13 @@ class _RealManagerTransport:
         self.local_sdp_ready = False
 
 
-def test_webcodecs_client_close_drives_real_manager_teardown_and_listener_resume(
+def test_webcodecs_client_close_drives_real_manager_teardown_without_listener_pause(
     monkeypatch,
 ):
     """The view's close path must reach the production lease release.
 
     Uses the real ``ComelitMediaSessionManager`` so the ordering that matters --
-    transport stopped, release proof, listener resumed -- is the production one.
+    transport stopped, unified lease released, listener uninterrupted -- is the production one.
     """
 
     controller, hass = _controller(surveillance_label="Outside")
@@ -5328,7 +5419,7 @@ def test_webcodecs_client_close_drives_real_manager_teardown_and_listener_resume
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -5345,21 +5436,9 @@ def test_webcodecs_client_close_drives_real_manager_teardown_and_listener_resume
             view.get(_mse_request(controller, token), "camera.comelit_entrance")
         )
 
-    assert events == [
-        "pause",
-        "transport_start",
-        "transport_stop",
-        "release_proof",
-        "resume",
-    ]
-    assert listener.proofs == [
-        {
-            "phase": "stopping",
-            "transport_active": False,
-            "leases_empty": True,
-            "teardown_confirmed": True,
-        }
-    ]
+    assert events == ["transport_start", "transport_stop"]
+    assert listener.proofs == []
+    assert listener.media_paused is False
     assert transport.active is False
     assert manager.phase == "inactive"
     assert manager.active is False
@@ -5392,7 +5471,7 @@ def test_webcodecs_handler_cancellation_still_releases_the_lease(
         return source
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -5475,7 +5554,7 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
 
     monkeypatch.setattr(manager, "async_release", stuck_release)
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "WEBCODECS_RELEASE_JOIN_SECONDS",
         0.05,
         raising=False,
@@ -5490,7 +5569,7 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
         )
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -5498,7 +5577,7 @@ def test_webcodecs_release_that_outlives_the_budget_keeps_the_channel_busy(
     view = views_mod.MiniAppCameraWebCodecsView(controller)
 
     async def run():
-        registry = views_mod.webcodecs_mod.SESSION_REGISTRY
+        registry = views_mod.webcodecs_session_mod.webcodecs_mod.SESSION_REGISTRY
         assert registry.active_count() == 0
         try:
             with caplog.at_level(
@@ -5636,7 +5715,7 @@ def test_webcodecs_cancellation_during_watcher_join_still_stops_the_producer(
         return source
 
     monkeypatch.setattr(
-        views_mod.webcodecs_mod,
+        views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -6366,16 +6445,23 @@ def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(mo
             assert not manager.call_recovery_admission_confirmed
             with pytest.raises(runtime_mod.ComelitRingRuntimeError):
                 runtime.request_preview(lambda _: None)
+            previous_owner = runtime._attached_owner
+            release_owner = runtime_mod.NativeMediaReservation(new, 2)
+            runtime._attached_owner = release_owner
             new.lines("P128_CALL_RELEASED=1")
             await asyncio.sleep(0)
             assert sensor.native_value == "ringing"
+            assert not release_owner.call_ended.is_set()
             foreign = Child()
             foreign.lines("P128_CALL_RELEASED=2")
             foreign.exit(0)
             await runtime._async_read_output(foreign)
             assert sensor.native_value == "ringing"
+            assert not release_owner.call_ended.is_set()
             new.lines("P128_CALL_RELEASED=2")
             await until(lambda: sensor.native_value == "idle")
+            assert release_owner.call_ended.is_set()
+            runtime._attached_owner = previous_owner
             ring(new, 3)
             await until(lambda: sensor.native_value == "ringing")
             last_call = sensor.extra_state_attributes["event_id"]
@@ -6630,7 +6716,7 @@ def test_attached_panel_decoder_seed_is_scoped_and_first_live_frame_unchanged(
         else:
             token, _ = controller.sessions.create(424242, 12345678)
         await coordinator.attached_session.async_acquire(panel="entrance", reason="camera_view")
-        monkeypatch.setattr(views_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+        monkeypatch.setattr(views_mod.webcodecs_session_mod.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
         with _MSEWebSocketPatch(monkeypatch, _attached_command(), messages=("wait_forever",)):
             await views_mod.MiniAppCameraWebCodecsView(controller).get(Request(token), "camera.comelit_entrance")
     asyncio.run(run())
@@ -6847,7 +6933,8 @@ def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(m
                 sock.command({"type": "app_exit"})
                 await asyncio.wait_for(task, timeout=2)
                 await _wait_for(lambda: registry.active_count() == 0, ticks=100)
-                assert exits == [owner]
+                assert exits == []
+                assert {"type": "app_exit_result", "released": True, "release_scope": "viewer"} in _json_texts(sock)
                 assert len(opened) == 1
                 assert not any(x["type"] == "video_retry_ready" for x in _json_texts(sock))
                 assert not owner.audio_mic_enabled and not owner.audio_listeners
@@ -6873,8 +6960,9 @@ def test_av_independent_attached_no_video_answer_same_lease_retry_and_teardown(m
                 else:
                     assert "decoder_seed" not in ack
                     assert first_frame.payload == idr
-            assert opened == [str(coordinator.attached_transport.miniapp_local_sdp_path)] * 2
-            assert coordinator.attached_transport.activate_miniapp_output_calls == 1
+            assert opened == [str(coordinator.attached_transport.miniapp_slot_sdp_path(3 if panel_seed else 0))] * 2
+            assert coordinator.attached_transport.activate_miniapp_output_calls == 2
+            assert coordinator.attached_transport.deactivate_miniapp_output_calls == 1
             assert manager.acquire_calls == []
             assert owner.audio_mic_enabled
             assert registry.active_count() == 1
@@ -7092,7 +7180,7 @@ def test_door_preview_intent_does_not_follow_new_owner(monkeypatch, phase, chang
             supervisor._state = supervisor_mod.LISTENER_STATE_READY
             lock = supervisor._lifecycle_lock
             await lock.acquire()
-            task = asyncio.create_task(supervisor.async_open_entrance_door(None))
+            task = asyncio.create_task(supervisor.async_open_entrance_door())
         else:
             lock = None
             task = asyncio.create_task(runtime.async_open_door("entrance"))
@@ -7141,5 +7229,661 @@ def test_door_preview_intent_does_not_follow_new_owner(monkeypatch, phase, chang
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             runtime._task.cancel()
+
+    asyncio.run(run())
+
+
+
+def test_attached_rx_diagnostic_is_scoped_bounded_and_scalar_only(caplog):
+    mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_ring_rx_diagnostic_fixture"
+    )._load_component_module(str(ROOT), "runtime")
+    process = object()
+    owner = types.SimpleNamespace(process=process, audio_scope="a7", audio_ipc_rx_frames=2)
+    runtime = types.SimpleNamespace(
+        _process=process, _preview_control_process=process,
+        attached_media_owner=owner, preview_media_owner=None,
+    )
+    good = "P139_AUDIO_RX_DIAG=a7 pre 4 0 0 0 0 1 0 1 0 2 0 0 2 0 0 1 0 0 0 20"
+    with caplog.at_level(logging.INFO, logger=mod._LOGGER.name):
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good)
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("a7", "a8"))
+        mod.ComelitRingRuntime._observe_audio(runtime, object(), good)
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("pre", "private"))
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good + " 1")
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("pre 4", "pre 1000000001"))
+        mod.ComelitRingRuntime._observe_audio(runtime, process, good.replace("0 0 0 20", "0 0 -2 20"))
+    rows = [r.getMessage() for r in caplog.records if "Comelit attached RX diagnostic" in r.getMessage()]
+    assert len(rows) == 1
+    assert "phase=pre seen=4" in rows[0] and "rate_drop=1" in rows[0]
+    assert "ipc_ok=2" in rows[0] and "python_ipc_total=2" in rows[0]
+    assert "a7" not in rows[0]
+    assert owner.audio_ipc_rx_frames == 2
+
+
+def test_attached_rx_timestamp_only_during_current_frame_callback():
+    mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_ring_rx_timestamp_fixture"
+    )._load_component_module(str(ROOT), "runtime")
+    process = object()
+    seen = []
+    owner = types.SimpleNamespace(
+        process=process, audio_scope="a7", audio_ipc_rx_frames=0,
+        stopping=False, app_exit_requested=False, audio_rx="ready",
+        audio_listeners={object()}, audio_frame_rtp_timestamp=None,
+    )
+    owner.audio_notify = lambda pcm: seen.append((owner.audio_frame_rtp_timestamp, len(pcm)))
+    runtime = types.SimpleNamespace(
+        _process=process, _preview_control_process=process,
+        attached_media_owner=owner, preview_media_owner=None,
+    )
+    msg = "P139_AUDIO_RX=a7 " + "d5" * 160
+    notify = lambda line: mod.ComelitRingRuntime._observe_audio(runtime, process, line)
+    notify(msg + " 4294967295")
+    notify(msg + " 0")
+    notify(msg)
+    notify(msg + " 4294967296")
+    notify(msg + " -1")
+    notify(msg + " 1 2")
+    notify(msg.replace("a7", "a8") + " 160")
+    owner.audio_rx = "pending"
+    notify(msg + " 160")
+    assert seen == [(4294967295, 320), (0, 320), (None, 320)]
+    assert owner.audio_ipc_rx_frames == 3 and owner.audio_frame_rtp_timestamp is None
+
+
+def test_opted_in_extended_ring_allows_inactive_recorder_to_finalize(tmp_path):
+    controller, hass = _controller()
+    ring_media_mod = _ring_media_mod()
+    owner = types.SimpleNamespace(stopping=False, released=True, inactive=asyncio.Event())
+    calls = []
+
+    class Manager(_FakeRingManager):
+        async def async_acquire(self, *, panel, reason, owner=None):
+            calls.append(("acquire", owner))
+            return await super().async_acquire(panel=panel, reason=reason)
+        async def async_force_stop(self, *, reason, owner=None):
+            calls.append(("retire", owner))
+            return await super().async_force_stop(reason=reason)
+
+    class Recorder:
+        last_failure_reason = None
+        started = asyncio.Event()
+        target_seconds = None
+
+        async def async_record_mp4(self, path, *, target_seconds, stop_event, owner=None):
+            self.target_seconds = target_seconds
+            self.started.set()
+            await owner.inactive.wait()
+            # Simulate the already inactive HA stream's natural final MP4
+            # publication a moment after hangup. Do not retain call ownership.
+            await asyncio.sleep(.01)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"finalized")
+            return "completed"
+
+    recorder = Recorder()
+    manager = Manager()
+    coordinator = ring_media_mod.RingMediaCoordinator(
+        hass, manager, snapshot_provider=_FakeSnapshotProvider(),
+        recording_provider=recorder, media_root=tmp_path,
+        extended_recording_enabled=lambda: True,
+        task_factory=lambda coro, name: asyncio.create_task(coro, name=name),
+    )
+
+    async def run():
+        assert await coordinator.async_start_for_ring(
+            {"door": "entrance", "event_id": "evt_extended_grace"}, owner=owner)
+        await asyncio.wait_for(recorder.started.wait(), timeout=1)
+        assert recorder.target_seconds == 120
+        owner.inactive.set()
+        await asyncio.wait_for(asyncio.shield(coordinator._task), timeout=1)
+
+    asyncio.run(run())
+    result = coordinator.status()["recording_result"]
+    assert result["duration_target_seconds"] == 120
+    assert result["state"] == "truncated"  # shorter physical call, still finalized
+    assert (tmp_path / "comelit/rings/evt_extended_grace/recording.mp4").read_bytes() == b"finalized"
+    assert calls == [("acquire", owner), ("retire", owner)]
+
+
+def test_extended_ring_grace_is_bounded_and_explicit_stop_ends_wait(tmp_path, monkeypatch):
+    controller, hass = _controller()
+    ring_media_mod = _ring_media_mod()
+    # Deterministic short grace in the fixture; production remains 5 seconds.
+    monkeypatch.setattr(ring_media_mod, "RECORDING_FINALIZE_GRACE_SECONDS", .05)
+
+    class Manager(_FakeRingManager):
+        async def async_acquire(self, *, panel, reason, owner=None):
+            return await super().async_acquire(panel=panel, reason=reason)
+        async def async_force_stop(self, *, reason, owner=None):
+            return await super().async_force_stop(reason=reason)
+
+    async def one_run(event_id, explicitly_stop):
+        owner = types.SimpleNamespace(stopping=False, released=True, inactive=asyncio.Event())
+        recorder = _BlockingRecordingProvider()
+        coordinator = ring_media_mod.RingMediaCoordinator(
+            hass, Manager(), snapshot_provider=_FakeSnapshotProvider(),
+            recording_provider=recorder, media_root=tmp_path,
+            extended_recording_enabled=lambda: True,
+            task_factory=lambda coro, name: asyncio.create_task(coro, name=name),
+        )
+        assert await coordinator.async_start_for_ring(
+            {"door": "entrance", "event_id": event_id}, owner=owner)
+        await asyncio.wait_for(recorder.started.wait(), timeout=1)
+        owner.inactive.set()
+        if explicitly_stop:
+            await asyncio.sleep(.001)
+            await coordinator.async_request_stop("shutdown")
+        await asyncio.wait_for(asyncio.shield(coordinator._task), timeout=1)
+        assert not coordinator.running
+        assert coordinator.status()["recording_result"]["state"] == "truncated"
+        assert recorder.target_seconds == 120
+
+    async def run():
+        await one_run("evt_bounded_grace", False)
+        await one_run("evt_stop_grace", True)
+
+    asyncio.run(run())
+
+# The extended mode retains HA's existing recorder. This fixture implements
+# the HA 2026.12.3 cleanup contract: remove the exact output, wake its existing
+# writer, and finalize the staged file. HLS must survive all paths.
+class _CallBoundHAStream:
+    def __init__(self):
+        self.hls = object()
+        self.current = {"hls": self.hls}
+        self.started = asyncio.Event()
+        self.cleaned = asyncio.Event()
+        self.removed = []
+        self.timeout = None
+        self.path = None
+
+    def outputs(self):
+        return self.current.copy()
+
+    def add_provider(self, name, timeout):
+        assert name == "recorder" and "recorder" not in self.current
+        self.timeout = timeout
+        self.recorder = types.SimpleNamespace(
+            video_path=None, async_record=self._write, cleanup=self.cleaned.set)
+        self.current["recorder"] = self.recorder
+        return self.recorder
+
+    async def start(self):
+        pass
+
+    async def _write(self):
+        self.path = Path(self.recorder.video_path)
+        self.started.set()
+        await self.cleaned.wait()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_bytes(b"finalized-existing-ha-output")
+
+    async def async_record(self, path, duration, lookback):
+        # Only the ordinary/default wrapper uses this API.
+        assert lookback == 0
+        recorder = self.add_provider("recorder", timeout=duration)
+        recorder.video_path = path
+        await self.start()
+        await recorder.async_record()
+
+    async def remove_provider(self, provider):
+        assert self.current["recorder"] is provider
+        self.removed.append(provider)
+        del self.current["recorder"]
+        provider.cleanup()
+
+
+def _extended_ha_provider(ring_media_mod, stream, owner, revision):
+    # Real provider entry point; no new native calls or unrelated providers.
+    manager = types.SimpleNamespace(owner=owner)
+    async def executor(fn, *args):
+        return fn(*args)
+    provider = ring_media_mod.HAStreamMediaProvider(
+        types.SimpleNamespace(async_add_executor_job=executor), manager, object(),
+        record_visitor_audio=lambda: True,
+        record_visitor_audio_full_clip=lambda: True,
+        record_visitor_audio_extended_clip=lambda: True,
+        record_visitor_audio_revision=lambda: revision[0],
+    )
+    provider._stream = stream
+    return provider
+
+
+def test_extended_ha_recorder_verified_release_finalizes_only_exact_output(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    # Raw-file lifecycle fixture; real packet-bound proof is separate.
+    monkeypatch.setattr(mod, "validate_extended_video_bound", lambda *_: True)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "call/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=mod.RECORDING_EXTENDED_TARGET_SECONDS,
+            stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        assert stream.timeout == 120 and stream.path != path
+        assert stream.path.parent.parent == path.parent
+        assert not path.exists()
+        # A scoped release arrives while the media lease is still present.
+        # The existing HA recorder must be explicitly finalized, not canceled.
+        owner.call_ended.set()
+        assert await asyncio.wait_for(pending, 1) == "completed"
+        assert not owner.inactive.is_set()
+        assert stream.removed == [stream.recorder]
+        assert stream.current == {"hls": stream.hls}
+        assert path.read_bytes() == b"finalized-existing-ha-output"
+        assert provider.last_recording_ended_normally
+        assert provider.last_completed_video_path == path
+        assert not list(path.parent.glob(".ring-video-*"))
+
+    asyncio.run(run())
+
+
+def test_extended_ha_recorder_opt_in_revocation_and_explicit_stop(tmp_path):
+    mod = _ring_media_mod()
+
+    async def one_run(revoke):
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        revision = [1]
+        provider = _extended_ha_provider(mod, stream, owner, revision)
+        path = tmp_path / str(revoke) / "recording.mp4"
+        stop = asyncio.Event()
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=mod.RECORDING_EXTENDED_TARGET_SECONDS,
+            stop_event=stop, owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        if revoke:
+            revision[0] += 1
+            assert await asyncio.wait_for(pending, 1) == "failed"
+            # Revoked extended consent forbids publishing the whole staged
+            # extended video, not just its optional audio.
+            assert not path.exists()
+            assert provider.last_failure_reason == "extended_recording_consent_revoked"
+        else:
+            stop.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, 1)
+            assert not path.exists()  # unpublished private output was canceled
+        assert not provider.last_recording_ended_normally
+        assert stream.removed == [stream.recorder]
+        assert stream.current == {"hls": stream.hls}
+        assert not list(path.parent.glob(".ring-video-*"))
+
+    async def run():
+        await one_run(True)
+        await one_run(False)
+    asyncio.run(run())
+
+
+def test_extended_ha_recorder_cap_does_not_stop_call_and_preserves_newer_output(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    monkeypatch.setattr(mod, "RECORDING_OUTPUT_FINALIZE_SECONDS", .05)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(inactive=asyncio.Event(), call_ended=asyncio.Event())
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "cap.mp4"
+        # Tiny cap drives the same production wrapper's monotonic timeout.
+        reason = await asyncio.wait_for(provider._async_record_extended(
+            stream, path, target_seconds=.01, stop_event=asyncio.Event(),
+            owner=owner, allowed=lambda: True,
+            defer_cleanup=lambda _: pytest.fail("unexpected unsettled cap writer")), 1)
+        assert reason == "cap" and path.exists()
+        assert not owner.inactive.is_set() and not owner.call_ended.is_set()
+        assert stream.removed == [stream.recorder]
+        assert stream.current == {"hls": stream.hls}
+
+        second = _CallBoundHAStream()
+        provider._stream = second
+        path = tmp_path / "stale.mp4"
+        pending = asyncio.create_task(provider._async_record_extended(
+            second, path, target_seconds=120, stop_event=asyncio.Event(),
+            owner=owner, allowed=lambda: True,
+            defer_cleanup=lambda _: pytest.fail("unexpected unsettled old writer")))
+        await asyncio.wait_for(second.started.wait(), 1)
+        # Replace the output with another object, even with the same path.
+        await asyncio.sleep(0)
+        replacement = types.SimpleNamespace(video_path=str(path))
+        second.current["recorder"] = replacement
+        owner.call_ended.set()
+        # Old output's cleanup settles its own private file; replacement
+        # must not be removed, cleaned, or otherwise touched.
+        assert await asyncio.wait_for(pending, 1) == "call_ended"
+        assert second.removed == []
+        assert second.current["recorder"] is replacement
+        assert second.current["hls"] is second.hls
+        assert path.exists()
+
+    asyncio.run(run())
+
+
+def test_extended_ha_recording_default_does_not_stage_or_remove_output(tmp_path):
+    mod = _ring_media_mod()
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "default/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=20, stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        assert stream.timeout == 20 and stream.path == path
+        stream.cleaned.set()  # HA's ordinary recorder completes independently
+        assert await asyncio.wait_for(pending, 1) == "completed"
+        assert not stream.removed
+        assert path.exists() and not list(path.parent.glob(".ring-video-*"))
+
+    asyncio.run(run())
+
+
+def test_verified_call_end_event_is_distinct_from_media_inactive():
+    mod = _load(
+        ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_extended_call_end_runtime"
+    )._load_component_module(str(ROOT), "runtime")
+    owner = mod.NativeMediaReservation(None, 1)
+    owner.set_audio_call_phase("in_call")
+    owner.set_audio_call_phase("ending")
+    assert not owner.call_ended.is_set()
+    owner.revoke_readiness()
+    assert owner.inactive.is_set() and not owner.call_ended.is_set()
+    # A generic phase update is not the scoped native release proof.
+    owner.set_audio_call_phase("idle")
+    assert not owner.call_ended.is_set()
+
+
+def test_extended_coordinator_verified_short_call_is_completed(tmp_path):
+    controller, hass = _controller()
+    mod = _ring_media_mod()
+
+    class Manager(_FakeRingManager):
+        async def async_acquire(self, *, panel, reason, owner=None):
+            return await super().async_acquire(panel=panel, reason=reason)
+        async def async_release(self, *, reason, owner=None):
+            return await super().async_release(reason=reason)
+
+    class Recorder:
+        last_failure_reason = None
+        last_recording_ended_normally = False
+        started = asyncio.Event()
+
+        async def async_record_mp4(self, path, *, target_seconds, stop_event, owner=None):
+            assert target_seconds == 120
+            self.started.set()
+            await owner.call_ended.wait()
+            self.last_recording_ended_normally = True
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"short-but-complete")
+            return "completed"
+
+    recorder = Recorder()
+    manager = Manager()
+    coordinator = mod.RingMediaCoordinator(
+        hass, manager, snapshot_provider=_FakeSnapshotProvider(),
+        recording_provider=recorder, media_root=tmp_path,
+        extended_recording_enabled=lambda: True,
+        task_factory=lambda coro, name: asyncio.create_task(coro, name=name),
+    )
+
+    async def run():
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(), released=False)
+        assert await coordinator.async_start_for_ring(
+            {"door": "entrance", "event_id": "evt_short_verified"}, owner=owner)
+        await asyncio.wait_for(recorder.started.wait(), 1)
+        owner.call_ended.set()
+        await asyncio.wait_for(asyncio.shield(coordinator._task), 1)
+        assert not owner.inactive.is_set()
+    asyncio.run(run())
+    assert coordinator.status()["recording_result"]["state"] == "completed"
+    assert coordinator.status()["ring_end_reason"] == "remote_closed"
+    assert manager.release_calls == ["ring_media"]
+    assert manager.force_stop_calls == []
+
+def test_extended_stalled_writer_is_quarantined_until_actual_settle(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    monkeypatch.setattr(mod, "RECORDING_OUTPUT_FINALIZE_SECONDS", .02)
+
+    class StalledStream(_CallBoundHAStream):
+        def __init__(self):
+            super().__init__()
+            self.allow_write = asyncio.Event()
+
+        async def _write(self):
+            self.path = Path(self.recorder.video_path)
+            self.started.set()
+            await self.cleaned.wait()
+            # Simulate the real HA executor still writing after caller's
+            # bounded finalization timeout. A canceled waiter isn't proof.
+            await self.allow_write.wait()
+            self.path.write_bytes(b"late-private-only")
+
+    async def run():
+        stream = StalledStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "call/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=mod.RECORDING_EXTENDED_TARGET_SECONDS,
+            stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.call_ended.set()
+        assert await asyncio.wait_for(pending, 1) == "failed"
+        assert len(provider._extended_finalizers) == 1
+        assert stream.path.parent.is_dir()
+        assert not path.exists()
+        stream.allow_write.set()
+        await asyncio.wait_for(_wait_for(lambda: not provider._extended_finalizers), 1)
+        assert not stream.path.parent.exists() and not path.exists()
+
+    asyncio.run(run())
+
+
+def test_extended_existing_recorder_fails_closed_before_writer(tmp_path):
+    mod = _ring_media_mod()
+
+    async def run():
+        stream = _CallBoundHAStream()
+        existing = types.SimpleNamespace(video_path="existing.mp4")
+        stream.current["recorder"] = existing
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set(),
+        )
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        result = await provider.async_record_mp4(
+            tmp_path / "recording.mp4", target_seconds=120,
+            stop_event=asyncio.Event(), owner=owner)
+        assert result == "failed" and provider.last_failure_reason == "recording_output_busy"
+        assert stream.current["recorder"] is existing
+        assert not stream.started.is_set() and not stream.removed
+
+    asyncio.run(run())
+
+def test_extended_revocation_during_mux_keeps_video_private(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    monkeypatch.setattr(mod, "validate_extended_video_bound", lambda *_: True)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=True, audio_listeners=set(), audio_listen=lambda: True,
+        )
+        revision = [1]
+        provider = _extended_ha_provider(mod, stream, owner, revision)
+        mux_started, mux_finish = asyncio.Event(), asyncio.Event()
+
+        async def executor(fn, *args):
+            if fn is mod.stage_ring_audio:
+                mux_started.set()
+                await mux_finish.wait()
+                return "no_rx"
+            return fn(*args)
+
+        provider._hass.async_add_executor_job = executor
+        path = tmp_path / "call/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=120, stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.call_ended.set()
+        await asyncio.wait_for(mux_started.wait(), 1)
+        assert not path.exists()
+        revision[0] += 1
+        mux_finish.set()
+        assert await asyncio.wait_for(pending, 1) == "failed"
+        assert provider.last_failure_reason == "extended_recording_consent_revoked"
+        assert not path.exists() and not list(path.parent.glob(".ring-video-*"))
+
+    asyncio.run(run())
+
+def test_extended_mux_over_bound_falls_back_to_verified_private_raw(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    # Synthetic lifecycle fixture: raw/final check passes, staged AAC fails.
+    monkeypatch.setattr(mod, "validate_extended_video_bound",
+                        lambda path, _: path.name != "invalid-aac.mp4")
+    def overhang(path, _capture):
+        stat = path.stat()
+        staged = path.with_name("invalid-aac.mp4")
+        staged.write_bytes(b"too-long-aac")
+        return mod.StagedRingAudio(staged, (stat.st_ino, stat.st_size, stat.st_mtime_ns), stat.st_mode & 0o777)
+    monkeypatch.setattr(mod, "stage_ring_audio", overhang)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=True, audio_listeners=set(), audio_listen=lambda: True)
+        provider = _extended_ha_provider(mod, stream, owner, [1])
+        path = tmp_path / "call/recording.mp4"
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=120, stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.call_ended.set()
+        assert await asyncio.wait_for(pending, 1) == "completed"
+        assert path.read_bytes() == b"finalized-existing-ha-output"
+        assert not list(path.parent.glob(".ring-video-*"))
+
+    asyncio.run(run())
+
+
+def test_extended_consent_revocation_between_rename_and_event_suppresses_delivery(tmp_path, monkeypatch):
+    mod = _ring_media_mod()
+    _, hass = _controller()
+    monkeypatch.setattr(mod, "validate_extended_video_bound", lambda *_: True)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set())
+        revision = [1]
+        provider = _extended_ha_provider(mod, stream, owner, revision)
+        coordinator = mod.RingMediaCoordinator(
+            hass, _FakeRingManager(), snapshot_provider=_FakeSnapshotProvider(),
+            recording_provider=provider, media_root=tmp_path)
+        coordinator._extended_for_ring = True
+        coordinator._recording_target_seconds = 120
+        paths = mod.safe_ring_media_paths(tmp_path, "evt_revoke_after_rename")
+        pending = asyncio.create_task(provider.async_record_mp4(
+            paths.recording_path, target_seconds=120, stop_event=asyncio.Event(), owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.call_ended.set()
+        assert await asyncio.wait_for(pending, 1) == "completed" and paths.recording_path.exists()
+        revision[0] += 1
+        coordinator._fire_recording_complete(
+            "evt_revoke_after_rename", "entrance", paths, "completed", 2.)
+        assert not paths.recording_path.exists()
+        actual = coordinator.status()["recording_result"]
+        assert actual["state"] == "failed"
+        assert actual["reason"] == "extended_recording_consent_revoked"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["release", "late_validation", "unconfirmed", "other_owner", "stop", "revoke"])
+def test_extended_recorder_classifies_scoped_release_after_capture_closed(tmp_path, monkeypatch, action):
+    mod = _ring_media_mod()
+    monkeypatch.setattr(mod, "validate_extended_video_bound", lambda *_: True)
+    monkeypatch.setattr(mod, "RECORDING_RELEASE_CLASSIFICATION_GRACE_SECONDS", .15)
+
+    async def run():
+        stream = _CallBoundHAStream()
+        owner = types.SimpleNamespace(
+            stopping=False, inactive=asyncio.Event(), call_ended=asyncio.Event(),
+            ready=False, audio_listeners=set())
+        revision = [1]
+        provider = _extended_ha_provider(mod, stream, owner, revision)
+        path = tmp_path / "call/recording.mp4"
+        stop = asyncio.Event()
+        validated, resume = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        async def executor(fn, *args):
+            nonlocal calls
+            if fn is mod.validate_extended_video_bound:
+                calls += 1
+                if calls == 2:
+                    validated.set()
+                    if action == "late_validation":
+                        await resume.wait()
+            return fn(*args)
+
+        provider._hass.async_add_executor_job = executor
+        pending = asyncio.create_task(provider.async_record_mp4(
+            path, target_seconds=120, stop_event=stop, owner=owner))
+        await asyncio.wait_for(stream.started.wait(), 1)
+        owner.inactive.set()
+        await asyncio.wait_for(validated.wait(), 1)
+        assert stream.removed == [stream.recorder]  # exact capture stopped now
+        assert stream.current == {"hls": stream.hls}
+        assert not path.exists()
+        finished_at = provider.last_recording_finished_at
+        assert finished_at is not None
+        if action in ("release", "late_validation"):
+            await asyncio.sleep(.089)
+            owner.call_ended.set()
+            resume.set()
+        elif action == "other_owner":
+            other = types.SimpleNamespace(call_ended=asyncio.Event())
+            provider._manager.owner = other
+            other.call_ended.set()
+        elif action == "stop":
+            stop.set()
+            owner.call_ended.set()
+        elif action == "revoke":
+            revision[0] += 1
+            owner.call_ended.set()
+        if action == "stop":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, 1)
+            assert not path.exists()
+        elif action == "revoke":
+            assert await asyncio.wait_for(pending, 1) == "failed"
+            assert not path.exists()
+        else:
+            assert await asyncio.wait_for(pending, 1) == "completed"
+            assert path.exists()
+        assert provider.last_recording_finished_at == finished_at
+        assert provider.last_recording_ended_normally == (action in ("release", "late_validation"))
+        assert not list(path.parent.glob(".ring-video-*"))
 
     asyncio.run(run())

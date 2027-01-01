@@ -458,8 +458,10 @@ async def _exercise_supervisor(supervisor_mod, controller):
         ring_shadow=controller,
     )
     await supervisor.async_start()
-    await supervisor.async_pause_for_media()
-    await supervisor.async_resume_after_media()
+    await asyncio.sleep(0)
+    await supervisor.async_stop()
+    await supervisor.async_start()
+    await asyncio.sleep(0)
     await supervisor.async_stop()
     return {
         "media_paused": supervisor.media_paused,

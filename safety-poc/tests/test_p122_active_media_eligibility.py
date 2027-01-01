@@ -304,12 +304,6 @@ class P122ActiveMediaEligibilityTests(unittest.TestCase):
         self.assertIn('printf("P122_ONDEMAND_DOOR_REJECT_GATE=%s\\n"', self.region)
         self.assertEqual(self.region.count("p122_door_evaluate_gate()"), 2)
 
-    def test_ha_captures_only_bounded_reject_gate(self) -> None:
-        self.assertIn("_P122_DOOR_REJECT_GATES = {", self.transport)
-        self.assertIn('key == "P122_ONDEMAND_DOOR_REJECT_GATE"', self.transport)
-        self.assertIn('"reject_gate"', self.transport)
-        for gate, _ in REJECT_GATES:
-            self.assertIn(f'"{gate}"', self.transport)
 
     def test_generated_region_host_harness_accepts_active_media_and_rejects_each_gate(self) -> None:
         rc, stdout, stderr = _compile_and_run(self._harness_source(), name="p122-active-")

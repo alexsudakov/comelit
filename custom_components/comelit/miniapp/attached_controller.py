@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 from typing import Any
@@ -54,14 +54,23 @@ class MiniAppAttachedWebCodecsEntranceLease:
     native_owner: Any
     local_sdp_path: Path
     activation_task: asyncio.Task[None]
+    slot: int = 0
+    control_identity: object = field(default_factory=object)
     released: bool = False
+    output_retired: bool = False
+    output_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    restart_activation: Callable[[], asyncio.Task[None]] | None = None
 
     @property
     def call_handoff(self) -> bool:
         return bool(self.native_owner.call_handoff)
 
     async def wait_activation(self) -> None:
-        """Wait until consumer readiness and RTP output activation complete."""
+        """Wait until the consumer is ready and its RTP admission is armed.
+
+        With no safe cached bootstrap, the shim waits for an AU boundary;
+        the existing source-open timeout owns teardown if video never arrives.
+        """
         await asyncio.shield(self.activation_task)
 
     def decoder_seed(self) -> bytes | None:
@@ -75,23 +84,58 @@ class MiniAppAttachedWebCodecsEntranceLease:
         if self.released:
             return
         self.released = True
-
-        if not self.activation_task.done():
-            self.activation_task.cancel()
-        try:
-            await self.activation_task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            # The done callback already records only bounded/type-only evidence.
-            pass
+        viewers = getattr(self.native_owner, "miniapp_active_viewers", {})
+        if viewers.get(self.control_identity) is self:
+            viewers.pop(self.control_identity, None)
 
         try:
-            await self.session.async_deactivate_miniapp_output(owner=self.native_owner)
+            await self.retire_output()
         finally:
             await self.session.async_release(
                 reason=_MINIAPP_ATTACHED_VIEW_REASON, owner=self.native_owner
             )
+
+    async def retire_output(self) -> None:
+        """Disable this exact sink before releasing its reader socket."""
+        async with self.output_lock:
+            if self.output_retired:
+                return
+            if not self.activation_task.done():
+                self.activation_task.cancel()
+            try:
+                await self.activation_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            args = {"slot": self.slot} if self.slot else {}
+            await self.session.async_deactivate_miniapp_output(owner=self.native_owner, **args)
+            self.output_retired = True
+
+    async def restart_output(self) -> None:
+        async with self.output_lock:
+            if self.released or not self.output_retired or self.restart_activation is None:
+                raise MiniAppOperationError("attached_webcodecs_bootstrap_not_ready")
+            self.activation_task = self.restart_activation()
+            self.output_retired = False
+
+    async def ensure_output_retired(self) -> bool:
+        """Quarantine the registry slot until its exact old sink is off."""
+        if self.output_retired:
+            return True
+        for delay in (0.0, 0.1, 0.5):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                await self.retire_output()
+            except Exception:
+                continue
+            return True
+        # A non-confirmed sink is never reused while the upstream owner is live.
+        await self.native_owner.finished.wait()
+        try:
+            await self.retire_output()
+        except Exception:
+            return False
+        return True
 
 
 class ComelitMiniAppController(_BaseComelitMiniAppController):
@@ -123,17 +167,84 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
             return owner
         return None
 
+    def attached_viewer_slots(self, event_id: str, owner: Any) -> tuple[int, ...]:
+        """Only ready per-port SDP sinks of the current native generation."""
+        if owner is None or self.attached_webcodecs_owner(event_id, check_sdp=False) is not owner:
+            return ()
+        session, _, _ = self._miniapp_attached_runtime()
+        if session is None:
+            return ()
+        transport = session._transport
+        return tuple(slot for slot in range(4) if (
+            transport.miniapp_slot_sdp_ready(slot) if slot else transport.miniapp_local_sdp_ready
+        ))
+
+    def attached_viewer_for_identity(
+        self, event_id: str, identity: object,
+    ) -> MiniAppAttachedWebCodecsEntranceLease | None:
+        owner = self.attached_webcodecs_owner(event_id, check_sdp=False)
+        if owner is None:
+            return None
+        lease = getattr(owner, "miniapp_active_viewers", {}).get(identity)
+        if lease is None or lease.released or lease.native_owner is not owner:
+            return None
+        return lease
+
+    def attached_control_current(
+        self, lease: MiniAppAttachedWebCodecsEntranceLease,
+    ) -> bool:
+        """Only the explicit answering principal may transmit or end its call."""
+        owner = lease.native_owner
+        return (
+            not lease.released and owner is not None and lease.control_identity is not None
+            and getattr(owner, "miniapp_active_viewers", {}).get(lease.control_identity) is lease
+            and getattr(owner, "miniapp_answer_identity", None) is not None
+            and getattr(owner, "miniapp_answer_identity", None) == lease.control_identity
+        )
+
+    def attached_may_end_call(
+        self, lease: MiniAppAttachedWebCodecsEntranceLease, *, for_park: bool = False,
+    ) -> bool:
+        owner = lease.native_owner
+        if (lease.released or owner is None or lease.control_identity is None
+            or getattr(owner, "miniapp_active_viewers", {}).get(lease.control_identity) is not lease):
+            return False
+        if getattr(owner, "miniapp_answer_identity", None) is not None:
+            return self.attached_control_current(lease)
+        # A manual decline before Answer remains available. A parked
+        # observer may not add an extra lease to a call shared with peers.
+        if getattr(owner, "answer_requested", False) or getattr(
+            owner, "call_phase", "ringing"
+        ) not in {"ringing", "error"}:
+            return False
+        if for_park and lease.session.status()["miniapp_attached_viewers"] > 1:
+            return False
+        return True
+
     def request_attached_answer(
         self, event_id: str, lease: MiniAppAttachedWebCodecsEntranceLease,
     ) -> bool:
         owner = lease.native_owner
         session, runtime, _ = self._miniapp_attached_runtime()
-        return bool(
-            not lease.released and runtime is not None and session is lease.session
-            and owner is not None
-            and self.attached_webcodecs_owner(event_id, check_sdp=False) is owner
-            and runtime.request_attached_answer(owner)
-        )
+        if (
+            lease.released or runtime is None or session is not lease.session
+            or lease.control_identity is None or owner is None
+            or getattr(owner, "miniapp_active_viewers", {}).get(lease.control_identity) is not lease
+            or self.attached_webcodecs_owner(event_id, check_sdp=False) is not owner
+            or getattr(owner, "miniapp_answer_identity", None) is not None
+            or getattr(owner, "answer_requested", False)
+            or getattr(owner, "app_exit_requested", False)
+        ):
+            return False
+        accepted = runtime.request_attached_answer(owner)
+        # The runtime marks an uncertain one-shot write as requested too.
+        # Fail closed: never let another principal take over that operation.
+        if accepted or getattr(owner, "answer_requested", False):
+            owner.miniapp_answer_identity = lease.control_identity
+            notify = getattr(owner, "audio_notify", None)
+            if notify is not None:
+                notify()
+        return bool(accepted)
 
     async def async_exit_attached_call(
         self, event_id: str, lease: MiniAppAttachedWebCodecsEntranceLease,
@@ -143,7 +254,7 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
         # generation or event name in the post-start exit command.
         owner = lease.native_owner
         if (
-            lease.released or owner is None
+            not self.attached_may_end_call(lease) or owner is None
             or self.attached_webcodecs_owner(event_id, check_sdp=False) is not owner
         ):
             _LOGGER.info("Comelit call_exit rejected=lease_or_owner")
@@ -160,6 +271,7 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
         event_id: str,
         owner: Any,
         client_current: Callable[[], bool],
+        *, slot: int = 0, control_identity: object | None = None,
     ) -> MiniAppAttachedWebCodecsEntranceLease:
         if target.kind != "entrance":
             raise MiniAppOperationError("invalid_webcodecs_target")
@@ -168,7 +280,7 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
             return (
                 owner is not None
                 and client_current()
-                and self.attached_webcodecs_owner(event_id) is owner
+                and slot in self.attached_viewer_slots(event_id, owner)
             )
 
         async with self._attached_webcodecs_lock:
@@ -190,19 +302,37 @@ class ComelitMiniAppController(_BaseComelitMiniAppController):
             try:
                 if not still_current():
                     raise MiniAppOperationError("attached_webcodecs_bootstrap_not_ready")
-                path = Path(session._transport.miniapp_local_sdp_path)
-                activation_task = self.hass.async_create_task(
-                    session.async_activate_miniapp_output(
-                        owner=owner, still_current=still_current
-                    )
+                transport = session._transport
+                if slot and not transport.miniapp_slot_sdp_ready(slot):
+                    raise MiniAppOperationError("attached_webcodecs_bootstrap_not_ready")
+                path = Path(
+                    transport.miniapp_slot_sdp_path(slot) if slot
+                    else transport.miniapp_local_sdp_path
                 )
-                activation_task.add_done_callback(_consume_activation_result)
-                return MiniAppAttachedWebCodecsEntranceLease(
+                args = {"slot": slot} if slot else {}
+                def start_activation() -> asyncio.Task[None]:
+                    if not still_current():
+                        raise MiniAppOperationError("attached_webcodecs_bootstrap_not_ready")
+                    task = self.hass.async_create_task(
+                        session.async_activate_miniapp_output(
+                            owner=owner, still_current=still_current, **args
+                        )
+                    )
+                    task.add_done_callback(_consume_activation_result)
+                    return task
+
+                activation_task = start_activation()
+                lease = MiniAppAttachedWebCodecsEntranceLease(
                     session=session,
                     native_owner=owner,
                     local_sdp_path=path,
-                    activation_task=activation_task,
+                    activation_task=activation_task, slot=slot, restart_activation=start_activation,
+                    control_identity=control_identity if control_identity is not None else object(),
                 )
+                if not hasattr(owner, "miniapp_active_viewers"):
+                    owner.miniapp_active_viewers = {}
+                owner.miniapp_active_viewers[lease.control_identity] = lease
+                return lease
             except (asyncio.CancelledError, Exception):
                 await session.async_release(
                     reason=_MINIAPP_ATTACHED_VIEW_REASON, owner=owner

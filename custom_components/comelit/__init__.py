@@ -33,6 +33,7 @@ from .const import (
     CONF_RECORD_VISITOR_AUDIO,
     CONF_RECORD_VISITOR_AUDIO_REVISION,
     CONF_RECORD_VISITOR_AUDIO_FULL_CLIP,
+    CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP,
     CONF_SHARED_SECRET,
     CONF_VIP_TOKEN,
     DATA_ATTACHED_MEDIA_PROVIDERS,
@@ -70,6 +71,14 @@ _FRONTEND_URL = "/api/comelit/frontend"
 _FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 
 
+def _extended_ring_clip_enabled(entry: ConfigEntry) -> bool:
+    return all(entry.options.get(key) is True for key in (
+        CONF_RECORD_VISITOR_AUDIO,
+        CONF_RECORD_VISITOR_AUDIO_FULL_CLIP,
+        CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP,
+    ))
+
+
 def _register_attached_media_providers(
     hass: HomeAssistant,
     domain_data: dict[str, object],
@@ -86,6 +95,7 @@ def _register_attached_media_providers(
         record_visitor_audio=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO) is True,
         record_visitor_audio_revision=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO_REVISION, 0),
         record_visitor_audio_full_clip=lambda: entry.options.get(CONF_RECORD_VISITOR_AUDIO_FULL_CLIP) is True,
+        record_visitor_audio_extended_clip=lambda: _extended_ring_clip_enabled(entry),
     )
     attached_providers = domain_data.setdefault(
         DATA_ATTACHED_MEDIA_PROVIDERS, {}
@@ -129,19 +139,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         door = str(call.data[ATTR_DOOR])
         event_id = call.data.get(ATTR_EVENT_ID)
         if door == DOOR_ENTRANCE:
-            media_transports = domain_data.get(DATA_MEDIA_TRANSPORTS, {})
-            media_transport: ComelitEntranceMediaTransport | None = (
-                media_transports.get(entry_id)
-            )
             try:
                 return await supervisor.async_open_entrance_door(
-                    media_transport,
                     event_id=str(event_id) if event_id else None,
                 )
             except RuntimeError as exc:
                 raise HomeAssistantError(
-                    "Comelit Door is unavailable while the on-demand media "
-                    "session owns the exclusive connection"
+                    "Comelit Door is unavailable through the persistent listener"
                 ) from exc
 
         if door == DOOR_GATE:
@@ -151,8 +155,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 )
             except RuntimeError as exc:
                 raise HomeAssistantError(
-                    "Comelit Door is unavailable while the on-demand media "
-                    "session owns the exclusive connection"
+                    "Comelit Door is unavailable through the persistent listener"
                 ) from exc
         raise HomeAssistantError("Unsupported Comelit Door target")
 
@@ -260,13 +263,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             device_uuid=device_uuid,
             vip_token=vip_token,
             oauth=oauth,
-            ring_shadow=shadow_controller,
             runtime=runtime,
             preview_dispatch_ready=lambda: supervisor.preview_transport_ready,
         )
         media_transports = domain_data.setdefault(DATA_MEDIA_TRANSPORTS, {})
         media_transports[entry.entry_id] = media_transport
-        await media_transport.async_prepare_native_identity_diagnostics()
 
         media_manager = ComelitMediaSessionManager(
             supervisor,
@@ -275,7 +276,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass, coro, name
             ),
             ring_shadow=shadow_controller,
-            requires_listener_pause=False,
             diagnostic_status_notify=getattr(
                 supervisor, "notify_diagnostic_status", None
             ),
@@ -306,6 +306,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             snapshot_provider=ring_media_provider,
             recording_provider=ring_media_provider,
             remote_close_waiter=attached_session.async_wait_inactive,
+            extended_recording_enabled=lambda: _extended_ring_clip_enabled(entry),
             task_factory=lambda coro, name: entry.async_create_background_task(
                 hass, coro, name
             ),

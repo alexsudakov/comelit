@@ -223,8 +223,8 @@ class P116R20HlsHttpBoundaryDiagnosticsTests(unittest.TestCase):
         # Keep the R20 isolation contract semantically instead of freezing the
         # whole file hash forever.
         transport = TRANSPORT.read_text(encoding="utf-8")
-        self.assertEqual(transport.count("async_negotiate_p2p("), 1)
-        self.assertEqual(transport.count("asyncio.create_subprocess_exec("), 1)
+        self.assertEqual(transport.count("async_negotiate_p2p("), 0)
+        self.assertEqual(transport.count("asyncio.create_subprocess_exec("), 0)
         self.assertNotIn("async_pause_for_media", transport)
         self.assertNotIn("async_resume_after_media", transport)
 

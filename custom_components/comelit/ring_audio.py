@@ -20,8 +20,15 @@ _SAMPLES = 160
 _FRAME_BYTES = _SAMPLES * 2
 _LEGACY_MAX_SECONDS = 20
 _MAX_SECONDS = 30
+_EXTENDED_CAPTURE_SECONDS = 120
+# HA writes whole segments, so reserve a bounded timeline margin without
+# admitting extra RX. Extended mode starts the real recorder without lookback.
+_EXTENDED_MAX_SECONDS = 130
 _MAX_VIDEO_BYTES = 48 * 1024 * 1024
 _MAX_ANCHORS = 8
+_MAX_VIDEO_AUDIT_PACKETS = 2000
+_RECORDING_PHASES = ("pre_request", "pending", "bound", "unknown")
+_MAX_TIMING_MS = 2_147_483_647
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -31,12 +38,31 @@ class VideoAnchor:
     start: float
 
 
+@dataclass
+class _ArrivalStats:
+    frames: int = 0
+    first_ms: int = -1
+    last_ms: int = -1
+    max_gap_ms: int = 0
+    reanchors: int = 0
+
+    def observe(self, offset_ms: int, reanchored: bool) -> None:
+        if self.first_ms < 0:
+            self.first_ms = offset_ms
+        if self.last_ms >= 0:
+            self.max_gap_ms = max(self.max_gap_ms, offset_ms - self.last_ms)
+        self.last_ms = offset_ms
+        self.frames += 1
+        self.reanchors += int(reanchored)
+
+
 class RingAudioCapture:
     """One attached owner, one recording, no TX or browser microphone."""
 
     def __init__(self, owner: Any, current: Callable[[], bool], *,
                  clock: Callable[[], float], wall: Callable[[], float], seconds: int,
-                 consent: Callable[[], bool] = lambda: True, full_clip: bool = False) -> None:
+                 consent: Callable[[], bool] = lambda: True, full_clip: bool = False,
+                 extended_clip: bool = False) -> None:
         self.owner = owner
         self.current = current
         self.consent = consent
@@ -45,14 +71,23 @@ class RingAudioCapture:
         self.started = clock()
         self.wall_offset = self.started - wall()
         self.full_clip = full_clip
-        self.seconds = (_MAX_SECONDS if full_clip and seconds > 0 else
-                        max(0, min(seconds, _LEGACY_MAX_SECONDS)))
+        self.max_seconds = _EXTENDED_MAX_SECONDS if full_clip and extended_clip else _MAX_SECONDS
+        if full_clip and extended_clip:
+            self.seconds = max(0, min(seconds, _EXTENDED_CAPTURE_SECONDS))
+        else:
+            self.seconds = (self.max_seconds if full_clip and seconds > 0 else
+                            max(0, min(seconds, _LEGACY_MAX_SECONDS)))
         self.deadline = self.started + self.seconds
         self.frames: list[tuple[float, bytes]] = []
         self.anchors: dict[tuple[int, int], VideoAnchor] = {}
         self.next_at: float | None = None
+        self.last_rtp_timestamp: int | None = None
         self.video_finished_at: float | None = None
         self.active = False
+        # Recording-only, accepted PCM callback timing; not native ingress,
+        # RTP timing or an estimate of dropped network packets.
+        self._arrivals = {phase: _ArrivalStats() for phase in _RECORDING_PHASES}
+        self._observability_reported = False
 
     def permitted(self) -> bool:
         if self.revoked:
@@ -64,6 +99,7 @@ class RingAudioCapture:
             pass
         self.revoked = True
         self.frames.clear()
+        self._arrivals.clear()
         return False
 
     def start(self) -> bool:
@@ -92,28 +128,98 @@ class RingAudioCapture:
         if (now >= self.deadline or not isinstance(pcm, bytes)
                 or len(pcm) != _FRAME_BYTES or len(self.frames) >= self.seconds * 50):
             return
-        # The existing IPC has no RTP PTS. Use 20 ms frames, preserving arrival
-        # gaps larger than jitter, and never compress or extend the capture.
+        # Anchor the actual RTP sample clock at the first admitted callback.
+        # The clock is scoped to this native owner, never to the browser or
+        # another call. Consecutive samples preserve burst order and losses
+        # even when arrival intervals are much shorter than 20 ms.
         received_start = max(self.started, now - _SAMPLES / _RATE)
+        rtp = getattr(self.owner, "audio_frame_rtp_timestamp", None)
+        if type(rtp) is not int or not 0 <= rtp <= 0xFFFFFFFF:
+            rtp = None
         at = self.next_at
-        if at is None or received_start - at > 0.10:
+        reanchored = False
+        if at is None:
             at = received_start
+        elif rtp is not None and self.last_rtp_timestamp is not None:
+            delta = (rtp - self.last_rtp_timestamp) & 0xFFFFFFFF
+            predicted = at + (delta - _SAMPLES) / _RATE
+            # A single RTP discontinuity must not fabricate silence far into
+            # the future, overwrite old PCM, or extend the capture window.
+            if (0 < delta <= self.seconds * _RATE and delta % _SAMPLES == 0
+                    and received_start - 0.50 <= predicted <= received_start + 0.125):
+                at = predicted
+            else:
+                at = max(at, received_start)
+                reanchored = True
+        elif received_start - at > 0.10:
+            # Backward-compatible legacy helper (no RTP clock); do not infer
+            # individual lost packets from arrival jitter alone.
+            at = received_start
+            reanchored = True
         if at >= self.deadline:
             return
         self.frames.append((at, pcm))
         self.next_at = at + _SAMPLES / _RATE
+        self.last_rtp_timestamp = rtp
+        # Observability must not affect media or the existing arrival clock.
+        try:
+            phase = getattr(self.owner, "call_phase", None)
+            requested = getattr(self.owner, "answer_requested", None)
+            if phase == "in_call":
+                key = "bound"
+            elif requested is True:
+                key = "pending"
+            elif requested is False and phase == "ringing":
+                key = "pre_request"
+            else:
+                key = "unknown"
+            offset_ms = max(0, min(self.seconds * 1000, round((now - self.started) * 1000)))
+            self._arrivals[key].observe(offset_ms, reanchored)
+        except Exception:
+            pass
 
-    def observe_segments(self, stream: Any, path: Path) -> None:
-        """Observe only the existing recording/HLS outputs; do not start a stream."""
-        if not self.active or not self.permitted() or not self.current() or len(self.anchors) >= _MAX_ANCHORS:
+    def report_observability(self) -> None:
+        """One bounded summary; absent phases have explicit zero counts.
+
+        Offsets are relative to this capture admission, not Ring or RTP time.
+        'pending' starts at the accepted backend Answer request, while 'bound'
+        requires the owner's in_call state. No media or native identifiers.
+        """
+        if self._observability_reported:
+            return
+        self._observability_reported = True
+        if not self.permitted():
+            return
+        for phase in _RECORDING_PHASES:
+            stats = self._arrivals[phase]
+            _LOGGER.info(
+                "Comelit ring audio capture_timing phase=%s frames=%d first_ms=%d "
+                "last_ms=%d max_gap_ms=%d reanchors=%d",
+                phase, stats.frames, stats.first_ms, stats.last_ms,
+                stats.max_gap_ms, stats.reanchors,
+            )
+
+    def observe_segments(self, stream: Any, path: Path, *, final_recorder: Any = None) -> None:
+        """Observe the existing recorder/HLS outputs; never start a stream.
+
+        At end, capture only the exact old recorder's anchor metadata before
+        removing it. Do not look at HLS or a replacement recorder when the
+        old native owner is inactive; this cannot admit any additional RX.
+        """
+        if not self.active or not self.permitted() or len(self.anchors) >= _MAX_ANCHORS:
+            return
+        if final_recorder is None and not self.current():
             return
         try:
             outputs = stream.outputs()
             recorder = outputs.get("recorder")
             hls = outputs.get("hls")
-            # Include the potential HA lookback segment even with lookback=0.
             candidates = []
-            if hls is not None:
+            if final_recorder is not None:
+                if recorder is not final_recorder or recorder.video_path != str(path):
+                    return
+            elif hls is not None:
+                # The ordinary HA async_record path may still prepend HLS.
                 candidates.extend(list(hls.get_segments())[-2:])
             if recorder is not None and recorder.video_path == str(path):
                 candidates.extend(list(recorder.get_segments())[:2])
@@ -160,14 +266,17 @@ class RingAudioCapture:
         if self.revoked or not math.isfinite(duration) or duration <= 0:
             return b"", 0
         # In the explicitly authorised full-clip mode reserve audio timeline
-        # over the actual video length (up to 30 s). Real RX is still collected
-        # only while the original HA record runs, at most 30 s from admission.
+        # over the actual video length (up to the selected cap). Real RX is still collected
+        # only while the original HA record runs (30 s ordinary full clip, or
+        # at most 120 s when explicitly opting in). The 130 s extended audio
+        # timeline cap accommodates HA's segment/pre-roll margin; it does not
+        # admit RX past the recording deadline.
         # Uncaptured leading/trailing intervals are silence, never speech.
         if self.full_clip:
-            end = min(start + duration, start + _MAX_SECONDS)
+            end = min(start + duration, start + self.max_seconds)
         else:
             end = min(start + duration, self.deadline)
-        size = min(_RATE * _MAX_SECONDS, max(0, round((end - start) * _RATE)))
+        size = min(_RATE * self.max_seconds, max(0, round((end - start) * _RATE)))
         if size <= 0:
             return b"", 0
         pcm = bytearray(size * 2)
@@ -182,6 +291,57 @@ class RingAudioCapture:
                 covered += last - first
         return (bytes(pcm), covered) if covered else (b"", 0)
 
+
+def validate_extended_video_bound(path: Path, maximum_seconds: int) -> bool:
+    """Bound the *published* extended MP4, video AND any AAC presentation.
+
+    HA may retain the final whole segment. Refuse an unverified/malformed
+    duration or oversized presentation rather than silently exceed the
+    explicit bounded margin. Packet-only walk; no video decoding. Check
+    container and each declared stream duration when present as well as all
+    actual packet ranges. Conservative on encoder priming/padding: a mux
+    over the bound is discarded and the verified raw video can still publish.
+    """
+    try:
+        import av
+        with av.open(str(path), mode="r") as source:
+            if len(source.streams.video) != 1 or len(source.streams.audio) > 1:
+                return False
+            if len(source.streams) != 1 + len(source.streams.audio):
+                return False
+            if source.duration is not None and not 0 < Fraction(source.duration, av.time_base) <= maximum_seconds:
+                return False
+            first: Fraction | None = None
+            end: Fraction | None = None
+            count = 0
+            counts: dict[int, int] = {}
+            for stream in source.streams:
+                if stream.duration is not None:
+                    tick = Fraction(stream.time_base)
+                    if tick <= 0 or not 0 < stream.duration * tick <= maximum_seconds:
+                        return False
+                counts[stream.index] = 0
+            for packet in source.demux():
+                if not packet.size:
+                    continue
+                count += 1
+                if (count > 12000 or packet.pts is None or packet.dts is None
+                        or packet.time_base is None or packet.duration is None or packet.duration <= 0):
+                    return False
+                tick = Fraction(packet.time_base)
+                if tick <= 0 or packet.stream.index not in counts:
+                    return False
+                counts[packet.stream.index] += 1
+                pts = packet.pts * tick
+                packet_end = (packet.pts + packet.duration) * tick
+                first = pts if first is None else min(first, pts)
+                end = packet_end if end is None else max(end, packet_end)
+                if end - first > maximum_seconds:
+                    return False
+            return (first is not None and end is not None
+                    and all(counts.values()) and 0 < end - first <= maximum_seconds)
+    except Exception:
+        return False
 
 def _fingerprint(packets: list[Any]) -> tuple[bytes, ...]:
     return tuple(sha256(bytes(packet)).digest() for packet in packets[:3])
@@ -222,6 +382,79 @@ def _video_packets_match(original: list[VideoPacketIdentity], output: list[Video
     return True
 
 
+def _bounded_ms(delta: Fraction) -> int:
+    return min(_MAX_TIMING_MS, max(0, round(delta * 1000)))
+
+
+class _SourceVideoTiming:
+    """Bounded packet-time observations, not a decoded-frame loss estimate."""
+
+    def __init__(self) -> None:
+        self.packets = 0
+        self.pts_missing = 0
+        self.dts_missing = 0
+        self.pts_backwards = 0
+        self.dts_nonincreasing = 0
+        self.duration_invalid = 0
+        self.duration_max_ms = 0
+        self.dts_max_gap_ms = 0
+        self._pts: list[Fraction] = []
+        self._last_dts: Fraction | None = None
+
+    def observe(self, packet: Any) -> None:
+        if self.packets >= _MAX_VIDEO_AUDIT_PACKETS:
+            return
+        self.packets += 1
+        try:
+            tick = Fraction(packet.time_base)
+            if tick <= 0:
+                raise ValueError("invalid tick")
+        except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+            self.pts_missing += 1
+            self.dts_missing += 1
+            self.duration_invalid += 1
+            return
+        if packet.pts is None:
+            self.pts_missing += 1
+        else:
+            pts = packet.pts * tick
+            if self._pts and pts < self._pts[-1]:
+                # Demux order differs from display order for B-frames.
+                self.pts_backwards += 1
+            self._pts.append(pts)
+        if packet.dts is None:
+            self.dts_missing += 1
+        else:
+            dts = packet.dts * tick
+            if self._last_dts is not None:
+                delta = dts - self._last_dts
+                if delta <= 0:
+                    self.dts_nonincreasing += 1
+                else:
+                    self.dts_max_gap_ms = max(self.dts_max_gap_ms, _bounded_ms(delta))
+            self._last_dts = dts
+        if packet.duration is None or packet.duration <= 0:
+            self.duration_invalid += 1
+        else:
+            self.duration_max_ms = max(self.duration_max_ms, _bounded_ms(packet.duration * tick))
+
+    def report(self, status: str) -> None:
+        display_order = sorted(set(self._pts))
+        max_pts_gap_ms = max(
+            (_bounded_ms(b - a) for a, b in zip(display_order, display_order[1:])),
+            default=0,
+        )
+        _LOGGER.info(
+            "Comelit ring video source_timing status=%s packets=%d pts_missing=%d "
+            "dts_missing=%d pts_duplicate=%d pts_backwards=%d dts_nonincreasing=%d "
+            "pts_max_gap_ms=%d dts_max_gap_ms=%d duration_invalid=%d duration_max_ms=%d",
+            status, self.packets, self.pts_missing, self.dts_missing,
+            len(self._pts) - len(display_order), self.pts_backwards,
+            self.dts_nonincreasing, max_pts_gap_ms, self.dts_max_gap_ms,
+            self.duration_invalid, self.duration_max_ms,
+        )
+
+
 def _audit_source_video(av: Any, path: Path) -> None:
     """Decode the local source once; log only counts, never decoded imagery.
 
@@ -230,20 +463,34 @@ def _audit_source_video(av: Any, path: Path) -> None:
     corrupted H.264. No re-encoding or reconstruction of missing frames.
     """
     frames = corrupt = errors = 0
+    timing = _SourceVideoTiming()
+    status = "unavailable"
     try:
         with av.open(str(path), mode="r") as source:
+            if len(source.streams.video) != 1:
+                return
             video = source.streams.video[0]
+            if video.codec_context.name != "h264":
+                return
             if video.width * video.height > 1920 * 1080:
+                status = "skipped_resolution"
                 _LOGGER.info("Comelit ring video source_audit=skipped_resolution")
                 return
             video.codec_context.thread_count = 1
             with av.logging.Capture(local=True) as messages:
                 for packet in source.demux(video=0):
+                    if packet.size:
+                        if timing.packets >= _MAX_VIDEO_AUDIT_PACKETS:
+                            status = "bounded"
+                            _LOGGER.info("Comelit ring video source_audit=bounded frames=%d corrupt=%d", frames, corrupt)
+                            return
+                        timing.observe(packet)
                     try:
                         for frame in packet.decode():
                             frames += 1
                             corrupt += int(bool(frame.is_corrupt))
                             if frames > 1000:
+                                status = "bounded"
                                 _LOGGER.info("Comelit ring video source_audit=bounded frames=%d corrupt=%d", frames, corrupt)
                                 return
                     except Exception:
@@ -254,10 +501,45 @@ def _audit_source_video(av: Any, path: Path) -> None:
                                     if any(mark in str(message).lower() for mark in (
                                         "error while decoding", "corrupted macroblock",
                                         "out of range intra", "invalid nal", "concealing")))
+            status = "complete"
             _LOGGER.info("Comelit ring video source_audit=complete frames=%d corrupt=%d errors=%d decoder_warnings=%d",
                          frames, corrupt, errors, logged_errors)
     except Exception:
+        status = "unavailable"
         _LOGGER.info("Comelit ring video source_audit=unavailable frames=%d corrupt=%d errors=%d", frames, corrupt, errors)
+    finally:
+        try:
+            timing.report(status)
+        except Exception:
+            pass
+
+
+def _audit_source_packet_timing(av: Any, path: Path) -> None:
+    """Cheap demux-only fallback for completed clips without usable RX/anchor.
+
+    Never introduce a decoder pass in the former fast video-only path.
+    """
+    timing = _SourceVideoTiming()
+    status = "packet_only_unavailable"
+    try:
+        with av.open(str(path), mode="r") as source:
+            if len(source.streams.video) != 1 or source.streams.video[0].codec_context.name != "h264":
+                return
+            for packet in source.demux(video=0):
+                if not packet.size:
+                    continue
+                if timing.packets >= _MAX_VIDEO_AUDIT_PACKETS:
+                    status = "packet_only_bounded"
+                    return
+                timing.observe(packet)
+            status = "packet_only_complete"
+    except Exception:
+        pass
+    finally:
+        try:
+            timing.report(status)
+        except Exception:
+            pass
 
 
 def _segment_fingerprint(av: Any, segment: Any) -> tuple[bytes, ...]:
@@ -311,10 +593,17 @@ def stage_ring_audio(path: Path, capture: RingAudioCapture) -> str | StagedRingA
     Run in an executor after the original HA recorder finished. No audio files
     are produced; a failed/ambiguous mux always leaves the original intact.
     """
-    if not capture.frames:
-        return "no_rx"
-    if not capture.anchors:
-        return "no_video_anchor"
+    if not capture.frames or not capture.anchors:
+        # Same completed, already-authorised source MP4, same bounded audit
+        # worker. No RX/anchor must still leave the original video untouched.
+        outcome = "no_rx" if not capture.frames else "no_video_anchor"
+        try:
+            if 0 < path.stat().st_size <= _MAX_VIDEO_BYTES:
+                import av
+                _audit_source_packet_timing(av, path)
+        except Exception:
+            pass
+        return outcome
     staged: Path | None = None
     keep_staged = False
     try:

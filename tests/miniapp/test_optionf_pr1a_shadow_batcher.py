@@ -36,36 +36,6 @@ def _completed_batch(lines: tuple[str, ...]):
     return completed[0]
 
 
-def test_media_owner_ring_batch_produces_shadow_decision_only():
-    snapshots: list[dict[str, object]] = []
-    enabled = run_media_replay(
-        str(ROOT),
-        _lines("03_media_owner_ring.golden.txt"),
-        shadow_enabled=True,
-        shadow_snapshots=snapshots,
-    )
-    disabled = run_media_replay(
-        str(ROOT),
-        _lines("03_media_owner_ring.golden.txt"),
-        shadow_enabled=False,
-    )
-
-    assert enabled == disabled
-    assert len(snapshots) == 1
-    snapshot = snapshots[0]
-    completed = snapshot["batchers"][ring_shadow.SHADOW_OWNER_MEDIA]["completed"]
-    decisions = snapshot["decisions"]
-    assert len(completed) == 1
-    assert completed[0]["markers"] == (
-        "V4_RING_OBSERVED=true",
-        "V4_RING_DIRECTION=DEVICE_TO_CLIENT",
-        "V4_RING_KIND=CALL_INIT",
-        "V4_RING_DOOR=entrance",
-        "V4_RING_SOURCE=00000643",
-    )
-    assert len(decisions) == 1
-    assert decisions[0]["decision"] == ring_shadow.SHADOW_DECISION_SHADOW
-    assert decisions[0]["production_effect"] is False
 
 
 def test_retransmit_batch_shadow_suppression_only():
@@ -176,16 +146,6 @@ def test_sha_presence_flags_follow_native_marker_order():
     assert retransmit_completed[1]["retransmit_sha_present"] is True
 
 
-def test_media_replay_harness_covers_media_reader_path():
-    digest = run_media_replay(
-        str(ROOT),
-        _lines("03_media_owner_ring.golden.txt"),
-        shadow_enabled=False,
-    )
-
-    assert "error" not in digest
-    assert "P80_MEDIA_ACTIVE=true" in digest["marker_tail"]
-    assert "V4_RING_OBSERVED=true" in digest["marker_tail"]
 
 
 def test_conflicting_duplicate_marker_is_fail_closed():

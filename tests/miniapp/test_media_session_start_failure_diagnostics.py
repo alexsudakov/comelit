@@ -60,10 +60,10 @@ def _manager(listener: _Listener, transport: _Transport):
     return media_session.ComelitMediaSessionManager(listener, transport)
 
 
-def test_listener_pause_failure_is_retained_separately_from_current_error() -> None:
+def test_unified_start_failure_is_retained_separately_from_current_error() -> None:
     async def exercise() -> None:
         listener = _Listener(pause_error=RuntimeError("private detail"))
-        manager = _manager(listener, _Transport())
+        manager = _manager(listener, _Transport(start_error=RuntimeError("private detail")))
 
         with pytest.raises(media_session.ComelitMediaSessionError):
             await manager.async_acquire(panel="entrance", reason="camera_view")
@@ -72,13 +72,13 @@ def test_listener_pause_failure_is_retained_separately_from_current_error() -> N
         assert status["phase"] == "inactive"
         assert status["last_error"] is None
         assert status["last_start_failure"]["reason"] == "start_failed:RuntimeError"
-        assert status["last_start_failure"]["stage"] == "listener_pause"
+        assert status["last_start_failure"]["stage"] == "transport_start"
         assert status["last_start_failure"]["transport_last_error"] is None
         assert status["last_start_failure"]["transport_native_exit_code"] is None
         failed_at = datetime.fromisoformat(status["last_start_failure"]["at"])
         assert failed_at.tzinfo is not None
         assert failed_at.utcoffset() == UTC.utcoffset(failed_at)
-        assert listener.resume_calls == 1
+        assert listener.resume_calls == 0
 
     asyncio.run(exercise())
 
@@ -101,7 +101,7 @@ def test_transport_failure_retains_only_bounded_safe_transport_evidence() -> Non
         assert failure["transport_last_error"] == "<redacted>"
         assert failure["transport_native_exit_code"] is None
         assert "secret" not in repr(failure)
-        assert listener.resume_calls == 1
+        assert listener.resume_calls == 0
 
     asyncio.run(exercise())
 

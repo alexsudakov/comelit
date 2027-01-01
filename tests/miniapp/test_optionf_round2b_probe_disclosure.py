@@ -92,7 +92,6 @@ def test_probe_key_sets_match_reader_allowlists():
     assert (
         ring_probe_log.RING_PROBE_KEYS
         == runtime._RING_PROBE_MARKER_KEYS
-        == media_transport._RING_PROBE_MARKER_KEYS
     )
 
 
@@ -108,17 +107,6 @@ def test_t1_listener_complete_initial_batch_emits_one_bounded_line(caplog):
     ]
 
 
-def test_t2_media_complete_initial_batch_emits_owner_media(caplog):
-    instance = _media()
-
-    with caplog.at_level(logging.INFO):
-        _feed(instance, _complete_batch())
-
-    messages = _probe_messages(caplog)
-    assert len(messages) == 1
-    assert "owner=media" in messages[0]
-    assert "peer_connection=1234" in messages[0]
-    assert "body_32_35=1234abcd" in messages[0]
 
 
 def test_t3_retransmit_phase_is_disclosed(caplog):
@@ -280,23 +268,16 @@ def test_t9_malformed_batch_keeps_reader_working(caplog):
 
 def test_t10_probe_values_remain_redacted_in_marker_collections(caplog):
     listener = _listener()
-    media = _media()
 
     with caplog.at_level(logging.INFO):
         _feed(listener, _complete_batch())
-        _feed(media, _complete_batch())
-        media._emit_native_success_summary()
 
     assert listener._native_marker_tail == []
     assert getattr(listener, "_native_protocol_markers", []) == []
-    assert media._native_marker_tail == []
-    assert media._native_protocol_markers == []
     rendered_collections = "\n".join(
         [
             repr(listener._native_marker_tail),
             repr(getattr(listener, "_native_protocol_markers", [])),
-            repr(media._native_marker_tail),
-            repr(media._native_protocol_markers),
         ]
     )
     assert "1234" not in rendered_collections
@@ -307,7 +288,6 @@ def test_t10_probe_values_remain_redacted_in_marker_collections(caplog):
         if "safe_native_markers=" in record.message
         or "protocol_native_markers=" in record.message
     ]
-    assert summary_messages
     assert all("1234" not in message for message in summary_messages)
     assert all("1234abcd" not in message for message in summary_messages)
 
@@ -341,16 +321,6 @@ def test_t13_global_safe_value_regexes_unchanged():
         == "^(?:PASS|FAIL|true|false|READY|OPEN|CLOSED|UNKNOWN_OUTCOME|"
         "REJECTED|REJECTED_NOT_READY|FAILED_SAFE|[0-9]{1,10})$"
     )
-    assert (
-        media_transport._MEDIA_NATIVE_MARKER_SAFE_VALUE_RE.pattern
-        == "^(?:PASS|FAIL|true|false|READY|OPEN|CLOSED|ACTIVE_MEDIA_SINGLE|"
-        "UNKNOWN_OUTCOME|REJECTED|REJECTED_NOT_READY|FAILED_SAFE|EXPECTED_TERMINAL_SHUTDOWN|"
-        "SIGNAL_STAGE|MEDIA_FORWARDING|RTPC_STAGE|PSEUDOTCP|GRACEFUL_STOP|CTPP|"
-        "TX_PENDING|REFRESH_OUTSTANDING|REFRESH_FAIL_CLOSED|INITIAL_001A|"
-        "DOOR_INFLIGHT|DOOR_ALREADY_SENT|"
-        "CALL_INIT|DEVICE_TO_CLIENT|ABSENT|AMBIGUOUS|DEFERRED|STRUCTURAL_ACK|STATE_SCOPED_STRUCTURAL|"
-        "FATAL|NONE|[0-9]{1,20}|[0-9]{1,3}(?:,[0-9]{1,3}){0,127})$"
-    )
 
 
 def test_t14_listener_production_visible_digest_unchanged_by_probe_lines():
@@ -359,13 +329,4 @@ def test_t14_listener_production_visible_digest_unchanged_by_probe_lines():
 
     assert run_listener_replay(str(ROOT), lines, shadow_enabled=True) == (
         run_listener_replay(str(ROOT), base_lines, shadow_enabled=True)
-    )
-
-
-def test_t15_media_production_visible_digest_unchanged_by_probe_lines():
-    base_lines = _fixture_lines("03_media_owner_ring.golden.txt")
-    lines = _insert_probe_batch(base_lines)
-
-    assert run_media_replay(str(ROOT), lines, shadow_enabled=True) == (
-        run_media_replay(str(ROOT), base_lines, shadow_enabled=True)
     )

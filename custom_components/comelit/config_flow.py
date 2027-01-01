@@ -17,6 +17,7 @@ from .const import (
     CONF_RECORD_VISITOR_AUDIO,
     CONF_RECORD_VISITOR_AUDIO_REVISION,
     CONF_RECORD_VISITOR_AUDIO_FULL_CLIP,
+    CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP,
     CONF_PANEL_GENERATION,
     DATA_MINIAPP,
     CONF_MINIAPP_SURVEILLANCE_LABEL,
@@ -252,16 +253,19 @@ class ComelitOptionsFlow(config_entries.OptionsFlow):
                     generation += 1
                 record_audio = user_input.get(CONF_RECORD_VISITOR_AUDIO) is True
                 full_clip = record_audio and user_input.get(CONF_RECORD_VISITOR_AUDIO_FULL_CLIP) is True
+                extended_clip = full_clip and user_input.get(CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP) is True
                 audio_revision = current.get(CONF_RECORD_VISITOR_AUDIO_REVISION, 0)
                 if type(audio_revision) is not int or audio_revision < 0:
                     audio_revision = 0
                 if (record_audio != (current.get(CONF_RECORD_VISITOR_AUDIO) is True)
-                        or full_clip != (current.get(CONF_RECORD_VISITOR_AUDIO_FULL_CLIP) is True)):
+                        or full_clip != (current.get(CONF_RECORD_VISITOR_AUDIO_FULL_CLIP) is True)
+                        or extended_clip != (current.get(CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP) is True)):
                     audio_revision += 1
                 options = {
                     CONF_PANEL_ENABLED: panel_enabled,
                     CONF_RECORD_VISITOR_AUDIO: record_audio,
                     CONF_RECORD_VISITOR_AUDIO_FULL_CLIP: full_clip,
+                    CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP: extended_clip,
                     CONF_RECORD_VISITOR_AUDIO_REVISION: audio_revision,
                     CONF_PANEL_GENERATION: generation,
                     CONF_MINIAPP_ENABLED: enabled,
@@ -293,6 +297,10 @@ class ComelitOptionsFlow(config_entries.OptionsFlow):
                 vol.Optional(
                     CONF_RECORD_VISITOR_AUDIO_FULL_CLIP,
                     default=current.get(CONF_RECORD_VISITOR_AUDIO_FULL_CLIP) is True,
+                ): bool,
+                vol.Optional(
+                    CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP,
+                    default=current.get(CONF_RECORD_VISITOR_AUDIO_EXTENDED_CLIP) is True,
                 ): bool,
                 vol.Optional("panel_pair", default=False): bool,
                 vol.Optional("panel_revoke", default=False): bool,

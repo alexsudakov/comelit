@@ -228,11 +228,11 @@ class AttachedRecoveryStateCorrectionTests(unittest.TestCase):
         self.assertEqual(runtime.start_count, 0)
         self.assertEqual(supervisor.state, module.LISTENER_STATE_ERROR)
 
-    def test_door_and_media_pause_are_blocked_while_recovery_is_required(self) -> None:
+    def test_entrance_and_gate_are_blocked_while_recovery_is_required(self) -> None:
         module, runtime, supervisor, _ = self._make()
         supervisor._attached_stop_recovery_required = True
         with self.assertRaisesRegex(RuntimeError, module.ATTACHED_STOP_RECOVERY_ERROR):
-            asyncio.run(supervisor.async_pause_for_media())
+            asyncio.run(supervisor.async_open_entrance_door())
         with self.assertRaisesRegex(RuntimeError, module.ATTACHED_STOP_RECOVERY_ERROR):
             asyncio.run(supervisor.async_open_gate_door())
         self.assertEqual(runtime.start_count, 0)

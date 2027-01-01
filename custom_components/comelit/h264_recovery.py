@@ -69,6 +69,7 @@ class _BootstrapAccessUnit:
     started_at: float
     first_sequence: int
     last_sequence: int
+    first_observation: int
 
 
 @dataclass
@@ -76,6 +77,9 @@ class _OutputSink:
     port: int | None
     transport: asyncio.DatagramTransport
     active: bool
+    pending: Callable[[], bool] | None = None
+    # Reject pre-admission reordering during the initial RTP sequence window.
+    join_floor: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -630,6 +634,10 @@ class _H264BootstrapCache:
         self._clock = clock
         self._last_sps: bytes | None = None
         self._last_pps: bytes | None = None
+        self._observation = 0
+        self._last_sps_observation = 0
+        self._last_pps_observation = 0
+        self._last_idr_observation = 0
         self._last_idr_au: tuple[bytes, ...] = ()
         self._last_idr_key: tuple[int, int] | None = None
         self._last_idr_first_sequence: int | None = None
@@ -639,6 +647,7 @@ class _H264BootstrapCache:
         self._last_key_by_ssrc: dict[int, tuple[int, int]] = {}
         self._live_tail: tuple[int, int, int] | None = None
         self._tail_ordered = False
+        self._tail_boundary = False
         self._decoder_seed: tuple[bytes, tuple[bytes, bytes]] | None = None
         self._seed_ssrc: int | None = None
         self._seed_ineligible = not retain_decoder_seed
@@ -684,40 +693,114 @@ class _H264BootstrapCache:
             seen.add(packet)
         return tuple(packets)
 
-    def activation_snapshot(self) -> tuple[bytes, ...]:
-        """Replay only a contiguous suffix reaching the current live RTP tail.
+    def activation_snapshot(
+        self, current_au: _BootstrapAccessUnit | None = None,
+    ) -> tuple[bytes, ...]:
+        """Replay a complete random-access AU contiguous through the live tail.
 
-        Cached parameter sets and the startup IDR may be separated from
-        current pictures by many missing reference frames. Do not splice
-        such a historical prefix into the late consumer's RTP stream.
-        With no safe suffix, join live and let the access-unit gate await
-        the next random-access point.
+        The current AU is available only at its terminal marker, including
+        recovery-point non-IDR pictures. A cached IDR may be used on explicit
+        activation, but never splice old reference history into live media.
         """
-        packets = self.snapshot()
-        previous = None
-        for packet in packets:
-            rtp = _parse_rtp(packet)
-            if rtp is None or rtp.payload_type != H264_PAYLOAD_TYPE:
-                return ()
-            if previous is not None and (
-                previous.ssrc != rtp.ssrc
-                or ((previous.sequence + 1) & 0xFFFF) != rtp.sequence
-            ):
-                return ()
-            # A marker on an unfinished FU-A cannot complete an IDR.
-            if rtp.marker and (rtp.payload[0] & 0x1F) == 28 and (
-                len(rtp.payload) < 2 or not (rtp.payload[1] & 0x40)
-            ):
-                return ()
-            previous = rtp
-        if (
-            previous is None
-            or not self._tail_ordered
-            or self._live_tail
-            != (previous.ssrc, previous.sequence, previous.timestamp)
+        au = tuple(current_au.packets) if current_au is not None else self._last_idr_au
+        first_observation = (current_au.first_observation if current_au is not None
+                             else self._last_idr_observation)
+        if (not au or not self._tail_ordered or not self._tail_boundary
+                or first_observation + len(au) - 1 != self._observation):
+            return ()
+        parsed_au = [_parse_rtp(packet) for packet in au]
+        first, last = parsed_au[0], parsed_au[-1]
+        if first is None or last is None or self._live_tail != (
+            last.ssrc, last.sequence, last.timestamp
         ):
             return ()
+        if any(
+            rtp is None or rtp.ssrc != first.ssrc or rtp.timestamp != first.timestamp
+            or rtp.marker != (i == len(au) - 1)
+            or rtp.sequence != ((first.sequence + i) & 0xFFFF)
+            for i, rtp in enumerate(parsed_au)
+        ):
+            return ()
+
+        # Parameter sets may already be INSIDE the AU after an AUD; never
+        # move them ahead of the original leading packet. Prepend only the
+        # exact immediately adjacent SPS/PPS packets, in RTP sequence order.
+        packets = (*self.adjacent_parameter_prefix(first, first_observation), *au)
+        if (len(packets) > self._max_packets
+                or sum(map(len, packets)) > self._max_bytes):
+            return ()
+        nals = _depacketize_seed_packets(packets)
+        if nals is None:
+            return ()
+        kinds = {nal[0] & 0x1F for nal in nals}
+        if ((self._last_sps is not None and 7 not in kinds)
+                or (self._last_pps is not None and 8 not in kinds)):
+            return ()
+        vcl = [nal for nal in nals if 1 <= (nal[0] & 0x1F) <= 5]
+        if not vcl:
+            return ()
+        if (vcl[0][0] & 0x1F) == 5:
+            for index, nal in enumerate(vcl):
+                header = _parse_slice_header(nal[1:])
+                if ((nal[0] & 0x1F) != 5 or header is None
+                        or (header[0] == 0) != (index == 0)):
+                    return ()
+        elif not is_h264_intra_recovery_access_unit(nals):
+            return ()
         return packets
+
+    def adjacent_parameter_prefix(
+        self, first: _RtpPacket, first_observation: int | None = None,
+    ) -> tuple[bytes, ...]:
+        """Only complete non-VCL parameter packets actually preceding first.
+
+        The sequence can wrap during a long call; the observation ordinal
+        proves that a matching cached packet is not from an earlier epoch.
+        """
+        prefix = []
+        wanted = (first.sequence - 1) & 0xFFFF
+        observation = (self._observation + 1 if first_observation is None
+                       else first_observation) - 1
+        for _ in range(2):
+            matches = {
+                packet for packet, ordinal in (
+                    (self._last_sps, self._last_sps_observation),
+                    (self._last_pps, self._last_pps_observation),
+                )
+                if packet is not None and ordinal == observation
+                and (rtp := _parse_rtp(packet)) is not None
+                and rtp.ssrc == first.ssrc and rtp.sequence == wanted
+            }
+            if len(matches) != 1:
+                break
+            packet = matches.pop()
+            nals = _depacketize_seed_packets((packet,))
+            if nals is None or any((nal[0] & 0x1F) not in (6, 7, 8, 9) for nal in nals):
+                break
+            prefix.insert(0, packet)
+            wanted = (wanted - 1) & 0xFFFF
+            observation -= 1
+        return tuple(prefix)
+
+    def can_start_live(self, rtp: _RtpPacket | None) -> bool:
+        """Prove the next rewritten RTP packet begins a new AU."""
+        tail = self._live_tail
+        if (
+            rtp is None or rtp.payload_type != H264_PAYLOAD_TYPE
+            or tail is None or not self._tail_ordered or not self._tail_boundary
+            or rtp.ssrc != tail[0] or rtp.sequence != ((tail[1] + 1) & 0xFFFF)
+            or rtp.timestamp == tail[2] or not rtp.payload
+        ):
+            return False
+        payload = rtp.payload
+        if (payload[0] & 0x1F) == 28:
+            return (
+                len(payload) >= 3 and not (payload[0] & 0x80)
+                and (payload[1] & 0xE0) == 0x80
+                and 1 <= (payload[1] & 0x1F) <= 23
+                and not rtp.marker
+            )
+        return _depacketize_seed_packets((rtp.data,)) is not None
 
     def _cached_packets(self) -> tuple[bytes, ...]:
         return self.snapshot()
@@ -768,11 +851,14 @@ class _H264BootstrapCache:
             else:
                 return
 
-    def observe_packet(self, packet: bytes) -> None:
+    def observe_packet(
+        self, packet: bytes, *, collect_complete: bool = False,
+    ) -> _BootstrapAccessUnit | None:
+        """Observe RTP and optionally expose this just-completed bounded AU."""
         rtp = _parse_rtp(packet)
         if rtp is None or rtp.payload_type != H264_PAYLOAD_TYPE:
             self._tail_ordered = False
-            return
+            return None
         if not self._seed_ineligible and self._seed_ssrc is None:
             self._seed_ssrc = rtp.ssrc
         elif not self._seed_ineligible and self._seed_ssrc != rtp.ssrc:
@@ -811,24 +897,40 @@ class _H264BootstrapCache:
         # and make an old cached IDR eligible for replay again.
         if reordered:
             self._tail_ordered = False
-            return
+            return None
+        self._observation += 1
         self._live_tail = (rtp.ssrc, rtp.sequence, rtp.timestamp)
         self._tail_ordered = True
+        # A marker on a malformed or unfinished fragment is not a boundary.
+        # An orphaned terminal fragment may delimit the skipped AU, but is
+        # never itself sent as a newly admitted sink's first packet.
+        self._tail_boundary = bool(rtp.marker and (
+            (raw_nal_type == 28 and len(rtp.payload) >= 3
+             and not (rtp.payload[0] & 0x80)
+             and (rtp.payload[1] & 0xE0) == 0x40
+             and 1 <= (rtp.payload[1] & 0x1F) <= 23)
+            or (raw_nal_type != 28 and _depacketize_seed_packets((packet,)) is not None)
+        ))
         if not usable:
-            return
+            return None
         if raw_nal_type != 28 and 7 in nal_types and len(packet) <= self._max_bytes:
             self._last_sps = packet
+            self._last_sps_observation = self._observation
         if raw_nal_type != 28 and 8 in nal_types and len(packet) <= self._max_bytes:
             self._last_pps = packet
+            self._last_pps_observation = self._observation
         self._enforce_total_bounds()
-        self._observe_access_unit(rtp, packet, _h264_payload_has_idr_start(rtp.payload))
+        return self._observe_access_unit(
+            rtp, packet, _h264_payload_has_idr_start(rtp.payload), collect_complete,
+        )
 
     def _observe_access_unit(
         self,
         rtp: _RtpPacket,
         packet: bytes,
         has_idr_packet: bool,
-    ) -> None:
+        collect_complete: bool,
+    ) -> _BootstrapAccessUnit | None:
         now = self._clock()
         self._evict_expired(now)
         key = (rtp.ssrc, rtp.timestamp)
@@ -847,6 +949,7 @@ class _H264BootstrapCache:
                 started_at=now,
                 first_sequence=rtp.sequence,
                 last_sequence=rtp.sequence,
+                first_observation=self._observation,
             )
             self._open_units[key] = unit
         unit.packets.append(packet)
@@ -859,9 +962,9 @@ class _H264BootstrapCache:
             or unit.packet_bytes > self._max_bytes
         ):
             self._open_units.pop(key, None)
-            return
+            return None
         if not rtp.marker:
-            return
+            return None
         self._open_units.pop(key, None)
         if unit.has_idr:
             if not self._seed_ineligible and self._decoder_seed is None:
@@ -871,11 +974,13 @@ class _H264BootstrapCache:
                 if seed is not None and len(seed[0]) <= self._max_bytes:
                     self._decoder_seed = seed
             self._last_idr_au = tuple(unit.packets)
+            self._last_idr_observation = unit.first_observation
             self._last_idr_key = key
             self._last_idr_first_sequence = unit.first_sequence
             self._last_idr_last_sequence = unit.last_sequence
             self._last_idr_completed_at = now
             self._enforce_total_bounds()
+        return unit if collect_complete else None
 
     def _evict_expired(self, now: float) -> None:
         expired = [
@@ -1386,7 +1491,19 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
                     if should_check_complete_idr
                     else None
                 )
-                self._bootstrap_cache.observe_packet(packet)
+                pending = any(sink.pending is not None for sink in self._sinks)
+                starts_au = pending and self._bootstrap_cache.can_start_live(parsed)
+                live_prefix = (
+                    self._bootstrap_cache.adjacent_parameter_prefix(parsed)
+                    if starts_au else ()
+                )
+                current_au = self._bootstrap_cache.observe_packet(
+                    packet, collect_complete=pending,
+                )
+                bootstrap = (
+                    self._bootstrap_cache.activation_snapshot(current_au)
+                    if current_au else ()
+                )
                 if before is not None:
                     after = self._bootstrap_diagnostics_safe()
                     self._log_complete_idr_milestone(before, after)
@@ -1394,8 +1511,41 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
                     if sink.port in self._activation_queues:
                         self._activation_queues[sink.port].append(packet)
                         continue
+                    if sink.pending is not None:
+                        # The existing admission predicate may inspect SDP
+                        # readiness on disk. Check only when media can start,
+                        # not for every dropped fragment while pending.
+                        if not (bootstrap or starts_au):
+                            continue
+                        if not self._pending_current(sink):
+                            continue
+                        if bootstrap:
+                            # Cold start may have only one fragmented random
+                            # access AU. Replay its proven complete suffix.
+                            self._finish_activation(sink, bootstrap)
+                            continue  # current packet is already replayed
+                        if not starts_au:
+                            continue
+                        if live_prefix:
+                            # Retain exact adjacent parameter sets sent with
+                            # separate markers before the new picture.
+                            self._finish_activation(sink, (*live_prefix, packet))
+                            continue
+                        sink.pending = None
+                        sink.active = True
+                        sink.join_floor = (parsed.ssrc, parsed.sequence)
                     if not sink.active:
                         continue
+                    if sink.join_floor is not None and parsed is not None:
+                        ssrc, sequence = sink.join_floor
+                        if parsed.ssrc != ssrc:
+                            sink.join_floor = None
+                        else:
+                            distance = (parsed.sequence - sequence) & 0xFFFF
+                            if distance >= 0x8000:
+                                continue
+                            if distance >= 0x4000:
+                                sink.join_floor = None
                     try:
                         sink.transport.sendto(packet)
                     except Exception:
@@ -1413,55 +1563,92 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
     def decoder_seed(self) -> bytes | None:
         return self._bootstrap_cache.decoder_seed()
 
-    def activate_output_port(self, port: int) -> bool:
+    def _pending_current(self, sink: _OutputSink) -> bool:
+        guard = sink.pending
+        if guard is None:
+            return False
+        try:
+            if guard():
+                return True
+        except Exception:
+            pass
+        sink.pending = None
+        return False
+
+    def _finish_activation(self, sink: _OutputSink, bootstrap: tuple[bytes, ...]) -> None:
+        port = sink.port
+        assert port is not None
+        guard = sink.pending
+        if not self._pending_current(sink):
+            return
+        self._activation_queues[port] = []
+        sent_packets = 0
+        send_errors = 0
+        try:
+            for packet in bootstrap:
+                # sendto is synchronous on the event loop. Guard was checked
+                # before the first send; identity prevents any reentrant
+                # retirement from rearming the old admission.
+                if sink.pending is not guard:
+                    break
+                try:
+                    sink.transport.sendto(packet)
+                    sent_packets = _inc(sent_packets)
+                except Exception:
+                    send_errors = _inc(send_errors)
+                    self.last_error = "fanout_send_exception"
+        finally:
+            queued = self._activation_queues.pop(port, [])
+        self._log_bootstrap_sent(
+            port=port, attempted_packets=len(bootstrap),
+            sent_packets=sent_packets, send_errors=send_errors,
+        )
+        if sink.pending is not guard or not self._pending_current(sink):
+            return
+        first = _parse_rtp(bootstrap[0])
+        assert first is not None
+        sink.join_floor = (first.ssrc, first.sequence)
+        for packet in queued:
+            if sink.pending is not guard:
+                return
+            parsed = _parse_rtp(packet)
+            if (parsed is not None and parsed.ssrc == first.ssrc
+                    and (parsed.sequence - first.sequence) & 0xFFFF >= 0x8000):
+                continue
+            try:
+                sink.transport.sendto(packet)
+            except Exception:
+                self.last_error = "fanout_send_exception"
+        if sink.pending is guard and self._pending_current(sink):
+            sink.pending = None
+            sink.active = True
+
+    def activate_output_port(
+        self, port: int, *, still_current: Callable[[], bool] | None = None,
+    ) -> bool:
         for sink in self._sinks:
             if sink.port != port:
                 continue
-            if sink.active:
+            if sink.active or sink.pending is not None:
                 self._log_activation(
                     port=port,
                     diagnostics=self._bootstrap_diagnostics_safe(),
                     queued_live_packets=0,
-                    activation_result="already_active",
+                    activation_result="already_active" if sink.active else "already_pending",
                 )
                 return True
+            sink.pending = still_current if still_current is not None else lambda: True
+            if not self._pending_current(sink):
+                return True
             bootstrap = self._bootstrap_cache.activation_snapshot()
-            bootstrap_diagnostics = self._bootstrap_diagnostics_safe()
-            self._activation_queues[port] = []
-            sent_packets = 0
-            send_errors = 0
             self._log_activation(
                 port=port,
-                diagnostics=bootstrap_diagnostics,
+                diagnostics=self._bootstrap_diagnostics_safe(),
                 queued_live_packets=0,
-                activation_result=(
-                    "activated_live_only"
-                    if bootstrap_diagnostics.snapshot_packet_count and not bootstrap
-                    else "activated"
-                ),
+                activation_result="activated" if bootstrap else "pending_au_boundary",
             )
-            try:
-                for packet in bootstrap:
-                    try:
-                        sink.transport.sendto(packet)
-                        sent_packets = _inc(sent_packets)
-                    except Exception:
-                        send_errors = _inc(send_errors)
-                        self.last_error = "fanout_send_exception"
-            finally:
-                queued = self._activation_queues.pop(port, [])
-            self._log_bootstrap_sent(
-                port=port,
-                attempted_packets=len(bootstrap),
-                sent_packets=sent_packets,
-                send_errors=send_errors,
-            )
-            sink.active = True
-            for packet in queued:
-                try:
-                    sink.transport.sendto(packet)
-                except Exception:
-                    self.last_error = "fanout_send_exception"
+            if bootstrap:
+                self._finish_activation(sink, bootstrap)
             return True
         self._log_activation(
             port=port,
@@ -1476,6 +1663,9 @@ class RecoveryRtpShimProtocol(asyncio.DatagramProtocol):
             if sink.port != port:
                 continue
             sink.active = False
+            sink.pending = None
+            sink.join_floor = None
+            self._activation_queues.pop(port, None)
             return True
         return False
 
@@ -1500,6 +1690,7 @@ class H264RecoveryRtpShim:
         output_port: int,
         output_ports: Sequence[int] | None = None,
         inactive_output_ports: Sequence[int] = (),
+        optional_output_ports: Sequence[int] = (),
         host: str = "127.0.0.1",
         endpoint_factory: Callable[..., Awaitable[tuple[asyncio.DatagramTransport, Any]]]
         | None = None,
@@ -1520,6 +1711,10 @@ class H264RecoveryRtpShim:
         self._inactive_output_ports = tuple(
             port for port in dict.fromkeys(inactive_output_ports) if port in ports
         )
+        self._optional_output_ports = frozenset(optional_output_ports) & set(ports)
+        if output_port in self._optional_output_ports:
+            raise ValueError("primary_output_must_be_required")
+        self._available_output_ports: tuple[int, ...] = ()
         self._output_port = output_port
         self._endpoint_factory = endpoint_factory
         self._rewriter = H264RecoveryRewriter(on_decodable_frame=on_decodable_frame)
@@ -1550,6 +1745,11 @@ class H264RecoveryRtpShim:
     @property
     def inactive_output_ports(self) -> tuple[int, ...]:
         return self._inactive_output_ports
+
+    @property
+    def available_output_ports(self) -> tuple[int, ...]:
+        """Actual bound/connected outputs for this shim generation."""
+        return self._available_output_ports
 
     def input_rtp_diagnostics(self) -> dict[str, int | str | None]:
         """Expose only bounded input RTP timing/count diagnostics."""
@@ -1589,29 +1789,51 @@ class H264RecoveryRtpShim:
         input_transport: asyncio.DatagramTransport | None = None
         output_transports: list[asyncio.DatagramTransport] = []
         protocol: RecoveryRtpShimProtocol | None = None
+        checked_ports: list[int] = []
+        connected_ports: list[int] = []
+        self._available_output_ports = ()
         for port in self._output_ports:
-            check_transport, _ = await endpoint_factory(
-                asyncio.DatagramProtocol,
-                local_addr=(self._host, port),
-            )
-            # Publish before closing: a close that raises must leave the socket
-            # reachable for the next teardown attempt.
-            self._check_transport = check_transport
-            check_transport.close()
-            if self._check_transport is check_transport:
-                self._check_transport = None
-            await asyncio.sleep(0)
+            try:
+                # The optional SDP receivers may also bind the next RTCP port.
+                for check_port in (port, port + 1) if port in self._optional_output_ports else (port,):
+                    check_transport, _ = await endpoint_factory(
+                        asyncio.DatagramProtocol,
+                        local_addr=(self._host, check_port),
+                    )
+                    # Publish before closing: a close that raises must leave the
+                    # socket reachable for the next teardown attempt.
+                    self._check_transport = check_transport
+                    check_transport.close()
+                    if self._check_transport is check_transport:
+                        self._check_transport = None
+                    await asyncio.sleep(0)
+            except OSError:
+                # A port collision must not prevent the call/HA stream or other
+                # independent viewers opening their own sink. No output is
+                # activated on a failed optional port.
+                if port not in self._optional_output_ports or getattr(self, "_check_transport", None) is not None:
+                    raise
+                _LOGGER.warning("optional_rtp_sink_unavailable port=%d", port)
+                continue
+            checked_ports.append(port)
         try:
-            for port in self._output_ports:
-                output_transport, _ = await endpoint_factory(
-                    asyncio.DatagramProtocol,
-                    remote_addr=(self._host, port),
-                )
+            for port in checked_ports:
+                try:
+                    output_transport, _ = await endpoint_factory(
+                        asyncio.DatagramProtocol,
+                        remote_addr=(self._host, port),
+                    )
+                except OSError:
+                    if port not in self._optional_output_ports:
+                        raise
+                    _LOGGER.warning("optional_rtp_sink_unavailable port=%d", port)
+                    continue
                 output_transports.append(output_transport)
+                connected_ports.append(port)
             protocol = RecoveryRtpShimProtocol(
                 self._rewriter,
                 output_transports,
-                output_ports=self._output_ports,
+                output_ports=connected_ports,
                 inactive_output_ports=self._inactive_output_ports,
                 bootstrap_max_packets=self._bootstrap_max_packets,
                 bootstrap_max_bytes=self._bootstrap_max_bytes,
@@ -1638,6 +1860,7 @@ class H264RecoveryRtpShim:
         self._protocol = protocol
         self._input_transport = input_transport
         self._output_transports = tuple(output_transports)
+        self._available_output_ports = tuple(connected_ports)
         self._check_transport = None
 
     async def async_stop(self) -> None:
@@ -1659,6 +1882,7 @@ class H264RecoveryRtpShim:
         self._check_transport = None
         self._input_transport = None
         self._output_transports = ()
+        self._available_output_ports = ()
         self._protocol = None
         await asyncio.sleep(0)
 
@@ -1666,11 +1890,13 @@ class H264RecoveryRtpShim:
         protocol = self._protocol
         return protocol.decoder_seed() if protocol is not None else None
 
-    async def async_activate_output_port(self, port: int) -> None:
+    async def async_activate_output_port(
+        self, port: int, *, still_current: Callable[[], bool] | None = None,
+    ) -> None:
         protocol = self._protocol
         if protocol is None:
             raise RuntimeError("h264_recovery_rtp_shim_not_running")
-        if not protocol.activate_output_port(port):
+        if not protocol.activate_output_port(port, still_current=still_current):
             raise ValueError("unknown_output_port")
 
     async def async_deactivate_output_port(self, port: int) -> None:

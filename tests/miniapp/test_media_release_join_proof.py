@@ -54,7 +54,7 @@ class ExitDuringCleanupTransport:
         self.cleanup_finished.set()
 
 
-def test_native_exit_does_not_resume_listener_before_transport_cleanup():
+def test_native_exit_waits_for_transport_cleanup_without_listener_restart():
     async def run():
         media = _load_component_module(str(ROOT), "media_session")
         listener = Listener()
@@ -75,8 +75,8 @@ def test_native_exit_does_not_resume_listener_before_transport_cleanup():
             transport.cleanup_allowed.set()
         await release
         assert transport.cleanup_finished.is_set()
-        assert listener.resume_count == 1
-        assert listener.proofs[0]["teardown_confirmed"] is True
+        assert listener.resume_count == 0
+        assert listener.proofs == []
         assert manager.phase == media.MEDIA_PHASE_INACTIVE
     asyncio.run(run())
 
@@ -95,7 +95,7 @@ def test_failed_cleanup_after_native_exit_never_issues_release_proof():
         assert listener.resume_count == 0
         assert listener.proofs == []
         assert manager.phase == media.MEDIA_PHASE_ERROR
-        assert listener.media_paused
+        assert not listener.media_paused
     asyncio.run(run())
 
 
@@ -123,102 +123,8 @@ def test_failed_start_still_requires_cleanup_even_when_native_inactive():
     asyncio.run(run())
 
 
-def test_concrete_transport_stop_joins_exited_task_and_shim_cleanup():
-    async def run():
-        media = _load_component_module(str(ROOT), "media_transport")
-        task_allowed = asyncio.Event()
-        shim_allowed = asyncio.Event()
-        completed = []
-        async def cleanup_task():
-            await task_allowed.wait()
-            completed.append("task")
-        class Shim:
-            async def async_stop(self):
-                await shim_allowed.wait()
-                completed.append("shim")
-        class Hass:
-            async def async_add_executor_job(self, func, *args):
-                func(*args)
-        transport = media.ComelitEntranceMediaTransport.__new__(
-            media.ComelitEntranceMediaTransport
-        )
-        transport._hass = Hass()
-        transport._shadow_hook = SimpleNamespace(note_state=lambda reason: None)
-        transport._process = None  # native already exited
-        transport._reader_task = None
-        transport._task = asyncio.create_task(cleanup_task())
-        transport._media_active = asyncio.Event()
-        transport._local_sdp_ready_event = asyncio.Event()
-        transport._offer_ready = asyncio.Event()
-        transport._video_forwarding = asyncio.Event()
-        transport._audio_forwarding = asyncio.Event()
-        transport._door_result_future = None
-        transport._door_diagnostics = {}
-        transport._video_recovery_shim = Shim()
-        transport._latency_timeline = None
-        transport._cancel_status_notify = lambda: None
-        media._remove_helper_secret = lambda: completed.append("secret")
-        media._remove_local_sdp = lambda: completed.append("sdp")
-        stop = asyncio.create_task(transport.async_stop())
-        try:
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert not stop.done()
-            task_allowed.set()
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert not stop.done()   # shim still cleaning
-        finally:
-            task_allowed.set()
-            shim_allowed.set()
-        await stop
-        assert completed == ["task", "shim", "secret", "sdp"]
-        assert transport._task is None
-        assert transport._process is None
-        assert transport._reader_task is None
-    asyncio.run(run())
 
 
-def test_concrete_transport_stop_rejects_stray_reader():
-    async def run():
-        media = _load_component_module(str(ROOT), "media_transport")
-        reader_gate = asyncio.Event()
-        class Hass:
-            async def async_add_executor_job(self, func, *args):
-                func(*args)
-        class Hook:
-            def note_state(self, reason):
-                pass
-        transport = media.ComelitEntranceMediaTransport.__new__(media.ComelitEntranceMediaTransport)
-        transport._hass = Hass()
-        transport._shadow_hook = Hook()
-        transport._process = None
-        transport._task = None
-        transport._reader_task = asyncio.create_task(reader_gate.wait())
-        transport._media_active = asyncio.Event()
-        transport._local_sdp_ready_event = asyncio.Event()
-        transport._offer_ready = asyncio.Event()
-        transport._video_forwarding = asyncio.Event()
-        transport._audio_forwarding = asyncio.Event()
-        transport._door_result_future = None
-        transport._door_diagnostics = {}
-        transport._video_recovery_shim = None
-        transport._latency_timeline = None
-        transport._cancel_status_notify = lambda: None
-        media._remove_helper_secret = lambda: None
-        media._remove_local_sdp = lambda: None
-        try:
-            await transport.async_stop()
-        except media.ComelitMediaTransportError as exc:
-            assert str(exc) == "media_teardown_not_confirmed"
-        else:
-            raise AssertionError("undrained reader incorrectly proved released")
-        transport._reader_task.cancel()
-        try:
-            await transport._reader_task
-        except asyncio.CancelledError:
-            pass
-    asyncio.run(run())
 
 
 class UnconfirmedMarkerTransport:

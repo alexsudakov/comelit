@@ -1,0 +1,1474 @@
+"""One authorized WebCodecs viewer's lifecycle.
+
+The HTTP views resolve the principal and camera; this object owns the existing
+viewer lease, source/receive tasks, bounded output and teardown. It uses the
+single shared registry and original controller authority, never a second
+ownership or authorization model.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from collections.abc import Callable
+import contextlib
+import json
+import logging
+import time
+
+from aiohttp import ClientError, WSMsgType, web
+
+from .controller import ComelitMiniAppController, MiniAppOperationError, MiniAppWebCodecsTarget
+from .session import MiniAppSession
+from .panel_audio import PANEL_AUDIO_MSG_LIMIT
+from .webcodecs_audio import WebCodecsViewerAudio
+from . import webcodecs as webcodecs_mod
+from .websocket_sender import WebCodecsSender
+
+# Keep existing Home Assistant log filtering/diagnostic namespace.
+_LOGGER = logging.getLogger("custom_components.comelit.miniapp.views")
+_WEBSOCKET_SEND_ERRORS = (ConnectionError, BrokenPipeError, RuntimeError) + (
+    () if ClientError is Exception else (ClientError,)
+)
+
+
+def error_is_call_handoff(
+    reason: str,
+    *,
+    kind: str,
+    delivered_units: int,
+    ring_handoff: bool,
+    attached_handoff: bool,
+) -> bool:
+    """Whether a terminal source error is the end caused by the incoming call.
+
+    An entrance session needs delivered media and its own Ring, so a source
+    that never streamed keeps its diagnostic code.  The attached branch leans
+    on the listener's live-call latch instead of media evidence: that channel
+    exists only for the inbound call.
+    """
+    if kind == "attached":
+        return (
+            reason == "attached_webcodecs_transport_closed" and attached_handoff
+        )
+    if kind != "entrance":
+        return False
+    return reason == "source_open_failed" and delivered_units > 0 and ring_handoff
+
+
+def _consume_task_result(task: asyncio.Task[object]) -> None:
+    """Retrieve a late result so an abandoned teardown task stays silent."""
+    if task.cancelled():
+        return
+    with contextlib.suppress(BaseException):
+        task.exception()
+
+
+class WebCodecsViewerSession:
+    """A request-local lifecycle; controller/registry retain ownership."""
+
+    def __init__(
+        self, controller: ComelitMiniAppController,
+        require_session: Callable[[web.Request], tuple[str, MiniAppSession]],
+    ) -> None:
+        self.controller = controller
+        self._require_session = require_session
+
+    async def run(
+        self, request: web.Request, target: MiniAppWebCodecsTarget, *,
+        expires_at: float | None = None,
+        authorize_hangup: Callable[[], MiniAppWebCodecsTarget] | None = None,
+        panel_session: MiniAppSession | None = None,
+        miniapp_session: MiniAppSession | None = None,
+        ha_principal: str | None = None,
+    ) -> web.StreamResponse:
+        lease = None
+        entity_id = target.entity_id
+        max_seconds = (
+            webcodecs_mod.WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS
+            if target.kind == "entrance"
+            else webcodecs_mod.WEBCODECS_MAX_SESSION_SECONDS
+        )
+        duration = max_seconds
+        if expires_at is not None:
+            duration = min(duration, max(0.0, expires_at - time.time()))
+        deadline = time.monotonic() + duration
+
+        websocket = web.WebSocketResponse(
+            heartbeat=20,
+            # The incoming limit leaves room for a tagged 321-byte PCM frame.
+            max_msg_size=PANEL_AUDIO_MSG_LIMIT + 1 if panel_session is not None else 512,
+        )
+        await websocket.prepare(request)
+        if (miniapp_session is not None or authorize_hangup is not None) and hasattr(request, "__setitem__"):
+            request["comelit_panel_response_started"] = True
+
+        started = time.monotonic()
+        units = 0
+        keyframes = 0
+        bytes_sent = 0
+        errors = 0
+        # No peer-close evidence exists until the receive watcher observes it.
+        reason = "cancelled"
+        first_source_logged = False
+        first_binary_logged = False
+        source_task: asyncio.Task[None] | None = None
+        source_owner_finished: asyncio.Future[None] | None = None
+        client_watch_task: asyncio.Task[None] | None = None
+        entrance_lease = None
+        release_task: asyncio.Task[object] | None = None
+        owner_watch_task: asyncio.Task[None] | None = None
+        preview_owner = None
+        attached_webcodecs = False
+        queued_bytes = 0
+        queued_units = 0
+        # The receive side is the authority for a viewer that left.  aiohttp can
+        # keep reporting the response as open after the terminal frame, so a
+        # local signal is what guarantees every later send is refused.
+        client_closed = asyncio.Event()
+        app_exit_confirmed = False
+        # The activity lease belongs to this authenticated Mini App WSS only.
+        # It is independent of the call deadline, native media lifetime and
+        # the absolute WebCodecs/session-auth deadline above.
+        activity_required = expires_at is not None and target.kind == "entrance"
+        activity_deadline: float | None = None
+        stream_timeout: asyncio.Timeout | None = None
+
+        def effective_deadline() -> float:
+            return min(deadline, activity_deadline) if activity_deadline is not None else deadline
+
+        def activity_current() -> bool:
+            return activity_deadline is None or time.monotonic() < activity_deadline
+
+        def activity_deadline_first() -> bool:
+            return activity_deadline is not None and activity_deadline < deadline
+        # websocket.closed is NOT a peer-close proof: aiohttp also sets it
+        # when this handler initiates close(). Keep the direction locally.
+        server_closing = False
+        queue: asyncio.Queue[object] = asyncio.Queue(
+            maxsize=webcodecs_mod.WEBCODECS_MAX_QUEUE_UNITS + 4
+        )
+
+        # Only the authenticated Mini App entrance route may opt in. Admission
+        # still requires the original exact native owner and viewer lease.
+        av_requested = (
+            expires_at is not None and target.kind == "entrance"
+            and getattr(request, "query", {}).get("av_independent") == "1"
+        )
+        av_independent = False
+        video_state = "streaming"
+        video_retry_count = 0
+        video_generation = 0
+        video_needs_key = False
+        def authorize_action() -> None:
+            if expires_at is not None:
+                self._require_session(request)
+            elif authorize_hangup is not None:
+                authorize_hangup()
+            else:
+                raise web.HTTPForbidden
+
+        def ha_access_current() -> bool:
+            if authorize_hangup is None:
+                return True
+            try:
+                authorize_hangup()
+            except web.HTTPException:
+                return False
+            return getattr(request.get("hass_user"), "id", None) == ha_principal
+
+        def audio_current() -> bool:
+            if (
+                audio.owner is None or not audio.owner.ready or not client_current()
+                or audio.owner.app_exit_requested
+                or server_closing or lease is None or lease.closing or lease.released
+                or entrance_lease is None or getattr(entrance_lease, "released", False)
+                or (attached_webcodecs and self.controller.attached_webcodecs_owner(
+                    event_id, check_sdp=False
+                ) is not audio.owner)
+            ):
+                return False
+            try:
+                authorize_action()
+            except web.HTTPException:
+                return False
+            return True
+
+        def tx_authorized() -> bool:
+            return not attached_webcodecs or (
+                entrance_lease is not None
+                and self.controller.attached_control_current(entrance_lease)
+            )
+
+        def tx_binding() -> int | None:
+            return audio.owner.audio_tx_revision if audio.owner is not None and tx_authorized() else None
+
+        def independent_current() -> bool:
+            if (
+                not audio_current() or entrance_lease.native_owner is not audio.owner
+                or audio.owner.inactive.is_set() or audio.owner.finished.is_set()
+                or audio.owner.stopping or audio.owner.released
+                or audio.owner.audio_command is None or entrance_lease.call_handoff
+            ):
+                return False
+            if attached_webcodecs:
+                return owner is audio.owner
+            try:
+                manager, transport = self.controller._webcodecs_entrance_runtime()
+            except MiniAppOperationError:
+                return False
+            return (
+                manager is entrance_lease.manager and transport is entrance_lease.transport
+                and getattr(transport, "preview_owner", None) is audio.owner
+                and manager.active and transport.active
+            )
+
+        audio = WebCodecsViewerAudio(
+            websocket, queue, panel=panel_session is not None,
+            current=audio_current, independent_current=independent_current,
+            av_independent=lambda: av_independent, tx_authorized=tx_authorized,
+            tx_binding=tx_binding,
+            attached_fields=lambda: (
+                {"call_phase": audio.owner.call_phase,
+                 "hangup": self.controller.attached_may_end_call(entrance_lease)}
+                if attached_webcodecs else {}
+            ),
+        )
+
+        def attached_source_diagnostic(cause: str) -> None:
+            _LOGGER.info(
+                "Comelit attached WebCodecs owner=%d cause=%s elapsed_ms=%d "
+                "ready=%s inactive=%s finished=%s activation_done=%s units=%d",
+                owner.generation, cause, webcodecs_mod.monotonic_ms(started),
+                owner.ready, owner.inactive.is_set(), owner.finished.is_set(),
+                entrance_lease.activation_task.done(), units,
+            )
+
+        def log_event(event: str) -> None:
+            _LOGGER.info(
+                webcodecs_mod.webcodecs_log_line(
+                    entity_id,
+                    event,
+                    elapsed_ms=webcodecs_mod.monotonic_ms(started),
+                    units=units,
+                    bytes_sent=bytes_sent,
+                )
+            )
+
+        def note_peer_closed() -> None:
+            nonlocal reason
+            # Preserve an already established server terminal reason.
+            if reason == "cancelled":
+                reason = "client_close"
+
+        sender = WebCodecsSender(
+            websocket,
+            peer_closed=client_closed,
+            access_current=ha_access_current,
+            note_peer_closed=note_peer_closed,
+            timeout_seconds=lambda: webcodecs_mod.WEBCODECS_SEND_TIMEOUT_SECONDS,
+            send_errors=_WEBSOCKET_SEND_ERRORS,
+        )
+        send_json = sender.send_json
+        send_bytes = sender.send_bytes
+
+        async def close_with_error(code: str) -> None:
+            nonlocal errors, reason, server_closing
+            server_closing = True
+            errors += 1
+            if code in {
+                "session_limit",
+                "session_cleanup_timeout",
+                "attached_webcodecs_session_limit",
+                "attached_webcodecs_bootstrap_not_ready",
+                "attached_webcodecs_source_failed",
+                "attached_webcodecs_decoder_init_failed",
+                "attached_webcodecs_transport_closed",
+                "attached_webcodecs_backlog_exceeded",
+                "attached_webcodecs_browser_unsupported",
+                "backlog_exceeded",
+                "source_open_failed",
+                "intercom_media_busy",
+                "intercom_transport_not_ready",
+                "intercom_media_uncertain",
+                "intercom_media_ended",
+                "intercom_media_start_failed",
+                "intercom_media_unavailable",
+                "invalid_webcodecs_command",
+                "source_not_h264_rtsp",
+                "unit_too_large",
+            }:
+                reason = code
+            else:
+                # Never expose arbitrary exception text in a summary reason.
+                # The exact bounded error frame retains the source code.
+                reason = "source_open_failed"
+            if not websocket.closed:
+                await send_json({"type": "error", "code": code})
+                with contextlib.suppress(*_WEBSOCKET_SEND_ERRORS, TimeoutError):
+                    async with asyncio.timeout(
+                        webcodecs_mod.WEBCODECS_SEND_TIMEOUT_SECONDS
+                    ):
+                        await websocket.close()
+
+        async def send_eos(eos_reason: str) -> None:
+            nonlocal reason, server_closing
+            server_closing = True
+            reason = eos_reason
+            if not websocket.closed:
+                await send_json({"type": "eos", "reason": eos_reason})
+                with contextlib.suppress(*_WEBSOCKET_SEND_ERRORS, TimeoutError):
+                    async with asyncio.timeout(
+                        webcodecs_mod.WEBCODECS_SEND_TIMEOUT_SECONDS
+                    ):
+                        await websocket.close()
+
+        def preview_end_reason() -> str | None:
+            if preview_owner is not None and preview_owner.inactive.is_set():
+                return "call_handoff" if preview_owner.call_handoff else "intercom_media_ended"
+            return None
+
+        exit_queued = False
+        exit_pending: str | None = None
+
+        async def watch_webcodecs_client_close() -> None:
+            nonlocal activity_deadline, exit_queued, exit_pending
+            try:
+                async for message in websocket:
+                    if server_closing:
+                        # The receive iterator may end because OUR
+                        # close() woke it. Do not forge a client event.
+                        return
+                    if message.type in {
+                        WSMsgType.CLOSE,
+                        WSMsgType.CLOSED,
+                        WSMsgType.ERROR,
+                    }:
+                        break
+                    if av_independent and not exit_queued and not independent_current():
+                        audio.revoke(detach=True, cause="scope_or_authorization_lost")
+                        await queue.put(("error", "intercom_media_ended"))
+                        return
+                    if audio.owner is not None and message.type == WSMsgType.BINARY:
+                        audio.receive_binary(message.data)
+                        continue
+                    if (
+                        target.kind == "entrance"
+                        and lease is not None and not lease.closing and not lease.released
+                        and entrance_lease is not None
+                        and message.type == WSMsgType.TEXT
+                        and isinstance(message.data, str) and len(message.data) <= 64
+                    ):
+                        try:
+                            action = json.loads(message.data)
+                        except (ValueError, TypeError):
+                            action = None
+                        if audio.owner is not None and isinstance(action, dict):
+                            if (action.get("type") == "audio" and action.get("v") == 1
+                                and action.get("action") in (
+                                    "listen", "unlisten", "claim", "mute", "unmute", "release", "off",
+                                )):
+                                is_claim = action["action"] == "claim"
+                                expected_keys = {"type", "v", "action", "binding"} if is_claim else {
+                                    "type", "v", "action",
+                                }
+                                if not exit_queued and set(action) == expected_keys:
+                                    audio.control(action["action"], action.get("binding"))
+                                continue
+                        if av_independent and action == {"type": "video_pause"}:
+                            if not exit_queued:
+                                await queue.put(("video_pause", "video_pause"))
+                            continue
+                        if (
+                            av_independent and isinstance(action, dict)
+                            and set(action) == {"type", "generation"}
+                            and action["type"] == "video_retry"
+                            and type(action["generation"]) is int
+                            and 0 < action["generation"] <= 0x7FFFFFFF
+                        ):
+                            if not exit_queued:
+                                await queue.put(("video_retry", action["generation"]))
+                            continue
+                        if action == {"type": "viewer_active"} and activity_required:
+                            now = time.monotonic()
+                            # Late activity must not revive an expired lease or
+                            # extend the original absolute/auth deadline.
+                            if (
+                                not exit_queued and activity_deadline is not None
+                                and now < effective_deadline()
+                                and (stream_timeout is None or not stream_timeout.expired())
+                            ):
+                                activity_deadline = now + webcodecs_mod.WEBCODECS_VIEWER_ACTIVITY_SECONDS
+                                if stream_timeout is not None:
+                                    stream_timeout.reschedule(
+                                        asyncio.get_running_loop().time()
+                                        + max(0.0, effective_deadline() - time.monotonic())
+                                    )
+                            continue
+                        if expires_at is not None and action == {"type": "app_exit"}:
+                            if not exit_queued:
+                                exit_queued = True
+                                exit_pending = "app_exit"
+                                _LOGGER.info("Comelit call_exit received=app_exit attached=%s", attached_webcodecs)
+                                audio.revoke(detach=True, cause="app_exit")
+                                await queue.put(("app_exit", "app_exit"))
+                            # Keep observing disconnect until the queued action
+                            # is admitted; duplicate commands have no effect.
+                            continue
+                        if attached_webcodecs and action == {"type": "answer"}:
+                            accepted = False
+                            if not exit_queued and audio_current():
+                                accepted = self.controller.request_attached_answer(
+                                    event_id, entrance_lease
+                                )
+                            await queue.put(("answer", "accepted" if accepted else "rejected"))
+                            continue
+                        if attached_webcodecs and action == {"type": "hangup"}:
+                            if not exit_queued:
+                                exit_queued = True
+                                exit_pending = "hangup"
+                                _LOGGER.info("Comelit call_exit received=hangup attached=%s", attached_webcodecs)
+                                audio.revoke(detach=True, cause="hangup")
+                                await queue.put(("hangup", "hangup"))
+                            continue
+                    break
+            except _WEBSOCKET_SEND_ERRORS:
+                pass
+            if server_closing:
+                return
+            # Receive-side termination, not the socket's generic
+            # closed state, is the evidence for client_close.
+            audio.revoke(detach=True, cause="client_receive_ended")
+            log_event("client_close")
+            client_closed.set()
+            await queue.put(("client_close", "client_close"))
+
+        def client_current() -> bool:
+            nonlocal reason
+            if websocket.closed or client_closed.is_set() or not ha_access_current():
+                return False
+            if activity_deadline_first() and not activity_current():
+                if reason == "cancelled":
+                    reason = "viewer_inactive"
+                return False
+            return time.monotonic() < deadline
+
+        try:
+            try:
+                first = await websocket.receive(timeout=5)
+            except TimeoutError:
+                await close_with_error("invalid_webcodecs_command")
+                return websocket
+            command = (
+                webcodecs_mod.parse_webcodecs_command(first.data)
+                if first.type == WSMsgType.TEXT else None
+            )
+            if command is None:
+                await close_with_error("invalid_webcodecs_command")
+                return websocket
+            event_id = command.get("event_id")
+            if event_id is not None and target.kind != "entrance":
+                await close_with_error("invalid_webcodecs_command")
+                return websocket
+            if activity_required:
+                activity_deadline = time.monotonic() + webcodecs_mod.WEBCODECS_VIEWER_ACTIVITY_SECONDS
+            owner = None
+            if event_id is not None:
+                owner = self.controller.attached_webcodecs_owner(event_id, check_sdp=False)
+                if owner is None:
+                    await close_with_error("attached_webcodecs_bootstrap_not_ready")
+                    return websocket
+
+                client_watch_task = self.controller.hass.async_create_task(
+                    watch_webcodecs_client_close()
+                )
+
+            async def notify_session_closing() -> None:
+                if not await send_json({"type": "session_closing"}):
+                    raise webcodecs_mod.WebCodecsSourceError(
+                        "session_cleanup_timeout"
+                    )
+
+            # Select the slot from the server-validated Mini App principal,
+            # never from the WebSocket command or a client-provided lane.
+            attached_principal = None
+            control_identity = None
+            if event_id is not None and miniapp_session is not None:
+                if panel_session is not None:
+                    attached_principal = ("panel", None)
+                    control_identity = ("panel", panel_session.panel_verifier)
+                else:
+                    attached_principal = ("telegram", miniapp_session.user_id)
+                    control_identity = ("telegram", miniapp_session.bot_id, miniapp_session.user_id)
+            elif event_id is not None and isinstance(ha_principal, str) and ha_principal:
+                attached_principal = ("ha", ha_principal)
+                control_identity = attached_principal
+            if event_id is not None and attached_principal is None:
+                await close_with_error("attached_webcodecs_bootstrap_not_ready")
+                return websocket
+
+            try:
+                lease = await webcodecs_mod.SESSION_REGISTRY.acquire(
+                    entity_id,
+                    on_wait=notify_session_closing,
+                    attached_principal=attached_principal,
+                    attached_slots=(self.controller.attached_viewer_slots(event_id, owner)
+                                    if event_id is not None else None),
+                )
+            except webcodecs_mod.WebCodecsSourceError as exc:
+                if exc.code in {"session_cleanup_timeout", "attached_webcodecs_bootstrap_not_ready"}:
+                    log_event(exc.code)
+                    await close_with_error(exc.code)
+                else:
+                    log_event("session_limit")
+                    await close_with_error(
+                        "attached_webcodecs_session_limit"
+                        if event_id is not None
+                        else "session_limit"
+                    )
+                return websocket
+
+            lease.defer_release()
+            async with lease:
+                if not client_current():
+                    return websocket
+                log_event("session_open")
+                source_kind = "ordinary_rtsp"
+                source_opener = webcodecs_mod.open_h264_access_unit_source
+                if target.kind == "entrance":
+                    try:
+                        if event_id is not None:
+                            entrance_lease = await self.controller.acquire_attached_webcodecs_entrance(
+                                target, event_id, owner, client_current,
+                                slot=lease.attached_slot, control_identity=control_identity,
+                            )
+                            attached_webcodecs = True
+                        else:
+                            entrance_lease = await self.controller.acquire_webcodecs_entrance(
+                                target
+                            )
+                    except MiniAppOperationError as exc:
+                        await close_with_error(str(exc))
+                        return websocket
+                    if not attached_webcodecs:
+                        preview_owner = getattr(entrance_lease, "native_owner", None)
+                    if terminal := preview_end_reason():
+                        await send_eos(terminal)
+                        return websocket
+                    if not client_current():
+                        return websocket
+                    if miniapp_session is not None:
+                        miniapp_session.panel_entrance = (entrance_lease, event_id)
+                    source = str(entrance_lease.local_sdp_path)
+                    source_kind = (
+                        "comelit_attached_miniapp_rtp"
+                        if attached_webcodecs
+                        else "comelit_entrance_rtp"
+                    )
+                    source_opener = webcodecs_mod.open_h264_sdp_access_unit_source
+                    native_owner = getattr(entrance_lease, "native_owner", None)
+                    if getattr(native_owner, "audio_command", None) is not None:
+                        audio.attach(native_owner)
+                    av_independent = av_requested and independent_current()
+                    log_event("intercom_media_ready")
+                    if not await send_json(
+                        {
+                            "type": "intercom_media_ready",
+                            "server_elapsed_ms": webcodecs_mod.monotonic_ms(started),
+                            **({"viewer_activity": True} if activity_required else {}),
+                            **({"av_independent": True} if av_independent else {}),
+                            **({"hangup": self.controller.attached_may_end_call(entrance_lease)}
+                               if attached_webcodecs else {}),
+                            **({"call_phase": audio.owner.call_phase}
+                               if attached_webcodecs and audio.owner else {}),
+                            **({
+                                "audio": 1, "talk": True,
+                                "audio_tx": tx_binding() is not None,
+                                "binding": tx_binding(),
+                                "audio_scope": audio.owner.audio_scope,
+                            } if audio.owner else {}),
+                        }
+                    ):
+                        return websocket
+
+                else:
+                    camera = target.camera
+                    if camera is None:
+                        await close_with_error("source_open_failed")
+                        return websocket
+                    try:
+                        source = await camera.stream_source()
+                    except Exception:
+                        log_event("source_open_failed")
+                        await close_with_error("source_open_failed")
+                        return websocket
+                    if not webcodecs_mod.is_rtsp_source(source):
+                        await close_with_error("source_not_h264_rtsp")
+                        return websocket
+
+                if client_watch_task is None:
+                    client_watch_task = self.controller.hass.async_create_task(
+                        watch_webcodecs_client_close()
+                    )
+                log_event("source_resolved")
+
+                async def produce_units() -> None:
+                    nonlocal queued_bytes, queued_units, source_owner_finished
+                    unit_source: webcodecs_mod.H264AccessUnitSource | None = None
+                    send_source_eof = True
+                    first_source_packet_queued = False
+                    source_open_queued = False
+                    try:
+                        unit_source = await source_opener(source)
+                        source_owner_finished = getattr(unit_source, "owner_finished", None)
+                        source_open_queued = True
+                        await queue.put(
+                            ("source_open", webcodecs_mod.monotonic_ms(started))
+                        )
+                        iterator = unit_source.__aiter__()
+                        while True:
+                            generation_at_read = video_generation
+                            was_streaming = video_state == "streaming"
+                            try:
+                                unit = await anext(iterator)
+                            except StopAsyncIteration:
+                                break
+                            # Drain paused RTP and reject a read crossing a
+                            # pause/retry boundary, including blocked old reads.
+                            if av_independent and (
+                                not was_streaming or video_state != "streaming"
+                                or generation_at_read != video_generation
+                            ):
+                                continue
+                            if not first_source_packet_queued:
+                                first_source_packet_queued = True
+                                await queue.put(
+                                    (
+                                        "source_packet",
+                                        webcodecs_mod.monotonic_ms(started),
+                                    )
+                                )
+                            size = len(unit.payload)
+                            if size > webcodecs_mod.WEBCODECS_MAX_UNIT_BYTES:
+                                send_source_eof = False
+                                await queue.put(("error", "unit_too_large"))
+                                return
+                            if (
+                                queued_units
+                                >= webcodecs_mod.WEBCODECS_MAX_QUEUE_UNITS
+                                or queued_bytes + size
+                                > webcodecs_mod.WEBCODECS_MAX_QUEUE_BYTES
+                            ):
+                                send_source_eof = False
+                                await queue.put(
+                                    (
+                                        "error",
+                                        "attached_webcodecs_backlog_exceeded"
+                                        if attached_webcodecs
+                                        else "backlog_exceeded",
+                                    )
+                                )
+                                return
+                            queued_item = (
+                                ("video_unit", (generation_at_read, unit))
+                                if av_independent else unit
+                            )
+                            await queue.put(queued_item)
+                            queued_units += 1
+                            queued_bytes += size
+                    except asyncio.CancelledError:
+                        send_source_eof = False
+                        raise
+                    except webcodecs_mod.WebCodecsSourceError as exc:
+                        send_source_eof = False
+                        if preview_end_reason():
+                            return
+                        code = exc.code
+                        if source_open_queued and entrance_lease is not None and (
+                            webcodecs_mod.is_expected_pyav_handoff_exit(
+                                exc, handoff=entrance_lease.call_handoff
+                            )
+                        ):
+                            await queue.put(("handoff_exit", code))
+                            return
+                        # Only bounded, known local video-source failures can
+                        # degrade. Protocol violations, handoff, unexpected
+                        # exceptions and native-output failures stay terminal.
+                        if (
+                            av_independent
+                            and code in {"source_open_failed", "source_not_h264_sdp",
+                                         "source_dependency_missing"}
+                            and not isinstance(exc.__cause__, webcodecs_mod.WebCodecsProtocolError)
+                        ):
+                            await queue.put(("video_error", "source_unavailable"))
+                            return
+                        if attached_webcodecs:
+                            detail = (
+                                exc.code if exc.code in {
+                                    "source_open_failed", "source_dependency_missing",
+                                    "source_not_h264_rtsp", "source_not_h264_sdp",
+                                } else "source_error"
+                            )
+                            if isinstance(exc.__cause__, webcodecs_mod.WebCodecsProtocolError):
+                                detail = "source_access_unit_invalid"
+                            attached_source_diagnostic(detail)
+                            code = (
+                                "attached_webcodecs_transport_closed"
+                                if source_open_queued
+                                else "attached_webcodecs_source_failed"
+                            )
+                        await queue.put(
+                            (
+                                "error",
+                                code,
+                            )
+                        )
+                    except Exception as exc:
+                        send_source_eof = False
+                        if preview_end_reason():
+                            return
+                        # On a proven call handoff PyAV may interrupt a
+                        # blocked read when the upstream transport closes.
+                        # It is a normal source terminal, not a camera fault.
+                        handoff = (
+                            entrance_lease is not None and entrance_lease.call_handoff
+                        )
+                        if source_open_queued and webcodecs_mod.is_expected_pyav_handoff_exit(
+                            exc, handoff=handoff
+                        ):
+                            _LOGGER.info(
+                                "Comelit WebCodecs source terminal "
+                                "terminal_cause=source_transport_closed"
+                            )
+                            await queue.put(("handoff_exit", "source_open_failed"))
+                            return
+                        elif av_independent and isinstance(exc, TimeoutError):
+                            # A bounded local PyAV read timeout is video-only
+                            # when the native owner guard still succeeds.
+                            await queue.put(("video_error", "source_unavailable"))
+                            return
+                        else:
+                            if attached_webcodecs:
+                                attached_source_diagnostic("unexpected_source_exception")
+                            _LOGGER.warning(
+                                "Comelit WebCodecs source failed unexpectedly: %s",
+                                type(exc).__name__,
+                            )
+                        await queue.put(
+                            (
+                                "unexpected_error",
+                                "attached_webcodecs_transport_closed"
+                                if attached_webcodecs
+                                and source_open_queued
+                                else "attached_webcodecs_source_failed"
+                                if attached_webcodecs
+                                else "source_open_failed",
+                            )
+                        )
+                    finally:
+                        try:
+                            if av_independent and send_source_eof:
+                                # Notify before potentially slow retirement;
+                                # retry remains blocked until the owner joins.
+                                send_source_eof = False
+                                await queue.put(("video_error", "source_unavailable"))
+                        finally:
+                            try:
+                                if attached_webcodecs and entrance_lease is not None:
+                                    await entrance_lease.retire_output()
+                            finally:
+                                if unit_source is not None:
+                                    try:
+                                        await unit_source.aclose()
+                                    except Exception:
+                                        if av_independent:
+                                            await queue.put(("unexpected_error", "source_open_failed"))
+                                        raise
+                        if send_source_eof:
+                            await queue.put(("eos", "source_eof"))
+
+                async def watch_native_output() -> None:
+                    if attached_webcodecs:
+                        # The sink may still be activating when its upstream
+                        # owner is lost. Both completions are independently
+                        # meaningful to this one viewer.
+                        inactive = asyncio.create_task(owner.inactive.wait())
+                        try:
+                            done, _ = await asyncio.wait(
+                                {inactive, entrance_lease.activation_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if inactive not in done:
+                                try:
+                                    await entrance_lease.wait_activation()
+                                except Exception:
+                                    attached_source_diagnostic("output_activation_failed")
+                                    await queue.put(("error", "attached_webcodecs_bootstrap_not_ready"))
+                                    return
+                                await inactive
+                        finally:
+                            inactive.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await inactive
+                        attached_source_diagnostic("native_owner_inactive")
+                        item = ("error", "attached_webcodecs_transport_closed")
+                    else:
+                        await preview_owner.inactive.wait()
+                        item = ("eos", "intercom_media_ended")
+                    if source_task is not None and not source_task.done() and not source_task.cancelling():
+                        source_task.cancel()
+                        log_event("source_cancel_requested")
+                    await queue.put(item)
+
+                if terminal := preview_end_reason():
+                    await send_eos(terminal)
+                    return websocket
+                if attached_webcodecs or preview_owner is not None:
+                    owner_watch_task = self.controller.hass.async_create_task(
+                        watch_native_output()
+                    )
+                source_task = self.controller.hass.async_create_task(produce_units())
+                duration = max(0.0, effective_deadline() - time.monotonic())
+                codec: str | None = None
+                hello_codec: str | None = None
+                sequence = 0
+                send_origin_ns: int | None = None
+
+                try:
+                    async with asyncio.timeout(duration) as stream_timeout:
+                        while not websocket.closed and not client_closed.is_set():
+                            if activity_deadline_first() and not activity_current():
+                                reason = "viewer_inactive"
+                                server_closing = True
+                                break
+                            item = await queue.get()
+                            audio.reschedule_pending_status()
+                            if terminal := preview_end_reason():
+                                await send_eos(terminal)
+                                break
+                            if activity_deadline_first() and not activity_current():
+                                reason = "viewer_inactive"
+                                server_closing = True
+                                break
+                            if attached_webcodecs and self.controller.attached_webcodecs_owner(
+                                event_id, check_sdp=False
+                            ) is not owner:
+                                attached_source_diagnostic("current_owner_guard_failed")
+                                await close_with_error("attached_webcodecs_transport_closed")
+                                break
+                            if av_independent and not exit_queued and not independent_current():
+                                await close_with_error("intercom_media_ended")
+                                break
+                            if isinstance(item, tuple) and item[0] == "video_unit":
+                                _, (item_generation, item) = item
+                                if item_generation != video_generation:
+                                    queued_units = max(0, queued_units - 1)
+                                    queued_bytes = max(0, queued_bytes - len(item.payload))
+                                    continue
+                            if isinstance(item, tuple):
+                                kind, code = item
+                                if kind in {"video_pause", "video_retry", "video_error"}:
+                                    # The receive watcher already admitted an
+                                    # explicit exit; queued video-only work
+                                    # cannot reopen/ack a departing viewer.
+                                    if exit_queued:
+                                        continue
+                                    if not independent_current():
+                                        await close_with_error("intercom_media_ended")
+                                        break
+                                    if kind == "video_retry":
+                                        if code != video_generation + 1 or video_state == "streaming":
+                                            await close_with_error("invalid_webcodecs_command")
+                                            break
+                                        video_generation = int(code)
+                                    if kind == "video_error":
+                                        video_state = "failed"
+                                        video_needs_key = True
+                                        if not await send_json({
+                                            "type": "video_unavailable", "code": "source_unavailable",
+                                            "generation": video_generation,
+                                        }):
+                                            break
+                                    elif kind == "video_pause":
+                                        if video_state == "streaming":
+                                            video_state = "paused"
+                                            video_needs_key = True
+                                    elif video_state == "paused":
+                                        video_state = "streaming"
+                                        video_needs_key = True
+                                    elif video_state == "failed":
+                                        # Retry exactly this admitted SDP output,
+                                        # only after the previous reader retired.
+                                        # Never reacquire the registry/native lease.
+                                        if video_retry_count >= 3:
+                                            retry_error = "retry_limit"
+                                        elif (
+                                            source_task is None or not source_task.done()
+                                            or (source_owner_finished is not None
+                                                and not source_owner_finished.done())
+                                        ):
+                                            retry_error = "retry_not_ready"
+                                        elif source_task.cancelled() or source_task.exception() is not None:
+                                            await close_with_error("source_open_failed")
+                                            break
+                                        elif (
+                                            str(entrance_lease.local_sdp_path) != source
+                                            or (attached_webcodecs and (
+                                                self.controller.attached_webcodecs_owner(event_id, check_sdp=False) is not audio.owner
+                                                or not entrance_lease.output_retired
+                                            ))
+                                            or (not attached_webcodecs and not entrance_lease.transport.local_sdp_ready)
+                                        ):
+                                            retry_error = "retry_not_ready"
+                                        else:
+                                            retry_error = None
+                                            if attached_webcodecs:
+                                                if owner_watch_task is not None:
+                                                    owner_watch_task.cancel()
+                                                    await asyncio.gather(owner_watch_task, return_exceptions=True)
+                                                try:
+                                                    await entrance_lease.restart_output()
+                                                except MiniAppOperationError:
+                                                    retry_error = "retry_not_ready"
+                                                else:
+                                                    owner_watch_task = self.controller.hass.async_create_task(watch_native_output())
+                                            if retry_error is None:
+                                                video_retry_count += 1
+                                                video_state = "streaming"
+                                                video_needs_key = True
+                                                source_owner_finished = None
+                                                source_task = self.controller.hass.async_create_task(produce_units())
+                                        if retry_error is not None and not await send_json({
+                                            "type": "video_unavailable", "code": retry_error,
+                                            "generation": video_generation,
+                                        }):
+                                            break
+                                    continue
+                                if kind == "audio":
+                                    if not await audio.flush(send_json, send_bytes):
+                                        break
+                                    continue
+                                if kind == "source_open":
+                                    log_event("source_open")
+                                    if not await send_json(
+                                        {
+                                            "type": "source_open",
+                                            "server_elapsed_ms": int(code),
+                                        }
+                                    ):
+                                        break
+                                    continue
+                                if kind == "source_packet":
+                                    if not await send_json(
+                                        {
+                                            "type": "source_packet",
+                                            "server_elapsed_ms": int(code),
+                                        }
+                                    ):
+                                        break
+                                    continue
+                                if kind == "answer":
+                                    if not await send_json({
+                                        "type": "answer_result", "accepted": code == "accepted",
+                                    }):
+                                        break
+                                    continue
+                                if kind == "hangup":
+                                    exit_pending = None
+                                    confirmed = False
+                                    if (
+                                        attached_webcodecs and client_current() and lease is not None
+                                        and not lease.closing and not lease.released
+                                        and entrance_lease is not None
+                                    ):
+                                        try:
+                                            authorize_action()
+                                            confirmed = await self.controller.async_exit_attached_call(
+                                                event_id, entrance_lease
+                                            )
+                                        except Exception as exc:
+                                            _LOGGER.info(
+                                                "Comelit explicit hangup unconfirmed type=%s",
+                                                type(exc).__name__,
+                                            )
+                                    else:
+                                        _LOGGER.info("Comelit call_exit rejected=client_or_lease")
+                                    delivered = await send_json({
+                                        "type": "hangup_result", "released": bool(confirmed),
+                                    })
+                                    _LOGGER.info("Comelit call_exit hangup released=%s sent=%s", confirmed, delivered)
+                                    if not delivered:
+                                        break
+                                    if confirmed:
+                                        await send_eos("intercom_media_ended")
+                                        break
+                                    continue
+                                if kind == "app_exit":
+                                    exit_pending = None
+                                    confirmed = False
+                                    local_only = False
+                                    if (
+                                        expires_at is not None
+                                        and client_current()
+                                        and lease is not None
+                                        and not lease.closing and not lease.released
+                                        and entrance_lease is not None
+                                    ):
+                                        try:
+                                            # Revalidate the authenticated session
+                                            # before sending a semantic action.
+                                            self._require_session(request)
+                                            if attached_webcodecs:
+                                                # App exit is always a viewer-local operation.
+                                                # Only an explicit authorized hangup may end
+                                                # the shared native call, even for its owner.
+                                                release_task = asyncio.ensure_future(
+                                                    entrance_lease.release()
+                                                )
+                                                async with asyncio.timeout(16.0):
+                                                    await asyncio.shield(release_task)
+                                                confirmed = True
+                                                local_only = True
+                                            else:
+                                                # Ordinary preview uses its existing
+                                                # owner-scoped lease release. Do not
+                                                # force-stop other HA consumers.
+                                                native_owner = entrance_lease.native_owner
+                                                release_task = asyncio.ensure_future(
+                                                    entrance_lease.release()
+                                                )
+                                                # Keep the release alive if the confirmation
+                                                # deadline or the handler cancels this wait.
+                                                async with asyncio.timeout(16.0):
+                                                    await asyncio.shield(release_task)
+                                                    if native_owner is not None:
+                                                        await native_owner.finished.wait()
+                                                        confirmed = native_owner.released
+                                        except Exception as exc:
+                                            _LOGGER.info(
+                                                "Comelit explicit app exit unconfirmed type=%s",
+                                                type(exc).__name__,
+                                            )
+                                    else:
+                                        _LOGGER.info("Comelit call_exit rejected=client_or_lease")
+                                    if confirmed:
+                                        app_exit_confirmed = True
+                                        reason = "client_close"
+                                    delivered = await send_json({
+                                        "type": "app_exit_result",
+                                        "released": bool(confirmed),
+                                        **({"release_scope": "viewer"} if local_only else {}),
+                                    })
+                                    _LOGGER.info("Comelit call_exit app_exit released=%s sent=%s", confirmed, delivered)
+                                    await send_eos(
+                                        "client_close" if confirmed else "intercom_media_uncertain"
+                                    )
+                                    break
+                                if kind == "client_close":
+                                    reason = "client_close"
+                                    break
+                                if kind in {"error", "handoff_exit", "unexpected_error"}:
+                                    if kind != "unexpected_error" and error_is_call_handoff(
+                                        "attached_webcodecs_transport_closed"
+                                        if attached_webcodecs else str(code),
+                                        kind="attached"
+                                        if attached_webcodecs
+                                        else target.kind,
+                                        delivered_units=units,
+                                        ring_handoff=bool(entrance_lease and entrance_lease.call_handoff),
+                                        attached_handoff=bool(entrance_lease and entrance_lease.call_handoff),
+                                    ):
+                                        log_event("source_eof")
+                                        _LOGGER.info(
+                                            "Comelit WebCodecs session ended on a "
+                                            "call hand-off: code=%s",
+                                            code,
+                                        )
+                                        await send_eos("call_handoff")
+                                        break
+                                    if kind == "handoff_exit" and attached_webcodecs:
+                                        code = "attached_webcodecs_transport_closed"
+                                    if code == "unit_too_large":
+                                        log_event("unit_too_large")
+                                    elif code == "backlog_exceeded":
+                                        log_event("backlog_exceeded")
+                                    else:
+                                        log_event("source_open_failed")
+                                    await close_with_error(str(code))
+                                    break
+                                if kind == "eos":
+                                    log_event("source_eof")
+                                    await send_eos(
+                                        webcodecs_mod.entrance_eos_reason(
+                                            str(code),
+                                            kind="attached"
+                                            if attached_webcodecs
+                                            else target.kind,
+                                            ring_handoff=bool(
+                                                entrance_lease and entrance_lease.call_handoff
+                                            ),
+                                        )
+                                    )
+                                    break
+                                continue
+
+                            assert isinstance(item, webcodecs_mod.H264AccessUnit)
+                            queued_units = max(0, queued_units - 1)
+                            queued_bytes = max(0, queued_bytes - len(item.payload))
+                            if av_independent and (video_state != "streaming" or exit_queued):
+                                continue
+                            if not first_source_logged:
+                                first_source_logged = True
+                                log_event("first_source_packet")
+                            if item.codec:
+                                codec = item.codec
+                            keyframe = item.keyframe
+                            if attached_webcodecs:
+                                # WebCodecs requires a random-access first chunk.
+                                # A late RTP consumer may initially demux only
+                                # dependent pictures. Wait within the existing
+                                # session/consumer lifetime, without a new OPEN,
+                                # reclassifying arbitrary I pictures or disturbing
+                                # the recording and other leases.
+                                keyframe = webcodecs_mod.is_attached_random_access_unit(
+                                    item.payload
+                                )
+                                if sequence == 0 and not keyframe:
+                                    continue
+                            retry_seed = None
+                            if av_independent and video_needs_key:
+                                keyframe = webcodecs_mod.is_attached_random_access_unit(item.payload)
+                                if not keyframe:
+                                    continue
+                                if panel_session is not None and not webcodecs_mod.has_idr(item.payload):
+                                    # WebView107 cannot initialize from recovery
+                                    # SEI alone. Only the current attached owner's
+                                    # compatible IDR seed may prime a fresh decoder.
+                                    if (
+                                        not attached_webcodecs
+                                        or request.query.get("decoder_seed") != "idr-v1"
+                                        or not independent_current()
+                                    ):
+                                        continue
+                                    retry_seed = webcodecs_mod.compatible_decoder_seed(
+                                        entrance_lease.decoder_seed(), item.payload
+                                    )
+                                    if retry_seed is None:
+                                        continue
+                            if codec is None:
+                                sps, _pps = webcodecs_mod.split_sps_pps(item.payload)
+                                codec = webcodecs_mod.derive_avc1_codec_from_sps(
+                                    sps[0] if sps else None
+                                )
+                            if codec is None:
+                                await close_with_error(
+                                    "attached_webcodecs_source_failed"
+                                    if attached_webcodecs
+                                    else "source_open_failed"
+                                )
+                                break
+                            if av_independent and hello_codec is not None and codec != hello_codec:
+                                # A different codec cannot be decoded using
+                                # the immutable hello configuration.
+                                video_state = "paused"
+                                video_needs_key = True
+                                codec = hello_codec
+                                if not await send_json({
+                                    "type": "video_unavailable", "code": "source_unavailable",
+                                    "generation": video_generation,
+                                }):
+                                    break
+                                continue
+                            if sequence == 0:
+                                hello_codec = codec
+                                hello_payload = {
+                                    "type": "hello",
+                                    "protocol": webcodecs_mod.WEBCODECS_PROTOCOL_VERSION,
+                                    "entity_id": entity_id,
+                                    "codec": codec,
+                                    "max_unit_bytes": webcodecs_mod.WEBCODECS_MAX_UNIT_BYTES,
+                                    "session_max_seconds": max_seconds,
+                                    "zero_transcode": True,
+                                    "source_kind": source_kind,
+                                    "comelit_entrance_open": target.kind == "entrance",
+                                    "comelit_media_started": target.kind == "entrance",
+                                }
+                                if attached_webcodecs:
+                                    hello_payload["attached_webcodecs"] = True
+                                    # Optional, authenticated panel-only decoder seed. The
+                                    # real first live AU retains its sequence, PTS and bytes.
+                                    # Old clients never opt in; old servers ignore the query.
+                                    if (
+                                        panel_session is not None
+                                        and video_generation == 0
+                                        and request.query.get("decoder_seed") == "idr-v1"
+                                        and not webcodecs_mod.has_idr(item.payload)
+                                        and entrance_lease is not None
+                                        and not entrance_lease.released
+                                        and client_current()
+                                        and self.controller.attached_webcodecs_owner(
+                                            event_id, check_sdp=False
+                                        ) is entrance_lease.native_owner
+                                    ):
+                                        self._require_session(request)
+                                        seed = webcodecs_mod.compatible_decoder_seed(
+                                            entrance_lease.decoder_seed(), item.payload
+                                        )
+                                        if seed is not None:
+                                            hello_payload["decoder_seed"] = str(base64.b64encode(seed), "ascii")
+                                        _LOGGER.info("attached_panel_decoder_seed=%s", "provided" if seed is not None else "unavailable")
+                                if not await send_json(hello_payload):
+                                    break
+                            if av_independent and exit_queued:
+                                continue
+                            if av_independent and video_needs_key and video_generation:
+                                if not independent_current():
+                                    await close_with_error("intercom_media_ended")
+                                    break
+                                # Ordered same-WSS acknowledgement: the next
+                                # binary is this generation's proven random-access
+                                # picture. No second hello or reset sequence.
+                                retry_ready = {
+                                    "type": "video_retry_ready",
+                                    "generation": video_generation,
+                                }
+                                if retry_seed is not None:
+                                    retry_ready["decoder_seed"] = str(base64.b64encode(retry_seed), "ascii")
+                                if not await send_json(retry_ready):
+                                    break
+                                if exit_queued:
+                                    continue
+                                if not independent_current():
+                                    await close_with_error("intercom_media_ended")
+                                    break
+                            video_needs_key = False
+                            sequence += 1
+                            send_now_ns = time.monotonic_ns()
+                            if send_origin_ns is None:
+                                send_origin_ns = send_now_ns
+                            send_elapsed_us = max(
+                                0,
+                                (send_now_ns - send_origin_ns) // 1000,
+                            )
+                            frame = webcodecs_mod.WebCodecsFrame(
+                                sequence=sequence,
+                                media_pts_us=item.media_pts_us or 0,
+                                pts_valid=item.media_pts_us is not None,
+                                keyframe=keyframe,
+                                payload=item.payload,
+                                source_elapsed_us=item.source_elapsed_us,
+                                send_elapsed_us=send_elapsed_us,
+                            )
+                            if not await send_bytes(
+                                webcodecs_mod.encode_webcodecs_frame(frame)
+                            ):
+                                break
+                            units += 1
+                            bytes_sent += len(item.payload)
+                            if keyframe:
+                                keyframes += 1
+                            if not first_binary_logged:
+                                first_binary_logged = True
+                                log_event("first_binary")
+                except TimeoutError:
+                    if (
+                        activity_deadline_first()
+                        and (not activity_current() or (
+                            stream_timeout is not None and stream_timeout.expired()
+                        ))
+                    ):
+                        # Do not spend the remaining cleanup budget writing a
+                        # terminal frame to a lost viewer. The existing finally
+                        # retires its exact lease; aiohttp ends the response.
+                        reason = "viewer_inactive"
+                        server_closing = True
+                    else:
+                        await send_eos("duration_limit")
+                finally:
+                    stream_timeout = None
+        except asyncio.CancelledError:
+            # Cancellation can happen in the streaming loop, before teardown
+            # starts. Keep an already-established termination cause, but do
+            # not fabricate a client_close when the client never closed.
+            if reason == "client_close" and not (client_closed.is_set() or app_exit_confirmed):
+                reason = "cancelled"
+            raise
+        finally:
+            if (
+                miniapp_session is not None and miniapp_session.panel_entrance is not None
+                and miniapp_session.panel_entrance[0] is entrance_lease
+            ):
+                miniapp_session.panel_entrance = None
+            if exit_pending:
+                _LOGGER.info("Comelit call_exit dropped_before_dispatch=%s", exit_pending)
+            audio.close()
+            if terminal := preview_end_reason():
+                reason = terminal
+                _LOGGER.info("Comelit WebCodecs preview owner=%d terminal_cause=%s",
+                             preview_owner.generation, preview_owner.terminal_cause)
+            _LOGGER.info(
+                webcodecs_mod.webcodecs_teardown_line(
+                    entity_id,
+                    phase="send_stalled" if sender.stalled else reason,
+                )
+            )
+            # One teardown body, one cancellation handler: whatever await is
+            # interrupted, both child tasks are signalled synchronously before
+            # this task unwinds, and the detached release keeps running.
+            if owner_watch_task is not None:
+                owner_watch_task.cancel()
+            teardown_children = [
+                task
+                for task in (client_watch_task, source_task, owner_watch_task)
+                if task is not None
+            ]
+            try:
+                # Request producer cancellation while the old upstream can
+                # still deliver packets. Its PyAV owner remains the only
+                # thread that may close the container. Do not wait for the
+                # source before scheduling the independent lease release.
+                if source_task is not None and not source_task.done() and not source_task.cancelling():
+                    source_task.cancel()
+                    log_event("source_cancel_requested")
+                if release_task is None and entrance_lease is not None:
+                    release_task = asyncio.ensure_future(entrance_lease.release())
+                if lease is not None:
+                    await lease.mark_closing()
+                if release_task is not None:
+                    # Release first and never await it directly: `asyncio.wait`
+                    # bounds the handler's wait without cancelling the release.
+                    # An unfinished release keeps the manager in its own
+                    # non-idle phase, which is what still refuses a second
+                    # owner.
+                    done, _pending = await asyncio.wait(
+                        {release_task},
+                        timeout=webcodecs_mod.WEBCODECS_RELEASE_JOIN_SECONDS,
+                    )
+                    if release_task in done:
+                        try:
+                            release_task.result()
+                            # Local coroutine return is not remote terminal
+                            # proof; the manager retains ownership authority.
+                            log_event("media_release_returned")
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            errors += 1
+                            _LOGGER.exception(
+                                "Comelit Mini App WebCodecs entrance media "
+                                "release failed"
+                            )
+                    else:
+                        _LOGGER.info(
+                            webcodecs_mod.webcodecs_teardown_line(
+                                entity_id, phase="release_join_timeout"
+                            )
+                        )
+                        release_task.add_done_callback(_consume_task_result)
+                if client_watch_task is not None:
+                    client_watch_task.cancel()
+                    done, _pending = await asyncio.wait(
+                        {client_watch_task},
+                        timeout=webcodecs_mod.WEBCODECS_CLOSE_JOIN_SECONDS,
+                    )
+                    if client_watch_task in done:
+                        _consume_task_result(client_watch_task)
+                    else:
+                        _LOGGER.info(
+                            webcodecs_mod.webcodecs_teardown_line(
+                                entity_id, phase="watcher_join_timeout"
+                            )
+                        )
+                        client_watch_task.add_done_callback(_consume_task_result)
+                if source_task is not None:
+                    # Cancellation was already requested before release.
+                    # A second cancel can interrupt the producer's aclose().
+                    done, _pending = await asyncio.wait(
+                        {source_task},
+                        timeout=webcodecs_mod.WEBCODECS_SOURCE_CLOSE_JOIN_TIMEOUT,
+                    )
+                    if source_task in done:
+                        log_event("source_task_joined")
+                        try:
+                            source_task.result()
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception:
+                            errors += 1
+                            _LOGGER.warning(
+                                "Comelit Mini App WebCodecs source close failed",
+                                exc_info=True,
+                            )
+                    else:
+                        _LOGGER.info(
+                            webcodecs_mod.webcodecs_teardown_line(
+                                entity_id, phase="source_join_timeout"
+                            )
+                        )
+                        source_task.add_done_callback(_consume_task_result)
+            except asyncio.CancelledError:
+                # A handoff can cancel the handler without a client-close
+                # message. Preserve an already proven terminal reason, but
+                # do not misreport an unacknowledged cancellation as a
+                # deliberate viewer close.
+                if reason == "client_close" and not (client_closed.is_set() or app_exit_confirmed):
+                    reason = "cancelled"
+                # The release may still be running detached; retrieve its late
+                # result so a teardown failure cannot surface as an unhandled
+                # task exception after this handler is gone.
+                if release_task is not None:
+                    release_task.add_done_callback(_consume_task_result)
+                for task in teardown_children:
+                    task.add_done_callback(_consume_task_result)
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                if teardown_children:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait(
+                            set(teardown_children),
+                            timeout=webcodecs_mod.WEBCODECS_CLOSE_JOIN_SECONDS,
+                        )
+                _LOGGER.info(
+                    webcodecs_mod.webcodecs_teardown_line(
+                        entity_id, phase="handler_cancelled"
+                    )
+                )
+                raise
+            finally:
+                async def _release_registry_after_owners_finish():
+                    owners = [
+                        owner
+                        for owner in (source_task, release_task, source_owner_finished)
+                        if owner is not None
+                    ]
+                    if owners:
+                        await asyncio.gather(*owners, return_exceptions=True)
+                    if attached_webcodecs and entrance_lease is not None:
+                        if not await entrance_lease.ensure_output_retired():
+                            log_event("output_retirement_unconfirmed")
+                            return
+                    if lease is not None:
+                        await lease.release()
+
+                registry_retirement = asyncio.create_task(_release_registry_after_owners_finish())
+                registry_retirement.add_done_callback(_consume_task_result)
+                # Cancellation of the handler used to skip session_close and
+                # WEBCODECS_SUMMARY. Emit both synchronously, exactly once,
+                # even if the release or child join was interrupted.
+                # A receive-side peer CLOSE may race with the loop's
+                # websocket.closed exit before its queued item is read.
+                # Only the watcher event can resolve that ambiguity.
+                if reason == "cancelled" and client_closed.is_set():
+                    reason = "client_close"
+                log_event("session_close")
+                _LOGGER.info(
+                    webcodecs_mod.webcodecs_summary_line(
+                        entity_id,
+                        units=units,
+                        keyframes=keyframes,
+                        bytes_sent=bytes_sent,
+                        errors=errors,
+                        reason=reason,
+                    )
+                )
+
+        return websocket

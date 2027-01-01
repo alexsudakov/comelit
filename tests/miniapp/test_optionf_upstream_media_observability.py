@@ -1146,86 +1146,12 @@ def test_600_second_canary_cannot_reach_ha_module_rate_limit(caplog):
     assert any("NATIVE_FAILURE_ID" in r.message for r in records)
 
 
-def test_media_transport_new_prefixes_are_retained_and_sanitized():
-    instance = _media_transport_instance()
-    for line in (
-        "VIDEO_PACKET_COUNT_AT_REPEAT=12",
-        "AUDIO_PACKET_COUNT_AT_REPEAT=4",
-        "LAST_VIDEO_RTP_MONOTONIC_MS=10000000000",
-        "LAST_AUDIO_RTP_MONOTONIC_MS=10000000001",
-        "RX_STALLED=true",
-        "RTP_STALL_SECONDS=8",
-        "VIDEO_PACKET_COUNT_AT_REPEAT=secret",
-    ):
-        instance._remember_native_marker(line)
-
-    rendered = "\n".join(instance._native_marker_tail)
-    assert "VIDEO_PACKET_COUNT_AT_REPEAT=12" in rendered
-    assert "AUDIO_PACKET_COUNT_AT_REPEAT=4" in rendered
-    assert "LAST_VIDEO_RTP_MONOTONIC_MS=10000000000" in rendered
-    assert "LAST_AUDIO_RTP_MONOTONIC_MS=10000000001" in rendered
-    assert "RX_STALLED=true" in rendered
-    assert "RTP_STALL_SECONDS=8" in rendered
-    assert "VIDEO_PACKET_COUNT_AT_REPEAT=<redacted>" in rendered
-    assert "secret" not in rendered
-
-    instance._capture_native_failure(6)
-    public = instance.last_native_failure_markers
-    assert "RX_STALLED_RAW=true" in public
-    assert "RTP_STALL_SECONDS_RAW=8" in public
-    assert "RX_STALLED=true" not in public
-    assert "RTP_STALL_SECONDS=8" not in public
 
 
-def test_media_transport_p116_markers_survive_widened_prefix_tail_pressure(caplog):
-    instance = _media_transport_instance()
-    instance._remember_native_marker("P116_VIDEO_SPS_COUNT=1")
-    instance._remember_native_marker("P116_AUDIO_COUNT=2")
-    for index in range(media_transport._MEDIA_NATIVE_MARKER_TAIL_LIMIT + 20):
-        instance._remember_native_marker(f"VIDEO_PACKET_COUNT_AT_REPEAT={index}")
-
-    instance._capture_native_failure(6)
-    assert "P116_VIDEO_SPS_COUNT=1" in instance._last_native_failure_markers
-    assert "P116_AUDIO_COUNT=2" in instance._last_native_failure_markers
-
-    with caplog.at_level(logging.INFO, logger=media_transport.__name__):
-        instance._emit_native_success_summary()
-    rendered = "\n".join(record.message for record in caplog.records)
-    assert "p116_native_markers=['P116_VIDEO_SPS_COUNT=1', " in rendered
-    assert "P116_AUDIO_COUNT=2" in rendered
 
 
-def test_media_transport_failure_marker_attribute_keeps_base_bound():
-    instance = _media_transport_instance()
-    for index in range(media_transport._MEDIA_NATIVE_MARKER_TAIL_LIMIT + 20):
-        instance._last_native_failure_markers.append(f"P116_NATIVE_FAILURE_COUNT={index}")
-
-    public = instance.last_native_failure_markers
-
-    assert len(public) == media_transport._MEDIA_NATIVE_MARKER_TAIL_LIMIT
-    assert public[0] == "P116_NATIVE_FAILURE_COUNT=20"
-    assert public[-1] == "P116_NATIVE_FAILURE_COUNT=59"
 
 
-def test_media_transport_failure_snapshot_is_chronological_and_keeps_p116_copies():
-    instance = _media_transport_instance()
-    instance._remember_native_marker("P116_VIDEO_SPS_COUNT=1")
-    instance._remember_native_marker("P116_AUDIO_COUNT=2")
-    limit = media_transport._MEDIA_NATIVE_MARKER_TAIL_LIMIT
-    for index in range(limit):
-        instance._remember_native_marker(f"VIDEO_PACKET_COUNT_AT_REPEAT={index}")
-    instance._remember_native_marker("P116_NATIVE_FAILURE_COUNT=3")
-
-    instance._capture_native_failure(6)
-    snapshot = instance._last_native_failure_markers
-
-    assert len(snapshot) == limit
-    # Evicted (older) P116 copies precede every fresher tail marker.
-    assert snapshot[:2] == ["P116_VIDEO_SPS_COUNT=1", "P116_AUDIO_COUNT=2"]
-    assert snapshot[-1] == "P116_NATIVE_FAILURE_COUNT=3"
-    # The bound drops the oldest non-P116 tail entries (V0 already left the
-    # 40-entry tail; V1/V2 make room for the two P116 copies).
-    assert snapshot[2] == "VIDEO_PACKET_COUNT_AT_REPEAT=3"
 
 
 def test_t16_ring_probe_identity_semantics_unchanged_with_monotonic_timestamp():

@@ -99,18 +99,20 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.phase, media.MEDIA_PHASE_INACTIVE)
         self.assertEqual(events, [])
 
-    async def test_listener_is_paused_before_media_and_restored_after_stop(self) -> None:
+    async def test_listener_is_never_paused_or_restarted_by_preview(self) -> None:
         manager, listener, transport, events = self.make_manager()
 
         await manager.async_acquire(panel="entrance", reason="manual")
         self.assertTrue(manager.active)
-        self.assertTrue(listener.media_paused)
-        self.assertEqual(events[:2], ["listener_pause", "media_start:entrance"])
+        self.assertFalse(listener.media_paused)
+        self.assertEqual(events, ["media_start:entrance"])
 
         await manager.async_force_stop(reason="manual_off")
         self.assertFalse(manager.active)
         self.assertFalse(listener.media_paused)
-        self.assertEqual(events[-2:], ["media_stop", "listener_resume"])
+        self.assertEqual(events[-1], "media_stop")
+        self.assertNotIn("listener_pause", events)
+        self.assertNotIn("listener_resume", events)
         self.assertEqual(manager.phase, media.MEDIA_PHASE_INACTIVE)
 
     async def test_new_lease_does_not_extend_absolute_deadline(self) -> None:
@@ -158,21 +160,23 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*created_tasks, return_exceptions=True)
         self.assertTrue(all(task.done() for task in created_tasks))
 
-    async def test_last_lease_release_tears_down_and_restores_listener(self) -> None:
+    async def test_last_lease_release_tears_down_without_listener_restart(self) -> None:
         manager, listener, _, events = self.make_manager()
         await manager.async_acquire(panel="entrance", reason="manual")
         await manager.async_acquire(panel="entrance", reason="snapshot")
 
         await manager.async_release(reason="snapshot")
         self.assertTrue(manager.active)
-        self.assertTrue(listener.media_paused)
+        self.assertFalse(listener.media_paused)
 
         await manager.async_release(reason="manual")
         self.assertFalse(manager.active)
         self.assertFalse(listener.media_paused)
-        self.assertEqual(events[-2:], ["media_stop", "listener_resume"])
+        self.assertEqual(events[-1], "media_stop")
+        self.assertNotIn("listener_pause", events)
+        self.assertNotIn("listener_resume", events)
 
-    async def test_failed_start_restores_listener(self) -> None:
+    async def test_failed_start_cleans_up_without_listener_restart(self) -> None:
         manager, listener, transport, events = self.make_manager()
         transport.fail_start = True
 
@@ -182,9 +186,9 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.media_paused)
         self.assertFalse(transport.active)
         self.assertEqual(manager.phase, media.MEDIA_PHASE_INACTIVE)
-        self.assertEqual(events, ["listener_pause", "media_start:entrance", "media_stop", "listener_resume"])
+        self.assertEqual(events, ["media_start:entrance", "media_stop"])
 
-    async def test_failed_teardown_keeps_listener_paused_fail_closed(self) -> None:
+    async def test_failed_teardown_keeps_owner_fail_closed(self) -> None:
         manager, listener, transport, events = self.make_manager()
         await manager.async_acquire(panel="entrance", reason="manual")
         transport.fail_stop = True
@@ -192,7 +196,7 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         status = await manager.async_force_stop(reason="manual_off")
 
         self.assertEqual(status["phase"], media.MEDIA_PHASE_ERROR)
-        self.assertTrue(listener.media_paused)
+        self.assertFalse(listener.media_paused)
         self.assertTrue(transport.active)
         self.assertNotIn("listener_resume", events)
 
@@ -205,7 +209,7 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.media_paused)
         self.assertFalse(transport.active)
 
-    async def test_confirmed_transport_exit_restores_listener_before_hard_timeout(self) -> None:
+    async def test_confirmed_transport_exit_cleans_up_before_hard_timeout(self) -> None:
         manager, listener, transport, events = self.make_manager(
             hard_limit_seconds=10,
             watch_interval_seconds=0.005,
@@ -218,7 +222,8 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.media_paused)
         self.assertFalse(transport.active)
         self.assertIn("media_process_exit", events)
-        self.assertEqual(events[-1], "listener_resume")
+        self.assertEqual(events[-1], "media_stop")
+        self.assertNotIn("listener_resume", events)
 
     async def test_unsupported_panel_fails_before_listener_pause(self) -> None:
         manager, listener, transport, events = self.make_manager()
@@ -228,7 +233,7 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(transport.active)
         self.assertEqual(events, [])
 
-    async def test_shutdown_stops_media_without_resuming_listener(self) -> None:
+    async def test_shutdown_stops_media_without_listener_restart(self) -> None:
         manager, listener, transport, events = self.make_manager()
         await manager.async_acquire(panel="entrance", reason="manual")
 
@@ -236,7 +241,7 @@ class P80MediaSessionManagerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(manager.active)
         self.assertFalse(transport.active)
-        self.assertTrue(listener.media_paused)
+        self.assertFalse(listener.media_paused)
         self.assertEqual(manager.phase, media.MEDIA_PHASE_INACTIVE)
         self.assertEqual(events[-1], "media_stop")
         self.assertNotIn("listener_resume", events)

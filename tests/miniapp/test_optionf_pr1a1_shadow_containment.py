@@ -56,36 +56,6 @@ def test_t12_listener_batcher_failure_does_not_change_listener_replay(monkeypatc
     assert candidate == baseline
 
 
-def test_t13_media_batcher_failure_does_not_change_media_replay(monkeypatch):
-    media_transport = _load_component_module(str(ROOT), "media_transport")
-    baseline = run_media_replay(
-        str(ROOT),
-        _lines("03_media_owner_ring.golden.txt"),
-        shadow_enabled=False,
-    )
-
-    original_init = media_transport.RingShadowController.__init__
-
-    class BrokenBatcher:
-        def observe(self, line):
-            raise RuntimeError("media batcher failed")
-
-    def broken_init(self):
-        original_init(self)
-        self._batchers[media_transport.SHADOW_OWNER_MEDIA] = BrokenBatcher()
-
-    monkeypatch.setattr(media_transport.RingShadowController, "__init__", broken_init)
-    instance, events, call_state, shadow = _media_instance(
-        media_transport, shadow_enabled=True
-    )
-    asyncio.run(
-        instance._async_read_output(
-            _FakeProcess(_lines("03_media_owner_ring.golden.txt"))
-        )
-    )
-    candidate = _digest(instance, events, call_state)
-
-    assert candidate == baseline
 
 
 def test_handoff_tracker_failure_is_latched_inside_shadow_hook():

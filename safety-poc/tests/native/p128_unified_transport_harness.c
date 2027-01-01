@@ -1586,6 +1586,72 @@ main(int argc, char **argv)
         tick();
         assert(p139_rx.stage == AUDIO_RX);
 
+        /* Isolated scalar observation replay on the real attached RX path.
+         * Save/restore synthetic state so the existing Answer scenario is
+         * byte-for-byte unchanged. No wire actions are required. */
+        {
+            __typeof__(p139_rx) saved_rx = p139_rx;
+            gint64 saved_time = time_us;
+            guint sent_before = sends;
+            guint8 probe[20 + P139_SAMPLES] = {0, 6};
+            write_le16(probe + 2, sizeof(probe) - 8);
+            write_le16(probe + 4, answered_rx);
+            probe[8] = 0x80; probe[9] = 8; probe[19] = 1;
+            const guint16 seqs[] = {65535, 0, 1, 1, 0, 3};
+            const guint32 stamps[] = {0xffffffa0u, 0x40u, 0xe0u, 0xe0u, 0x40u, 0x221u};
+            for (guint i = 0; i < sizeof(seqs) / sizeof(seqs[0]); ++i) {
+                if (i) time_us += i == 1 ? 1000 : 20000;
+                probe[10] = seqs[i] >> 8; probe[11] = seqs[i] & 255;
+                probe[12] = stamps[i] >> 24; probe[13] = (stamps[i] >> 16) & 255;
+                probe[14] = (stamps[i] >> 8) & 255; probe[15] = stamps[i] & 255;
+                assert(p139_receive_audio(probe, sizeof(probe)));
+            }
+            write_le16(probe + 4, answered_rx + 1);
+            assert(p139_receive_audio(probe, sizeof(probe)));
+            write_le16(probe + 4, answered_rx);
+            probe[0] = 1;
+            assert(p139_receive_audio(probe, sizeof(probe)));
+            probe[0] = 0;
+            p139_rx.stage = AUDIO_OPEN_WAIT;
+            assert(p139_receive_audio(probe, sizeof(probe)));
+            p139_rx.stage = AUDIO_RX;
+            P139RxObservation *o = &p139_rx.observation[0];
+            assert(o->seen == 9 && o->stage == 1 && o->channel == 1 && o->shape == 1);
+            assert(o->accepted == 4 && o->rate == 0 && o->duplicate == 1 && o->reordered == 1);
+            assert(o->seq_holes == 1 && o->ts_mismatch == 1 && o->burst == 1);
+            assert(o->ipc_ok + o->ipc_blocked + o->ipc_failed == o->accepted);
+            assert(p139_rx.packets == 4 && sends == sent_before);
+            assert(!p139_rx.observation[1].seen && !p139_rx.observation[2].seen);
+            p139_rx = saved_rx;
+            time_us = saved_time;
+            printf("P139_RX_DIAGNOSTIC_REPLAY=PASS\n");
+            /* A burst of six valid ordered frames must not lose speech.
+             * The seventh and eighth are bounded; refill exactly one credit
+             * at the original 10 ms rate. Duplicates never consume credit. */
+            for (guint i = 0; i < 8; ++i) {
+                guint16 seq = 100 + i;
+                guint32 stamp = 16000 + i * P139_SAMPLES;
+                probe[10] = seq >> 8; probe[11] = seq & 255;
+                probe[12] = stamp >> 24; probe[13] = stamp >> 16;
+                probe[14] = stamp >> 8; probe[15] = stamp;
+                assert(p139_receive_audio(probe, sizeof(probe)));
+                if (i == 0)
+                    assert(p139_receive_audio(probe, sizeof(probe)));
+            }
+            assert(p139_rx.packets == 6 && p139_rx.observation[0].rate == 2);
+            assert(p139_rx.observation[0].duplicate == 1);
+            time_us += P139_RX_CREDIT_US - 1;
+            probe[11] = 108;
+            assert(p139_receive_audio(probe, sizeof(probe)) && p139_rx.packets == 6);
+            time_us += 1;
+            probe[11] = 109;
+            assert(p139_receive_audio(probe, sizeof(probe)) && p139_rx.packets == 7);
+            assert(p139_rx.observation[0].rate == 3 && sends == sent_before);
+            p139_rx = saved_rx;
+            time_us = saved_time;
+            printf("P139_RX_BURST_REPLAY=PASS\n");
+        }
+
         before_exit = sends;
         command("call-answer 15\n");
         assert(sends == before_exit);

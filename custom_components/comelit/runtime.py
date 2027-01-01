@@ -16,7 +16,7 @@ from aiohttp import ClientSession
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .call_state import ComelitCallStateTracker
+from .call_state import ComelitCallStateTracker, parse_native_call_marker
 from .cloud import (
     ComelitCloudError,
     ComelitCloudHttpError,
@@ -29,10 +29,16 @@ from .const import (
     EVENT_RING,
     SUPPORTED_DOORS,
 )
-from .door_outcome import door_one_shot_sequence_sent
+from .door_outcome import (
+    DOOR_LOG_PATHS as _DOOR_LOG_PATHS, DOOR_LOG_STAGE_RE as _DOOR_LOG_STAGE_RE,
+    DOOR_STATES as _DOOR_STATES, door_one_shot_sequence_sent, parse_native_door_marker,
+)
 from .media_diagnostics import MediaCallDiagnostics
 from .oauth import ComelitOAuthError, ComelitOAuthManager
-from .ring_event import RingObservationError, parse_v4_safe_ring
+from .ring_event import (
+    RingObservationError, collect_ring_line, is_ring_marker,
+    parse_adopted_generation, parse_v4_safe_ring,
+)
 from .ring_probe_log import RING_PROBE_OWNER_LISTENER, RingProbeDisclosure
 from .ring_shadow import RingShadowController, RingShadowHook, SHADOW_OWNER_LISTENER
 from .sdp import ComelitSdpError, transform_offer
@@ -50,13 +56,6 @@ _REMOTE_FILE = _RUN_DIR / "remote.sdp"
 _STOP_FILE = _RUN_DIR / "stop"
 _DOOR_TARGET_FILE = _RUN_DIR / "door-target"
 
-_DOOR_STATES = {
-    "ACKED",
-    "REJECTED",
-    "REJECTED_NOT_READY",
-    "FAILED_SAFE",
-    "UNKNOWN_OUTCOME",
-}
 _DOOR_LOG_BOOLEAN_KEYS = frozenset(
     {
         "V4_DOOR_TARGET_VALID",
@@ -90,8 +89,6 @@ _DOOR_LOG_INTEGER_KEYS = frozenset(
     }
 )
 _DOOR_LOG_TARGETS = frozenset({"entrance", "gate"})
-_DOOR_LOG_PATHS = frozenset({"CALL_TIME_SINGLE", "PREVIEW_TIME_SINGLE"})
-_DOOR_LOG_STAGE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,47}$")
 _NATIVE_ENV_PASSTHROUGH = frozenset({"HOME", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "SSL_CERT_DIR"})
 _SUPPORTED_NATIVE_ARCHITECTURES = frozenset({"x86_64", "amd64"})
 _CALL_STATE_TIMEOUT_SECONDS = 120.0
@@ -99,13 +96,6 @@ _DOOR_LOG_WRITE_RE = re.compile(
     r"^V4_DOOR_OPERATION_WRITE_([1-5])_SENT=(true|false)$"
 )
 
-_RING_KEYS = {
-    "V4_RING_OBSERVED",
-    "V4_RING_DIRECTION",
-    "V4_RING_KIND",
-    "V4_RING_DOOR",
-    "V4_RING_SOURCE",
-}
 _RING_PROBE_MARKER_KEYS = frozenset(
     {
         "V4_RING_PHASE",
@@ -815,6 +805,8 @@ class NativeMediaReservation:
         self.opened = asyncio.Event()
         self.finished = asyncio.Event()
         self.inactive = asyncio.Event()
+        # Only the existing exact-generation remote-release path sets idle.
+        self.call_ended = asyncio.Event()
         self.media_stop_done = asyncio.Event()
         self.media_close_confirmed = False
         self.ready = False
@@ -834,6 +826,8 @@ class NativeMediaReservation:
         self.audio_native_revision = 0
         self.audio_rx_packets = 0
         self.audio_ipc_rx_frames = 0
+        # Scoped to one synchronous RX callback; not sent to browser clients.
+        self.audio_frame_rtp_timestamp: int | None = None
         self.audio_tx_packets = 0
         self.audio_mic_enabled = False
         self.audio_mic: object | None = None
@@ -2163,18 +2157,51 @@ class ComelitRingRuntime:
         owner = self.attached_media_owner if scope[0] == "a" else self.preview_media_owner
         if owner is None or owner.process is not process or owner.audio_scope != scope:
             return
-        if key == "P139_AUDIO_RX":
-            if (owner.stopping or owner.app_exit_requested or owner.audio_rx != "ready"
-                    or len(payload) != 2 * _AUDIO_SAMPLES):
+        if key == "P139_AUDIO_RX_DIAG":
+            # Attached-only, fixed scalar payload. Keep scope internal and do
+            # not treat diagnostic records as authorization or media events.
+            if scope[0] != "a" or len(payload) > 256:
                 return
+            fields = payload.split(" ")
+            if len(fields) != 21 or fields[0] not in {"pre", "pending", "bound"}:
+                return
+            counters, offsets, max_gap = fields[1:17], fields[17:20], fields[20]
+            if (not all(_audio_counter(v) and int(v) <= 1_000_000_000 for v in counters)
+                    or not all(v == "-1" or (_audio_counter(v) and int(v) <= 1_000_000_000)
+                               for v in offsets)
+                    or not _audio_counter(max_gap) or int(max_gap) > 1_000_000_000):
+                return
+            _LOGGER.info(
+                "Comelit attached RX diagnostic phase=%s seen=%s shape=%s stage=%s wrong_channel=%s "
+                "stale=%s rate_drop=%s ssrc_drop=%s duplicate=%s reordered=%s accepted=%s "
+                "ipc_blocked=%s ipc_failed=%s ipc_ok=%s seq_holes=%s ts_mismatch=%s burst=%s "
+                "first_ingress_ms=%s first_accept_ms=%s first_ipc_ms=%s max_ingress_gap_ms=%s "
+                "python_ipc_total=%d",
+                fields[0], *counters, *offsets, max_gap, owner.audio_ipc_rx_frames,
+            )
+            return
+        if key == "P139_AUDIO_RX":
+            samples, separator, timestamp_text = payload.partition(" ")
+            if (owner.stopping or owner.app_exit_requested or owner.audio_rx != "ready"
+                    or len(samples) != 2 * _AUDIO_SAMPLES):
+                return
+            timestamp = None
+            if separator:
+                if not _audio_counter(timestamp_text) or int(timestamp_text) > 0xFFFFFFFF:
+                    return
+                timestamp = int(timestamp_text)
             try:
-                frame = bytes.fromhex(payload)
+                frame = bytes.fromhex(samples)
             except ValueError:
                 return
             if len(frame) == _AUDIO_SAMPLES:
                 owner.audio_ipc_rx_frames += 1
                 if owner.audio_listeners:
-                    owner.audio_notify(b"".join(_PCMA_PCM[code] for code in frame))
+                    owner.audio_frame_rtp_timestamp = timestamp
+                    try:
+                        owner.audio_notify(b"".join(_PCMA_PCM[code] for code in frame))
+                    finally:
+                        owner.audio_frame_rtp_timestamp = None
             return
 
         first, _, tail = payload.partition(" ")
@@ -3325,16 +3352,13 @@ class ComelitRingRuntime:
                 scoped_ring = True
             if line.startswith("P128_RING_ADOPTED="):
                 scoped_ring = True
-                value = line.partition("=")[2]
-                ring_generation = 0
-                if value.isascii() and value.isdecimal() and len(value) <= 10:
-                    ring_generation = int(value)
-                    if ring_generation > dispatched_generation:
-                        pending_ring = None
-                    if ring_generation > native_generation:
-                        native_generation = ring_generation
-                        self._call_auto_due = None
-                        self._call_auto_dispatched = False
+                ring_generation = parse_adopted_generation(line)
+                if ring_generation > dispatched_generation:
+                    pending_ring = None
+                if ring_generation > native_generation:
+                    native_generation = ring_generation
+                    self._call_auto_due = None
+                    self._call_auto_dispatched = False
                 self._ring_lines.clear()
             self._remember_native_marker(line)
             self._media_diagnostics.observe_line(line)
@@ -3346,10 +3370,11 @@ class ComelitRingRuntime:
                 native_generation and current_process is process
                 and getattr(self, "_attached_exit_control_process", None) is process
             ):
-                if line == f"P136_CALL_AUTO_DUE={native_generation}":
+                native_marker = parse_native_call_marker(line, native_generation)
+                if native_marker == "auto_due":
                     self._call_auto_due = (process, native_generation)
                     self.reconsider_call_auto_completion()
-                elif line == f"P128_CALL_RELEASED={native_generation}":
+                elif native_marker == "released":
                     self._call_auto_due = None
                     self._call_auto_dispatched = True
             if (
@@ -3359,18 +3384,19 @@ class ComelitRingRuntime:
             ):
                 tracker = self._call_state_tracker()
                 changed = False
-                if line == f"P139_CALL_ANSWERING={dispatched_generation}":
+                call_marker = parse_native_call_marker(line, dispatched_generation)
+                if call_marker == "answering":
                     changed = tracker.answer_acknowledged()
-                elif line == f"P139_CALL_BOUND={dispatched_generation}":
+                elif call_marker == "bound":
                     changed = tracker.answer_bound()
                     if changed:
                         self._call_auto_due = None
                         self._cancel_call_state_timeout()
-                elif line == f"P139_CALL_UNCONFIRMED={dispatched_generation}":
+                elif call_marker == "answer_unconfirmed":
                     changed = tracker.fail_active("answer_unconfirmed")
-                elif line == f"P136_ATTACHED_EXIT_SENT={dispatched_generation}":
+                elif call_marker == "exit_sent":
                     changed = tracker.release_flushed()
-                elif line == f"P136_ATTACHED_EXIT_UNCONFIRMED={dispatched_generation}":
+                elif call_marker == "hangup_unconfirmed":
                     changed = tracker.fail_active("hangup_unconfirmed")
                 if changed:
                     self._notify_status()
@@ -3380,13 +3406,15 @@ class ComelitRingRuntime:
                 scoped_ring and dispatched_generation
                 and current_process is process
                 and getattr(self, "_call_transport_process", None) is process
-                and line == f"P128_CALL_RELEASED={dispatched_generation}"
+                and parse_native_call_marker(line, dispatched_generation) == "released"
             ):
                 pending_ring = None
                 self._cancel_call_state_timeout()
                 if self._call_state_tracker().remote_release():
-                    if owner is not None and owner.generation == dispatched_generation:
+                    if (owner is not None and owner.process is process
+                            and owner.generation == dispatched_generation):
                         owner.set_audio_call_phase("idle")
+                        owner.call_ended.set()
                     self._call_transport_process = None
                     self._attached_call_handoff = True
                     self._notify_status()
@@ -3476,110 +3504,27 @@ class ComelitRingRuntime:
                     _LOGGER.info("Comelit attached inbound media CLOSED")
                 continue
 
-            if line.startswith("V4_DOOR_REJECT_STAGE="):
-                reject_stage = line.split("=", 1)[1]
-                if _DOOR_LOG_STAGE_RE.fullmatch(reject_stage):
-                    self._door_diagnostic["reject_stage"] = reject_stage
-                else:
-                    _LOGGER.warning(
-                        "Ignoring malformed Comelit Door reject stage"
-                    )
+            door_marker = parse_native_door_marker(line)
+            if door_marker is not None:
+                if door_marker.kind == "result":
+                    state = door_marker.value
+                    future = self._door_result_future
+                    if future is not None and not future.done():
+                        future.set_result(state)
+                    _LOGGER.warning("Comelit Door protocol result: %s", state)
+                elif door_marker.warning == "reject_stage":
+                    _LOGGER.warning("Ignoring malformed Comelit Door reject stage")
+                elif door_marker.warning == "malformed":
+                    _LOGGER.warning("Ignoring malformed Comelit Door diagnostic: %s", line)
+                elif door_marker.key is not None:
+                    self._door_diagnostic[door_marker.key] = door_marker.value
                 continue
 
-            if line.startswith("V4_DOOR_PATH="):
-                door_path = line.split("=", 1)[1]
-                if door_path in _DOOR_LOG_PATHS:
-                    self._door_diagnostic["door_path"] = door_path
+            if not is_ring_marker(line):
                 continue
-
-            door_boolean_diagnostics = {
-                "V4_DOOR_DOOR_SPECIFIC_ACK_PROVEN=": (
-                    "door_specific_ack_proven"
-                ),
-                "V4_DOOR_EXISTING_CTPP_REUSED=": "existing_ctpp_reused",
-                "CALL_TIME_DOOR_SEQUENCE_COMMITTED=": (
-                    "call_time_sequence_committed"
-                ),
-                "CALL_TIME_DOOR_STALE_GENERATION=": (
-                    "call_time_stale_generation"
-                ),
-                "PREVIEW_TIME_DOOR_SEQUENCE_COMMITTED=": (
-                    "preview_time_sequence_committed"
-                ),
-                "PREVIEW_TIME_DOOR_STALE_GENERATION=": (
-                    "preview_time_stale_generation"
-                ),
-            }
-            boolean_diagnostic_consumed = False
-            for prefix, result_key in door_boolean_diagnostics.items():
-                if not line.startswith(prefix):
-                    continue
-
-                raw_value = line.split("=", 1)[1].lower()
-                if raw_value not in {"true", "false"}:
-                    _LOGGER.warning(
-                        "Ignoring malformed Comelit Door diagnostic: %s",
-                        line,
-                    )
-                else:
-                    self._door_diagnostic[result_key] = (
-                        raw_value == "true"
-                    )
-
-                boolean_diagnostic_consumed = True
-                break
-
-            if boolean_diagnostic_consumed:
+            batch = collect_ring_line(self._ring_lines, line)
+            if batch is None:
                 continue
-
-            door_numeric_diagnostics = {
-                "V4_DOOR_REJECT_RESPONSE_WORD=": "reject_response_word",
-                "V4_DOOR_REQUESTED_CHANNEL_ID=": "requested_channel_id",
-                "V4_DOOR_RESPONSE_CHANNEL_ID=": "response_channel_id",
-                "V4_DOOR_WRITE_COUNT=": "write_count",
-                "V4_DOOR_CTPP_CHANNEL_ID=": "ctpp_channel_id",
-            }
-            numeric_diagnostic_consumed = False
-            for prefix, result_key in door_numeric_diagnostics.items():
-                if not line.startswith(prefix):
-                    continue
-                try:
-                    self._door_diagnostic[result_key] = int(
-                        line.split("=", 1)[1]
-                    )
-                except ValueError:
-                    _LOGGER.warning(
-                        "Ignoring malformed Comelit Door diagnostic: %s", line
-                    )
-                numeric_diagnostic_consumed = True
-                break
-            if numeric_diagnostic_consumed:
-                continue
-
-            if line.startswith("V4_DOOR_RESULT="):
-                state = line.split("=", 1)[1]
-                if state not in _DOOR_STATES:
-                    state = "UNKNOWN_OUTCOME"
-                future = self._door_result_future
-                if future is not None and not future.done():
-                    future.set_result(state)
-                _LOGGER.warning("Comelit Door protocol result: %s", state)
-                continue
-
-            if "=" not in line:
-                continue
-            key = line.split("=", 1)[0]
-            if key not in _RING_KEYS:
-                continue
-
-            if line == "V4_RING_OBSERVED=true":
-                self._ring_lines.clear()
-            self._ring_lines.append(line)
-            present = {item.split("=", 1)[0] for item in self._ring_lines}
-            if not _RING_KEYS.issubset(present):
-                continue
-
-            batch = self._ring_lines
             self._ring_lines = []
 
             try:

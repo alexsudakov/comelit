@@ -31,6 +31,9 @@ def test_embedded_backend_has_no_llat_or_standalone_http_client():
         for path in (
             "custom_components/comelit/miniapp/controller.py",
             "custom_components/comelit/miniapp/views.py",
+            "custom_components/comelit/miniapp/webcodecs_session.py",
+            "custom_components/comelit/miniapp/websocket_sender.py",
+            "custom_components/comelit/miniapp/webcodecs_audio.py",
         )
     )
     forbidden = (
@@ -335,7 +338,7 @@ def test_entrance_webcodecs_has_bounded_startup_and_no_alternative_route():
 
 
 def test_webcodecs_client_close_watcher_is_shared_by_entrance_and_ordinary():
-    views = _read("custom_components/comelit/miniapp/views.py")
+    views = _read("custom_components/comelit/miniapp/webcodecs_session.py")
     server = _read("custom_components/comelit/miniapp/webcodecs.py")
 
     assert "watch_entrance_client_close" not in views
@@ -392,3 +395,30 @@ def test_panel_viewport_matrix_selects_layout_by_available_space():
         layout = "columns" if card_width >= wide else "stack"
         assert ("compact " if height <= compact else "") + layout == expected
     assert 320 < wide  # A narrow HA Card remains stacked on a wide viewport.
+
+
+def test_webcodecs_extraction_keeps_referenced_module_globals_defined():
+    """Compilation alone does not catch a removed exception-handler import."""
+    import builtins
+    import symtable
+
+    for filename in ("miniapp/views.py", "miniapp/webcodecs_session.py",
+                     "miniapp/websocket_sender.py", "miniapp/webcodecs_audio.py",
+                     "runtime.py", "ring_event.py", "call_state.py", "door_outcome.py"):
+        path = ROOT / "custom_components/comelit" / filename
+        table = symtable.symtable(path.read_text(encoding="utf-8"), str(path), "exec")
+        allowed = {
+            symbol.get_name() for symbol in table.get_symbols()
+            if symbol.is_assigned() or symbol.is_imported() or symbol.is_namespace()
+        } | set(dir(builtins)) | {"__name__", "__file__"}
+
+        def global_refs(scope):
+            refs = {
+                symbol.get_name() for symbol in scope.get_symbols()
+                if symbol.is_global() and symbol.is_referenced()
+            }
+            for child in scope.get_children():
+                refs.update(global_refs(child))
+            return refs
+
+        assert not global_refs(table) - allowed, filename

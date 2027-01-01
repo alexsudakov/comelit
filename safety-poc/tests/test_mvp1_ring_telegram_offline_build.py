@@ -272,8 +272,8 @@ class Mvp1RingTelegramOfflineBuildTests(unittest.TestCase):
         media_transport = (
             ROOT / "custom_components/comelit/media_transport.py"
         ).read_text(encoding="utf-8")
-        self.assertEqual(media_transport.count("async_negotiate_p2p("), 1)
-        self.assertEqual(media_transport.count("asyncio.create_subprocess_exec("), 1)
+        self.assertEqual(media_transport.count("async_negotiate_p2p("), 0)
+        self.assertEqual(media_transport.count("asyncio.create_subprocess_exec("), 0)
         self.assertNotIn("async_pause_for_media", media_transport)
         self.assertNotIn("async_resume_after_media", media_transport)
 
@@ -281,7 +281,7 @@ class Mvp1RingTelegramOfflineBuildTests(unittest.TestCase):
             ROOT / "custom_components/comelit/media_session.py"
         ).read_text(encoding="utf-8")
         self.assertIn("MEDIA_SESSION_HARD_LIMIT_SECONDS = 600", media_session)
-        self.assertIn("await self._listener.async_pause_for_media()", media_session)
+        self.assertNotIn("await self._listener.async_pause_for_media()", media_session)
         self.assertIn("await self._transport.async_start(panel)", media_session)
         self._gate("MEDIA_PROTOCOL_CODE_UNCHANGED=PASS")
         self._gate("R30H_E_CODE_UNCHANGED=PASS")

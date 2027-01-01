@@ -32,11 +32,11 @@ class P15HacsPersistentCtppReleaseContract(unittest.TestCase):
 
         ast.parse(source)
 
-        self.assertIn("V4_DOOR_WRITE_COUNT=", source)
-        self.assertIn(
-            '"V4_DOOR_CTPP_CHANNEL_ID=": "ctpp_channel_id"',
-            source,
-        )
+        parser = (ROOT / "custom_components/comelit/door_outcome.py").read_text(encoding="utf-8")
+        self.assertIn('"V4_DOOR_WRITE_COUNT": "write_count"', parser)
+        self.assertIn('"V4_DOOR_CTPP_CHANNEL_ID": "ctpp_channel_id"', parser)
+        self.assertIn("door_marker = parse_native_door_marker(line)", source)
+        self.assertIn("self._door_diagnostic[door_marker.key] = door_marker.value", source)
         self.assertNotIn(
             '"write_count": 6 if state == "ACKED" else None',
             source,
@@ -47,10 +47,10 @@ class P15HacsPersistentCtppReleaseContract(unittest.TestCase):
             ROOT / "custom_components/comelit/runtime.py"
         ).read_text(encoding="utf-8")
 
-        self.assertIn(
-            "V4_DOOR_DOOR_SPECIFIC_ACK_PROVEN=",
-            source,
-        )
+        parser = (ROOT / "custom_components/comelit/door_outcome.py").read_text(encoding="utf-8")
+        self.assertIn('"V4_DOOR_DOOR_SPECIFIC_ACK_PROVEN": "door_specific_ack_proven"', parser)
+        self.assertIn("door_marker = parse_native_door_marker(line)", source)
+        self.assertIn("self._door_diagnostic[door_marker.key] = door_marker.value", source)
         self.assertIn(
             'diagnostic.get("door_specific_ack_proven") is True',
             source,

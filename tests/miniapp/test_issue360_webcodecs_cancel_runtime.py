@@ -62,7 +62,7 @@ def _setup(monkeypatch, socket_type, source):
         return source
 
     monkeypatch.setattr(
-        base.views_mod.webcodecs_mod,
+        base.views_mod.webcodecs_session_mod.webcodecs_mod,
         "open_h264_sdp_access_unit_source",
         open_sdp,
     )
@@ -199,7 +199,7 @@ def test_actual_teardown_cancel_with_socket_open_is_not_client_close(
         monkeypatch, _SendStallsBeforeRtp, source
     )
     monkeypatch.setattr(
-        base.views_mod.webcodecs_mod,
+        base.views_mod.webcodecs_session_mod.webcodecs_mod,
         "WEBCODECS_SEND_TIMEOUT_SECONDS",
         0.01,
     )
@@ -537,7 +537,7 @@ def test_miniapp_entrance_activity_retires_only_the_current_viewer(
     source = _PausedSource()
     view, token, manager, transport = _setup(monkeypatch, _ActivitySocket, source)
     monkeypatch.setattr(
-        base.views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
+        base.views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
     )
 
     async def run():
@@ -579,10 +579,10 @@ def test_activity_does_not_extend_absolute_webcodecs_deadline(monkeypatch, caplo
     source = _PausedSource()
     view, token, manager, transport = _setup(monkeypatch, _ActivitySocket, source)
     monkeypatch.setattr(
-        base.views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
+        base.views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.6
     )
     monkeypatch.setattr(
-        base.views_mod.webcodecs_mod, "WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS", 0.85
+        base.views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_ENTRANCE_MAX_SESSION_SECONDS", 0.85
     )
 
     async def run():
@@ -620,7 +620,7 @@ def test_native_ha_entrance_does_not_require_miniapp_activity(monkeypatch):
     source = _PausedSource()
     view, _token, manager, transport = _setup(monkeypatch, _ActivitySocket, source)
     monkeypatch.setattr(
-        base.views_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.1
+        base.views_mod.webcodecs_session_mod.webcodecs_mod, "WEBCODECS_VIEWER_ACTIVITY_SECONDS", 0.1
     )
     native = base.views_mod.HAEntranceWebCodecsView(view.controller)
 

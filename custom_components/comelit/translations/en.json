@@ -60,6 +60,7 @@
           "panel_enabled": "Enable PanelPRO wall panel",
           "record_visitor_audio": "Include visitor audio in the Ring recording (including after manual Answer; shared with existing recording recipients)",
           "record_visitor_audio_full_clip": "Allow visitor audio for the entire actual Ring clip, up to 30 seconds (otherwise the 20-second legacy capture window)",
+          "record_visitor_audio_extended_clip": "Record the Ring through verified call end (up to 120 seconds of live recording; file limited to 130 seconds for whole-segment completion; visitor audio only when received; requires both audio options above; shared with existing recording recipients)",
           "panel_pair": "Show a one-time pairing code",
           "panel_revoke": "Revoke PanelPRO access",
           "miniapp_enabled": "Enable Telegram Mini App",
