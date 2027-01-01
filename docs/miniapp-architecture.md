@@ -859,3 +859,8 @@ surveillance retains its original admission policy.
 - The hardware, launcher, HomeAI Telegram notification and recording
   configurations are unchanged. Physical multi-view preview and Ring
   acceptance remain separate from loopback qualification.
+
+Frontend static URLs include a deterministic content revision of the packaged
+frontend tree in addition to the manifest version. This prevents a WebView
+from reusing the previous JS/CSS after candidate installations with the same
+manifest version. The HTML and state responses retain no-store semantics.

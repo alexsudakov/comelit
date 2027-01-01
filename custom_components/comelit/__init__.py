@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from hashlib import sha256
 import logging
 from pathlib import Path
 
@@ -71,6 +72,21 @@ _FRONTEND_URL = "/api/comelit/frontend"
 _FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 
 
+def _frontend_revision(root: Path) -> str:
+    """Version the static namespace by actual packaged bytes, not release label.
+
+    Candidate builds can contain different browser code with identical manifest
+    versions. A retained Telegram/PanelPRO WebView must never reuse the old
+    URLs after a verified install. Work off the event loop in async_setup.
+    """
+    digest = sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
 def _extended_ring_clip_enabled(entry: ConfigEntry) -> bool:
     return all(entry.options.get(key) is True for key in (
         CONF_RECORD_VISITOR_AUDIO,
@@ -108,7 +124,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register direct Comelit services and the bundled Lovelace card."""
 
     integration = await async_get_integration(hass, DOMAIN)
-    frontend_url = f"{_FRONTEND_URL}/{integration.version}"
+    revision = await hass.async_add_executor_job(_frontend_revision, _FRONTEND_DIR)
+    frontend_url = f"{_FRONTEND_URL}/{integration.version}-{revision}"
     await hass.http.async_register_static_paths(
         [
             StaticPathConfig(

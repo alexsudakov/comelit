@@ -3756,7 +3756,9 @@ def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
     integration_mod = _integration_mod()
     manifest = json.loads((PKG_ROOT / "manifest.json").read_text(encoding="utf-8"))
     version = manifest["version"] if use_manifest_version else "99.0.0b1"
-    frontend_url = f"/api/comelit/frontend/{version}"
+    revision = integration_mod._frontend_revision(PKG_ROOT / "frontend")
+    assert re.fullmatch(r"[0-9a-f]{16}", revision)
+    frontend_url = f"/api/comelit/frontend/{version}-{revision}"
 
     async def get_integration(home_assistant, domain):
         assert home_assistant is hass
@@ -3820,6 +3822,29 @@ def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
     assert 'data-host="panel"' in panel_response.text
     assert "telegram.org" not in panel_response.text
     assert "telegram.org" not in panel_response.headers["Content-Security-Policy"]
+
+
+def test_frontend_revision_changes_even_if_manifest_and_mtime_do_not(tmp_path):
+    integration_mod = _integration_mod()
+    root = tmp_path / "frontend"
+    root.mkdir()
+    card = root / "comelit-card.js"
+    card.write_text("export const enabled = false;")
+    nested = root / "miniapp"
+    nested.mkdir()
+    host = nested / "host.js"
+    host.write_text("export const active = true;")
+    flags = card.stat()
+    revision = integration_mod._frontend_revision(root)
+    assert integration_mod._frontend_revision(root) == revision
+    card.write_text("export const enabled = true ;")  # same byte length
+    import os
+    os.utime(card, ns=(flags.st_atime_ns, flags.st_mtime_ns))
+    assert integration_mod._frontend_revision(root) != revision
+    card.write_text("export const enabled = false;")
+    assert integration_mod._frontend_revision(root) == revision
+    host.write_text("export const active = false;")
+    assert integration_mod._frontend_revision(root) != revision
 
 
 
