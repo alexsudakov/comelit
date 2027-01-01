@@ -943,6 +943,10 @@ p470_check_preview_failure(const char *mode)
         loop = NULL;
         return;
     }
+    gboolean media_blocked = !strcmp(mode, "p470-media-blocked");
+    gboolean media_partial = !strcmp(mode, "p470-media-partial");
+    gboolean pending_at_timeout = media_blocked || media_partial ||
+        !strcmp(mode, "p470-blocked") || !strcmp(mode, "p470-partial");
     if (!strcmp(mode, "p470-blocked"))
         block_write = TRUE;
     if (!strcmp(mode, "p470-partial"))
@@ -956,13 +960,14 @@ p470_check_preview_failure(const char *mode)
             preview.sequence, NULL, 0);
         assert(preview.step_diag.rejected_count == 2 &&
             !strcmp(preview.step_diag.rejected, "OTHER_SCOPE"));
-    } else if (!strcmp(mode, "p470-caps") || !strcmp(mode, "p470-rtpc")) {
+    } else if (!strcmp(mode, "p470-caps") || !strcmp(mode, "p470-rtpc") ||
+               media_blocked || media_partial) {
         time_us += 250000;
         peer_ctp(0, 0, preview.sequence, NULL, 0);
         assert(preview.stage == PREVIEW_PEER_CAPS && preview.step_diag.valid_rx_seen);
         assert(preview.step_diag.last_valid_rx == time_us);
         assert(preview.step_diag.stage_at == time_us);
-        if (!strcmp(mode, "p470-rtpc")) {
+        if (!strcmp(mode, "p470-rtpc") || media_blocked || media_partial) {
             const guint8 capabilities[8] = {0, 3, 0x49, 0, 0x1b};
             peer_ctp(0x40, 0, 1, capabilities, sizeof(capabilities));
             peer_ctp(0, 1, 2, NULL, 0);
@@ -970,23 +975,34 @@ p470_check_preview_failure(const char *mode)
             tick();
             tick();
             assert(preview.stage == PREVIEW_RTPC_REPLY && preview.channel);
-            rtpc_response(2, preview.channel + 1u);
-            assert(preview.stage == PREVIEW_RTPC_REPLY &&
-                !strcmp(preview.step_diag.rejected, "RTPC_MISMATCH"));
+            if (media_blocked || media_partial) {
+                rtpc_response(2, preview.channel);
+                assert(preview.stage == PREVIEW_MEDIA_OPEN);
+                block_write = media_blocked;
+                partial_next_write = media_partial ? 3 : 0;
+                tick();
+                assert(preview.stage == PREVIEW_MEDIA_OPEN && !preview.media_sent);
+            } else {
+                rtpc_response(2, preview.channel + 1u);
+                assert(preview.stage == PREVIEW_RTPC_REPLY &&
+                    !strcmp(preview.step_diag.rejected, "RTPC_MISMATCH"));
+            }
         }
     }
     assert(preview.stage == PREVIEW_INVITE || preview.stage == PREVIEW_PEER_CAPS ||
-        preview.stage == PREVIEW_RTPC_REPLY);
-    if (!strcmp(mode, "p470-blocked") || !strcmp(mode, "p470-partial")) {
+        preview.stage == PREVIEW_RTPC_REPLY || preview.stage == PREVIEW_MEDIA_OPEN);
+    if (pending_at_timeout) {
         assert(p12_tx_pending && !strcmp(preview.step_diag.write_state, "QUEUED"));
-        assert(p12_tx_offset == (!strcmp(mode, "p470-partial") ? 3u : 0u));
+        assert(p12_tx_offset == (media_partial || !strcmp(mode, "p470-partial") ? 3u : 0u));
     } else {
         assert(!p12_tx_pending && !strcmp(preview.step_diag.write_state, "FLUSHED"));
     }
     guint before_timeout = sends;
     time_us = preview.deadline;
     tick();
-    assert(preview.stage == PREVIEW_UNCERTAIN && preview.recovery_preopen_timeout &&
+    assert(preview.stage == PREVIEW_UNCERTAIN &&
+        preview.recovery_preopen_timeout == !pending_at_timeout &&
+        preview.recovery_pending_at_timeout == pending_at_timeout &&
         !strcmp(preview.terminal_cause, "STEP_DEADLINE") && p128_reserved &&
         access(p128_marker, F_OK) == 0 && !preview.released && sends == before_timeout);
 
@@ -994,7 +1010,17 @@ p470_check_preview_failure(const char *mode)
     command("preview-recover 99\n");
     assert(!preview.recovery_requested && !p470_retirement_started);
     gboolean refuse = FALSE;
-    if (!strcmp(mode, "p470-blocked") || !strcmp(mode, "p470-partial")) {
+    if (media_blocked || media_partial) {
+        /* Reproduce the race: the late writable callback flushes the exact
+         * media OPEN, but UNCERTAIN prevents recording media_sent. */
+        block_write = FALSE;
+        pseudotcp_writable_cb(stream, NULL);
+        assert(!p12_tx_pending && p12_tx_kind == P12_TX_NONE && sends == before_timeout + 1);
+        expect_mediareq(0x14, preview.channel);
+        assert(!preview.media_sent && preview.stage == PREVIEW_UNCERTAIN &&
+            preview.recovery_pending_at_timeout && !preview.recovery_preopen_timeout);
+        refuse = TRUE;
+    } else if (pending_at_timeout) {
         refuse = TRUE; /* No flush/retirement of queued bytes. */
     } else if (!strcmp(mode, "p470-ring")) {
         incoming_ring(0x4300, 0);
@@ -1026,7 +1052,7 @@ p470_check_preview_failure(const char *mode)
         assert(!p470_retirement_started && graceful_closes == previous_close);
         /* Some refused busy states can have legitimate independent work in a
          * normal tick. The direct repeated decision cannot issue a write. */
-        if (!strcmp(mode, "p470-blocked") || !strcmp(mode, "p470-partial") ||
+        if (pending_at_timeout ||
             !strcmp(mode, "p470-door") || !strcmp(mode, "p470-rx") ||
             !strcmp(mode, "p470-marker"))
             assert(sends == before);
@@ -1075,6 +1101,7 @@ main(int argc, char **argv)
          strcmp(argv[1], "preview-door") == 0 ||
          strcmp(argv[1], "p470-no-response") == 0 || strcmp(argv[1], "p470-mismatch") == 0 ||
          strcmp(argv[1], "p470-blocked") == 0 || strcmp(argv[1], "p470-partial") == 0 ||
+         strcmp(argv[1], "p470-media-blocked") == 0 || strcmp(argv[1], "p470-media-partial") == 0 ||
          strcmp(argv[1], "p470-caps") == 0 || strcmp(argv[1], "p470-rtpc") == 0 ||
          strcmp(argv[1], "p470-ring") == 0 || strcmp(argv[1], "p470-door") == 0 ||
          strcmp(argv[1], "p470-rx") == 0 || strcmp(argv[1], "p470-marker") == 0 ||

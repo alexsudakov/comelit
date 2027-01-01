@@ -509,7 +509,7 @@ static struct {
         guint accepted_count, rejected_count;
     } step_diag;
     /* This latch is set only by the actual pre-open deadline branch. */
-    gboolean recovery_preopen_timeout, recovery_requested;
+    gboolean recovery_preopen_timeout, recovery_pending_at_timeout, recovery_requested;
 } preview;
 
 static gboolean preview_door_waiting;
@@ -2160,9 +2160,15 @@ preview_drive(void)
              * Recovery eligibility is a separate state-machine fact, not a
              * telemetry value: no previous cause, no OPEN, no stop intent. */
             p470_report_step_deadline(now);
-            preview.recovery_preopen_timeout = p470_preview_preopen(preview.stage) &&
+            gboolean preopen = p470_preview_preopen(preview.stage) &&
                 !preview.terminal_cause && !preview.stop_requested &&
                 !preview.media_sent && !preview.opened && !p128_preview_first_rtp;
+            /* Late writable callbacks can drain this frame after UNCERTAIN,
+             * where preview_tx_completed no longer records MEDIA_OPEN.
+             * The deadline's pending-write evidence must never disappear. */
+            preview.recovery_pending_at_timeout = preopen &&
+                (p12_tx_pending || p12_tx_kind != P12_TX_NONE);
+            preview.recovery_preopen_timeout = preopen && !preview.recovery_pending_at_timeout;
             preview_uncertain("STEP_DEADLINE");
             return;
         }
@@ -3157,11 +3163,15 @@ p470_preview_recover(guint64 generation)
     if (preview.recovery_requested)
         return; /* one decision per exact owner */
     preview.recovery_requested = TRUE;
-    if (preview.stage != PREVIEW_UNCERTAIN || !preview.recovery_preopen_timeout ||
-        !preview.terminal_cause || strcmp(preview.terminal_cause, "STEP_DEADLINE") ||
+    if (preview.stage != PREVIEW_UNCERTAIN || !preview.terminal_cause || strcmp(preview.terminal_cause, "STEP_DEADLINE") ||
         preview.media_sent || preview.opened || p128_preview_first_rtp ||
         preview.stop_requested || preview.released || !preview.connection) {
         p470_recovery_report(generation, "REFUSED_SCOPE");
+        return;
+    }
+    if (!preview.recovery_preopen_timeout) {
+        p470_recovery_report(generation, preview.recovery_pending_at_timeout ?
+            "REFUSED_PENDING" : "REFUSED_SCOPE");
         return;
     }
     struct stat marker;
