@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 import logging
+from typing import TYPE_CHECKING
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -14,7 +15,10 @@ from .ring_shadow import (
     RingShadowHook,
     SHADOW_OWNER_LISTENER,
 )
-from .runtime import ComelitRingRuntime, NativeMediaReservation
+from .runtime import ComelitRingRuntime
+
+if TYPE_CHECKING:
+    from .runtime import NativeMediaReservation
 
 _LOGGER = logging.getLogger(__name__)
 
