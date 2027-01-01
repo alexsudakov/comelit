@@ -11,6 +11,8 @@ The integration is intended to be installed and updated through HACS as a custom
 Repository: `alexsudakov/comelit`  
 Category: Integration
 
+Release **1.10.0** is the current stable release: responsive Telegram and paired wall-panel Mini Apps, independent audio/video controls, shared entrance preview and Ring fanout, consolidated media lifetime handling, and optional extended visitor-audio recording. See [release notes and known limitations](docs/releases/1.10.0.md). The previous stable rollback target is **1.9.1**.
+
 Release **1.9.1** adds incoming-call Answer, full-duplex audio with explicit microphone control, and confirmed call completion from the Telegram Mini App. See [release notes](docs/releases/1.9.1.md) for changes and validation limits.
 
 Prerelease **1.10.0b21** separates audio and call controls from recoverable failures of entrance video in the compact Mini App. Once the same native media lease is admitted, Answer and audio need not wait for a decoded frame. Explicit video retry preserves the audio/control lease. [Release notes](docs/releases/1.10.0b21.md).
@@ -36,7 +38,7 @@ until reload. An older Lovelace card can still open Entrance over HLS through
 the public Home Assistant camera stream during that window.
 
 Comelit registers the Lovelace module automatically at
-`/api/comelit/frontend/<manifest-version>/comelit-card.js`. For 1.10.0b3 this is `/api/comelit/frontend/1.10.0b3/comelit-card.js`. Remove any
+`/api/comelit/frontend/<manifest-version>-<content-revision>/comelit-card.js`. The canonical manifest-version alias is retained for compatible paired panel clients; do not register either path manually. Remove any
 manually configured Comelit card resource, including unversioned paths and
 previously versioned URLs, from Lovelace Resources or YAML resources before
 reloading clients.
@@ -76,8 +78,7 @@ The intercom tab now supports an explicit entrance live view and semantic Entran
 The shared card uses WebCodecs/WSS for Entrance in Home Assistant and the
 Mini App. The native HA Card requires an explicit click to open ordinary
 Entrance video. In the compact Mini App a fresh authenticated user opening
-can admit one preview; automatic Ring can join only its existing attached
-media. If WebCodecs is unavailable
+can join the shared ordinary preview (or start it if idle); automatic Ring can join only its existing attached media. Up to three authorized general viewers plus one paired panel can share the same source, subject to transport availability. If WebCodecs is unavailable
 or fails, the card closes the viewer. For Entrance, no video is preferable to
 delayed HLS playback. This policy applies to the shared card. Surveillance,
 recording, snapshots and public Home Assistant camera APIs retain their own paths.
