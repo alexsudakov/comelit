@@ -97,5 +97,12 @@ if [[ $# == 1 ]]; then
             mkdir ../preview-door
             cd ../preview-door
             /build/p128-harness preview-door
+            cd ..
+            for mode in p470-no-response p470-mismatch p470-blocked p470-partial \
+                p470-caps p470-rtpc p470-ring p470-door p470-rx p470-marker \
+                p470-audio p470-postopen p470-media-blocked p470-media-partial; do
+                mkdir "$mode"
+                (cd "$mode"; /build/p128-harness "$mode")
+            done
         '
 fi

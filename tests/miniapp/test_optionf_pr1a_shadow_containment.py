@@ -72,6 +72,9 @@ class _FakeSupervisor:
     async def async_recover_attached_media_stop_failure(self) -> None:
         return None
 
+    def request_preview_recovery(self, owner) -> bool:
+        raise AssertionError("shadow containment must not request preview recovery")
+
 
 class _FakeMediaTransport:
     def __init__(self, *args, **kwargs) -> None:

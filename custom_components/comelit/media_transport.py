@@ -138,11 +138,13 @@ class ComelitEntranceMediaTransport:
         oauth: object,
         runtime: ComelitRingRuntime,
         preview_dispatch_ready: Callable[[], bool] | None = None,
+        preview_recovery_request: Callable[[NativeMediaReservation], bool] | None = None,
     ) -> None:
         if runtime is None:
             raise TypeError("production preview requires a persistent runtime")
         self._runtime = runtime
         self._preview_dispatch_ready = preview_dispatch_ready
+        self._preview_recovery_request = preview_recovery_request
         self._preview_owner: NativeMediaReservation | None = None
         self._preview_sdp_write: asyncio.Future[None] | None = None
         self._preview_sdp_cleanup: asyncio.Future[None] | None = None
@@ -561,6 +563,26 @@ class ComelitEntranceMediaTransport:
                 and self._runtime is not None
                 and self._runtime.preview_local_recovery_confirmed(owner))
 
+
+    def request_failed_preview_recovery(self) -> bool:
+        """Called only after failed-start cleanup, not explicit stop/unload."""
+        owner = self._preview_owner
+        recovery = getattr(self, "_preview_recovery_request", None)
+        if (owner is None or recovery is None or not self._preview_cleanup_confirmed
+                or self.active or not owner.finished.is_set() or owner.released):
+            return False
+        return recovery(owner)
+
+    @property
+    def preview_recovery_shutdown_confirmed(self) -> bool:
+        """Only a completed #470 local recovery can retire the old preview on unload.
+
+        Do not claim a remote release or bypass attached-owner shutdown. The
+        exact old process is dead and the replacement independently proved P135.
+        """
+        owner = self._preview_owner
+        return bool(owner is not None and getattr(owner, "preview_recovery_result", None) == "ACCEPTED"
+                    and self.preview_local_recovery_confirmed)
 
     async def _async_stop_preview(self) -> None:
         assert self._runtime is not None
