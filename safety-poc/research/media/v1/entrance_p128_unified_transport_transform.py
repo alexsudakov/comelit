@@ -799,6 +799,28 @@ static guint64 v4_door_requested_preview_generation;""")
     }""" + source[end:]
     source = replace(source, "    p116_emit_native_exit_summary(failed);",
         "    preview_process_exit();\n    p116_emit_native_exit_summary(failed);")
+
+    # P470 cooperative local retirement has a stricter no-wire boundary
+    # than the existing graceful close. Already-dispatched GLib callbacks
+    # must not pump the old socket after the native event-loop decision.
+    source = replace(source,
+        "static gboolean pseudotcp_graceful_stop_started = FALSE;",
+        "static gboolean pseudotcp_graceful_stop_started = FALSE;\n"
+        "static gboolean p470_retirement_started = FALSE;")
+    for callback, result in (
+        ("recv_cb", "return;"),
+        ("pseudotcp_opened_cb", "return;"),
+        ("pseudotcp_readable_cb", "return;"),
+        ("pseudotcp_writable_cb", "return;"),
+        ("pseudotcp_closed_cb", "return;"),
+        ("pseudotcp_write_packet_cb", "return WR_FAIL;"),
+        ("pseudotcp_clock_cb", "return G_SOURCE_REMOVE;"),
+        ("p12_flush_tx", "return FALSE;"),
+    ):
+        # Select the actual function definition, never its forward declaration.
+        start = source.index("\n" + callback + "(void)\n{\n") if callback == "p12_flush_tx" else source.index("\n" + callback + "(")
+        brace = source.index("{\n", start) + len("{\n")
+        source = source[:brace] + "    if (p470_retirement_started)\n        " + result + "\n" + source[brace:]
     return source
 
 

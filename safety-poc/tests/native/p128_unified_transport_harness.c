@@ -923,13 +923,162 @@ p136_check_rotation(void)
     printf("P136_NATIVE_ROTATION=PASS\n");
 }
 
+/* Failure triage and recovery use the actual native command parser,
+ * receive state machine, fake monotonic clock and single writer. Each mode
+ * runs in its own empty directory/process. No listener bootstrap or network. */
+static void
+p470_check_preview_failure(const char *mode)
+{
+    loop = g_main_loop_new(NULL, FALSE);
+    assert(loop);
+    if (!strcmp(mode, "p470-postopen")) {
+        open_preview("open 1\n");
+        guint before = sends;
+        command("preview-recover 1\n");
+        assert(preview.stage == PREVIEW_ACTIVE && preview.media_sent &&
+            !p470_retirement_started && sends == before && p128_reserved);
+        assert(p128_control_open && !pseudotcp_graceful_stop_started);
+        printf("P470_NATIVE_CASE=%s PASS\n", mode);
+        g_main_loop_unref(loop);
+        loop = NULL;
+        return;
+    }
+    if (!strcmp(mode, "p470-blocked"))
+        block_write = TRUE;
+    if (!strcmp(mode, "p470-partial"))
+        partial_next_write = 3;
+    command("open 1\n");
+    assert(preview.stage == PREVIEW_INVITE && p128_reserved &&
+        !preview.media_sent && !preview.opened);
+    if (!strcmp(mode, "p470-mismatch")) {
+        peer_ctp(0, 0, (guint8)(preview.sequence + 1u), NULL, 0);
+        peer_message((preview.connection ^ 0x8000u) + 1u, 0, 0,
+            preview.sequence, NULL, 0);
+        assert(preview.step_diag.rejected_count == 2 &&
+            !strcmp(preview.step_diag.rejected, "OTHER_SCOPE"));
+    } else if (!strcmp(mode, "p470-caps") || !strcmp(mode, "p470-rtpc")) {
+        time_us += 250000;
+        peer_ctp(0, 0, preview.sequence, NULL, 0);
+        assert(preview.stage == PREVIEW_PEER_CAPS && preview.step_diag.valid_rx_seen);
+        assert(preview.step_diag.last_valid_rx == time_us);
+        assert(preview.step_diag.stage_at == time_us);
+        if (!strcmp(mode, "p470-rtpc")) {
+            const guint8 capabilities[8] = {0, 3, 0x49, 0, 0x1b};
+            peer_ctp(0x40, 0, 1, capabilities, sizeof(capabilities));
+            peer_ctp(0, 1, 2, NULL, 0);
+            assert(preview.local_caps_acked);
+            tick();
+            tick();
+            assert(preview.stage == PREVIEW_RTPC_REPLY && preview.channel);
+            rtpc_response(2, preview.channel + 1u);
+            assert(preview.stage == PREVIEW_RTPC_REPLY &&
+                !strcmp(preview.step_diag.rejected, "RTPC_MISMATCH"));
+        }
+    }
+    assert(preview.stage == PREVIEW_INVITE || preview.stage == PREVIEW_PEER_CAPS ||
+        preview.stage == PREVIEW_RTPC_REPLY);
+    if (!strcmp(mode, "p470-blocked") || !strcmp(mode, "p470-partial")) {
+        assert(p12_tx_pending && !strcmp(preview.step_diag.write_state, "QUEUED"));
+        assert(p12_tx_offset == (!strcmp(mode, "p470-partial") ? 3u : 0u));
+    } else {
+        assert(!p12_tx_pending && !strcmp(preview.step_diag.write_state, "FLUSHED"));
+    }
+    guint before_timeout = sends;
+    time_us = preview.deadline;
+    tick();
+    assert(preview.stage == PREVIEW_UNCERTAIN && preview.recovery_preopen_timeout &&
+        !strcmp(preview.terminal_cause, "STEP_DEADLINE") && p128_reserved &&
+        access(p128_marker, F_OK) == 0 && !preview.released && sends == before_timeout);
+
+    /* Stale scope must not consume the real owner's single decision. */
+    command("preview-recover 99\n");
+    assert(!preview.recovery_requested && !p470_retirement_started);
+    gboolean refuse = FALSE;
+    if (!strcmp(mode, "p470-blocked") || !strcmp(mode, "p470-partial")) {
+        refuse = TRUE; /* No flush/retirement of queued bytes. */
+    } else if (!strcmp(mode, "p470-ring")) {
+        incoming_ring(0x4300, 0);
+        assert(r35_call_ready(&g_r35_session) || g_r35_session.call_generation ||
+            g_r54_tx_state != R54_TX_STATE_IDLE || p128_call_ambiguous);
+        refuse = TRUE;
+    } else if (!strcmp(mode, "p470-door")) {
+        assert(g_file_set_contents(V4_DOOR_TARGET_FILE, "entrance", 8, NULL));
+        v4_door_signal_pending = TRUE;
+        refuse = TRUE;
+    } else if (!strcmp(mode, "p470-rx")) {
+        post_ack_capture_len = 4; /* partial inbound frame, no proof it is idle */
+        refuse = TRUE;
+    } else if (!strcmp(mode, "p470-marker")) {
+        assert(unlink(p128_marker) == 0);
+        refuse = TRUE;
+    } else if (!strcmp(mode, "p470-audio")) {
+        p139_rx.closing_channel = 3;
+        refuse = TRUE;
+    }
+    guint before = sends, previous_close = graceful_closes, previous_drain = drain_reads;
+    if (refuse) {
+        command("preview-recover 1\n");
+        assert(preview.recovery_requested && !p470_retirement_started &&
+            !pseudotcp_graceful_stop_started && p128_control_open &&
+            preview.stage == PREVIEW_UNCERTAIN && p128_reserved);
+        /* A refusal is final for this owner: do not schedule delayed retirement. */
+        p470_preview_recover(1);
+        assert(!p470_retirement_started && graceful_closes == previous_close);
+        /* Some refused busy states can have legitimate independent work in a
+         * normal tick. The direct repeated decision cannot issue a write. */
+        if (!strcmp(mode, "p470-blocked") || !strcmp(mode, "p470-partial") ||
+            !strcmp(mode, "p470-door") || !strcmp(mode, "p470-rx") ||
+            !strcmp(mode, "p470-marker"))
+            assert(sends == before);
+        if (!strcmp(mode, "p470-door")) {
+            assert(access(V4_DOOR_TARGET_FILE, F_OK) == 0 && v4_door_signal_pending);
+            assert(unlink(V4_DOOR_TARGET_FILE) == 0);
+        }
+    } else {
+        struct stat marker;
+        assert(lstat(p128_marker, &marker) == 0 &&
+            p135_same_marker(&p135_owned_marker, &marker));
+        command("preview-recover 1\nopen 2\n");
+        assert(preview.recovery_requested && p470_retirement_started &&
+            pseudotcp_graceful_stop_started && !p128_control_open && !failed &&
+            g_p116_native_exit_intentional_stop && preview_last_generation == 1);
+        assert(preview.stage == PREVIEW_UNCERTAIN && !preview.released && p128_reserved &&
+            !preview.media_sent && lstat(p128_marker, &marker) == 0 &&
+            p135_same_marker(&p135_owned_marker, &marker));
+        /* Ready callbacks from the same GLib iteration cannot race the gate.
+         * Clock/readable/write callbacks must not pump the old socket. */
+        guint notify_before = notified;
+        guint8 packet[4] = {0};
+        recv_cb(NULL, stream_id, 1, sizeof(packet), (gchar *)packet, NULL);
+        pseudotcp_readable_cb(stream, NULL);
+        pseudotcp_writable_cb(stream, NULL);
+        assert(pseudotcp_clock_cb(NULL) == G_SOURCE_REMOVE);
+        assert(pseudotcp_write_packet_cb(stream, (gchar *)packet, sizeof(packet), NULL) == WR_FAIL);
+        v4_door_signal_pending = TRUE;
+        assert(v4_door_tick_cb(NULL) == G_SOURCE_REMOVE);
+        p128_command("open 2");
+        p128_tick();
+        assert(preview_last_generation == 1 && sends == before && notified == notify_before &&
+            graceful_closes == previous_close && drain_reads == previous_drain && !failed);
+    }
+    printf("P470_NATIVE_CASE=%s PASS\n", mode);
+    g_main_loop_unref(loop);
+    loop = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 &&
         (strcmp(argv[1], "attached") == 0 || strcmp(argv[1], "reconnect") == 0 ||
          strcmp(argv[1], "normal-close") == 0 || strcmp(argv[1], "rotation") == 0 ||
-         strcmp(argv[1], "preview-door") == 0)));
+         strcmp(argv[1], "preview-door") == 0 ||
+         strcmp(argv[1], "p470-no-response") == 0 || strcmp(argv[1], "p470-mismatch") == 0 ||
+         strcmp(argv[1], "p470-blocked") == 0 || strcmp(argv[1], "p470-partial") == 0 ||
+         strcmp(argv[1], "p470-caps") == 0 || strcmp(argv[1], "p470-rtpc") == 0 ||
+         strcmp(argv[1], "p470-ring") == 0 || strcmp(argv[1], "p470-door") == 0 ||
+         strcmp(argv[1], "p470-rx") == 0 || strcmp(argv[1], "p470-marker") == 0 ||
+         strcmp(argv[1], "p470-audio") == 0 || strcmp(argv[1], "p470-postopen") == 0)));
     int pipe_ends[2];
     assert(pipe(pipe_ends) == 0);
     if (pipe_ends[0] != STDIN_FILENO) {
@@ -965,6 +1114,11 @@ main(int argc, char **argv)
     v4_listener_ready = TRUE;
     v4_ctpp_channel_id = 77;
     p12_stage = P12_STAGE_V4_LISTEN_RING;
+
+    if (argc == 2 && g_str_has_prefix(argv[1], "p470-")) {
+        p470_check_preview_failure(argv[1]);
+        return 0;
+    }
 
     if (argc == 2 && strcmp(argv[1], "preview-door") == 0) {
         check_preview_door();
