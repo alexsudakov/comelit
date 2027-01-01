@@ -100,6 +100,7 @@ class _SessionLease:
     generation: int
     attached_principal: tuple[str, int | str | None] | None = None
     attached_slot: int = 0
+    preview: bool = False
     released: bool = False
     closing: bool = False
     deferred_release: bool = False
@@ -147,6 +148,7 @@ class WebCodecsSessionRegistry:
         on_wait: Any | None = None,
         attached_principal: tuple[str, int | str | None] | None = None,
         attached_slots: tuple[int, ...] | None = None,
+        preview: bool = False,
     ) -> _SessionLease:
         if attached_principal is not None and not (
             attached_principal == ("panel", None)
@@ -159,12 +161,14 @@ class WebCodecsSessionRegistry:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, wait_timeout)
         notified = False
+        timeout_code = "session_cleanup_timeout"
         key = (entity_id, attached_principal)
         while True:
             async with self._lock:
-                # Ordinary preview and HA camera routes remain exclusive. Only
-                # authenticated Ring viewers can occupy distinct fanout sinks.
-                # A second tab for the same Telegram user/panel still waits/refuses.
+                # Only authenticated intercom viewers share the fanout.
+                # Preview and Ring are distinct native generations. An old
+                # mode must retire before the new mode can reuse its slots.
+                # Ordinary surveillance remains exclusive per entity.
                 peers = [
                     value for (entity, _principal), value in self._entities.items()
                     if entity == entity_id
@@ -172,6 +176,7 @@ class WebCodecsSessionRegistry:
                 conflicts = [
                     value for value in peers
                     if attached_principal is None or value.attached_principal is None
+                    or value.preview != preview
                     or value.attached_principal == attached_principal
                 ]
                 if not conflicts:
@@ -194,7 +199,7 @@ class WebCodecsSessionRegistry:
                             raise WebCodecsSourceError("session_limit")
                         self._generation += 1
                         lease = _SessionLease(
-                            self, entity_id, self._generation, attached_principal, slot,
+                            self, entity_id, self._generation, attached_principal, slot, preview,
                         )
                         self._entities[key] = lease
                         return lease
@@ -203,28 +208,38 @@ class WebCodecsSessionRegistry:
                 # retire. At capacity, one closing slot suffices for another user.
                 same_or_exclusive = any(
                     attached_principal is None or value.attached_principal is None
+                    or value.preview != preview
                     or value.attached_principal == attached_principal for value in conflicts
                 )
-                if not closing or (same_or_exclusive and len(closing) != len(conflicts)):
+                # A validated attached Ring already displaced the native
+                # preview. Old reader handlers may not have marked closing
+                # yet. Wait for actual retirement, never steal their slots.
+                transition = (not preview and attached_principal is not None
+                              and all(value.preview and value.attached_principal is not None
+                                      for value in conflicts))
+                if transition:
+                    closing = conflicts
+                    timeout_code = "attached_webcodecs_bootstrap_not_ready"
+                elif not closing or (same_or_exclusive and len(closing) != len(conflicts)):
                     raise WebCodecsSourceError("session_limit")
                 released_event = closing[0].released_event
 
             if not notified and callable(on_wait):
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    raise WebCodecsSourceError("session_cleanup_timeout")
+                    raise WebCodecsSourceError(timeout_code)
                 try:
                     await asyncio.wait_for(on_wait(), timeout=remaining)
                 except TimeoutError as exc:
-                    raise WebCodecsSourceError("session_cleanup_timeout") from exc
+                    raise WebCodecsSourceError(timeout_code) from exc
                 notified = True
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise WebCodecsSourceError("session_cleanup_timeout")
+                raise WebCodecsSourceError(timeout_code)
             try:
                 await asyncio.wait_for(released_event.wait(), timeout=remaining)
             except TimeoutError as exc:
-                raise WebCodecsSourceError("session_cleanup_timeout") from exc
+                raise WebCodecsSourceError(timeout_code) from exc
 
     async def mark_closing(self, lease: _SessionLease) -> None:
         async with self._lock:

@@ -15,7 +15,7 @@ ATTACHED = REPO / "custom_components" / "comelit" / "attached_media.py"
 def _load_attached_module() -> types.ModuleType:
     package_name = "_p116_attached_failure_test"
     package = types.ModuleType(package_name)
-    package.__path__ = []
+    package.__path__ = [str(ATTACHED.parent)]
     sys.modules[package_name] = package
 
     h264 = types.ModuleType(f"{package_name}.h264_recovery")

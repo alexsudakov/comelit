@@ -466,8 +466,8 @@ class MiniAppEntranceParkView(_MiniAppView):
 
         try:
             kwargs = {"event_id": event_id} if event_id is not None else {}
-            if session.panel_verifier is not None or event_id is not None:
-                kwargs["authorize"] = authorize_viewer_park
+            # Every Mini App viewer must park only its own live session.
+            kwargs["authorize"] = authorize_viewer_park
             result = await self.controller.async_park_webcodecs_entrance(**kwargs)
         except MiniAppOperationError as exc:
             return _json_response(

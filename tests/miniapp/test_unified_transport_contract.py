@@ -343,7 +343,12 @@ def test_preview_sdp_contains_only_local_receive_ports_and_codecs(monkeypatch):
     monkeypatch.setattr(media.Path, "mkdir", lambda *_a, **_kw: None)
     monkeypatch.setattr(media, "_atomic_write", lambda path, data: packets.append(data))
     media._write_preview_sdp()
-    assert len(packets) == 1
+    assert len(packets) == 5
+    for port, packet in zip((18699, 18799, 18899, 18999), packets[1:]):
+        viewer_sdp = packet.decode("ascii")
+        assert f"m=video {port} RTP/AVP 99\r\n" in viewer_sdp
+        assert "m=audio" not in viewer_sdp
+        assert viewer_sdp.count("c=IN IP4 127.0.0.1") == 1
     sdp = packets[0].decode("ascii")
     assert sdp.count("c=IN IP4 127.0.0.1") == 1
     assert "m=video 18299 RTP/AVP 99\r\n" in sdp

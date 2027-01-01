@@ -370,7 +370,8 @@
 
     get wallRejoinSafe() {
       return Boolean(this._compactControls && this.eventId &&
-        (this._callPhase === null || this._callPhase === undefined || this._callPhase === "ringing") &&
+        (this._callPhase === null || this._callPhase === undefined || this._callPhase === "ringing" ||
+          (["answering", "in_call"].includes(this._callPhase) && this._callControl === false)) &&
         !this._answerAttempted && !this._hangupAttempted && !this._appExitPromise);
     }
 
@@ -1785,7 +1786,7 @@
       let socket;
       try {
         let path = `/api/comelit/miniapp/camera/${encodeURIComponent(entityId)}/webcodecs`;
-        if (this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel && this.eventId &&
+        if (this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel &&
             this._selectedCamera()?.kind === "intercom_entrance") {
           path += "?decoder_seed=idr-v1";
         }
@@ -1851,8 +1852,8 @@
 
     _readDecoderSeed(message) {
       if (!Object.prototype.hasOwnProperty.call(message, "decoder_seed")) return null;
-      if (!(this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel && this.eventId &&
-          this._selectedCamera()?.kind === "intercom_entrance" && this._stats.attachedWebCodecs) ||
+      if (!(this._embedded && this._hass?.comelitMiniApp && this._hass?.comelitPanel &&
+          this._selectedCamera()?.kind === "intercom_entrance" && (this._stats.attachedWebCodecs || this._stats.viewerFanout)) ||
           typeof message.decoder_seed !== "string" ||
           message.decoder_seed.length > Math.ceil(MAX_DECODER_SEED_BYTES / 3) * 4)
         throw new Error("invalid_decoder_seed");
@@ -1980,6 +1981,7 @@
         this._stats.comelitEntranceOpen = message.comelit_entrance_open === true;
         this._stats.comelitMediaStarted = message.comelit_media_started === true;
         this._stats.attachedWebCodecs = message.attached_webcodecs === true;
+        this._stats.viewerFanout = message.viewer_fanout === true;
         const config = {
           codec: this._stats.codec,
           optimizeForLatency: true,

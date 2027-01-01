@@ -1955,6 +1955,26 @@ class _FakeWebCodecsMediaTransport:
         self.local_sdp_ready = False
         self.local_sdp_path = Path("/run/comelit-media/local-rtp.sdp")
 
+    @property
+    def preview_joinable(self):
+        return self.active and self.local_sdp_ready
+
+    def miniapp_slot_sdp_path(self, slot):
+        return self.local_sdp_path.with_name(f"miniapp-{slot}.sdp")
+
+    def miniapp_slot_sdp_ready(self, slot):
+        return self.preview_joinable and 0 <= slot < 4
+
+    async def async_activate_miniapp_output(self, *, owner, still_current, slot=0):
+        if not still_current():
+            raise RuntimeError("not_current")
+
+    async def async_deactivate_miniapp_output(self, *, owner, slot=0):
+        pass
+
+    def miniapp_decoder_seed(self, *, owner):
+        return None
+
 
 class _FakeWebCodecsMediaManager:
     def __init__(self, transport):
@@ -1973,7 +1993,9 @@ class _FakeWebCodecsMediaManager:
             "leases": dict(self.leases),
         }
 
-    async def async_acquire(self, *, panel, reason):
+    async def async_acquire(self, *, panel, reason, expected_owner=None):
+        if expected_owner is not None:
+            assert self.transport.preview_owner is expected_owner
         self.acquire_calls.append((panel, reason))
         if self.phase != "active":
             self.start_count += 1
@@ -2071,7 +2093,7 @@ def test_webcodecs_entrance_live_path_uses_manager_local_sdp_and_releases(monkey
     assert hello["comelit_entrance_open"] is True
     assert hello["comelit_media_started"] is True
     assert texts[-1] == {"type": "eos", "reason": "source_eof"}
-    assert opened_sources == [str(transport.local_sdp_path)]
+    assert opened_sources == [str(transport.miniapp_slot_sdp_path(0))]
     assert manager.acquire_calls == [("entrance", "miniapp_webcodecs")]
     assert manager.release_calls == ["miniapp_webcodecs"]
     assert manager.phase == "inactive"
@@ -4974,7 +4996,9 @@ class _EndlessUnitSource:
         await asyncio.sleep(0)
         self.units += 1
         return webcodecs_mod.H264AccessUnit(
-            payload=b"\x00\x00\x00\x01\x65\x88" + bytes([self.units % 251]),
+            payload=(b"\x00\x00\x00\x01\x67\x64\x00\x29"
+                     b"\x00\x00\x00\x01\x68\xee\x3c"
+                     b"\x00\x00\x00\x01\x65\x88" + bytes([self.units % 251])),
             keyframe=False,
             media_pts_us=self.units * 33333,
             codec="avc1.640029",
@@ -5368,7 +5392,7 @@ class _RealManagerListener:
         self.media_paused = False
 
 
-class _RealManagerTransport:
+class _RealManagerTransport(_FakeWebCodecsMediaTransport):
     def __init__(self, events: list[str]):
         self.events = events
         self.active = False
@@ -5844,6 +5868,15 @@ def test_p136_b01_real_preview_recovery_and_explicit_reopen(monkeypatch, tmp_pat
             transport._video_recovery_shim = Shim()
         monkeypatch.setattr(transport, "_async_start_video_recovery_shim", shim_start)
         monkeypatch.setattr(type(transport), "local_sdp_ready", property(lambda self: self.active))
+        monkeypatch.setattr(type(transport), "miniapp_slot_sdp_ready",
+                            lambda self, slot: self.preview_joinable and 0 <= slot < 4)
+        async def local_activation(*, owner, still_current, slot=0):
+            if not still_current():
+                raise RuntimeError("not_current")
+        async def local_deactivation(*, owner, slot=0):
+            pass
+        monkeypatch.setattr(transport, "async_activate_miniapp_output", local_activation)
+        monkeypatch.setattr(transport, "async_deactivate_miniapp_output", local_deactivation)
         class ListenerAdapter:
             media_paused = False
             @property
@@ -6263,6 +6296,15 @@ def test_p136_b02_actual_supervisor_reconnect_call_sensor_and_explicit_reopen(mo
             transport._video_recovery_shim = Shim()
         monkeypatch.setattr(transport, "_async_start_video_recovery_shim", shim_start)
         monkeypatch.setattr(type(transport), "local_sdp_ready", property(lambda self: self.active))
+        monkeypatch.setattr(type(transport), "miniapp_slot_sdp_ready",
+                            lambda self, slot: self.preview_joinable and 0 <= slot < 4)
+        async def local_activation(*, owner, still_current, slot=0):
+            if not still_current():
+                raise RuntimeError("not_current")
+        async def local_deactivation(*, owner, slot=0):
+            pass
+        monkeypatch.setattr(transport, "async_activate_miniapp_output", local_activation)
+        monkeypatch.setattr(transport, "async_deactivate_miniapp_output", local_deactivation)
         manager = manager_mod.ComelitMediaSessionManager(
             supervisor, transport, requires_listener_pause=False,
         )

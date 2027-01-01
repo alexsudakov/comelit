@@ -372,6 +372,10 @@ class ComelitEntranceCamera(Camera):
         attrs = {
             "media_active": status["active"],
             "media_phase": status["phase"],
+            "media_preview_joinable": bool(
+                status["phase"] == "active" and status["active"]
+                and getattr(self._transport, "preview_joinable", False)
+            ),
             "media_recovery_admitted": getattr(
                 self._manager, "call_recovery_admission_confirmed", False
             ) is True,

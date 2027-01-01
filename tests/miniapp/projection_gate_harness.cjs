@@ -399,7 +399,9 @@ async function checkEntranceLifecycle() {
   await tick();
   closed(socket);
   await card._setActiveTab("intercom");
-  const active = {state: "idle", attributes: {media_phase: "active", media_active: true}};
+  const active = {state: "idle", attributes: {
+    media_phase: "active", media_active: true, media_preview_joinable: true,
+  }};
   refresh(idle, active);
   assert.equal(readGate(card).disabled, false);
   socket = await open();
@@ -414,6 +416,9 @@ async function checkEntranceLifecycle() {
   await card._setActiveTab("intercom");
   card._entranceParkUntil = Date.now() - 1;
   refresh(idle, active);
+  // A local timer is not authority: another viewer may still own the preview.
+  assert.equal(readGate(card).disabled, false);
+  refresh(idle, {state: "idle", attributes: {...active.attributes, media_preview_joinable: false}});
   assert.equal(readGate(card).disabled, true);
   refresh(idle);
   socket = await open();

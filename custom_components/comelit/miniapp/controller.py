@@ -79,7 +79,7 @@ SAFE_STATE_ATTRIBUTES = frozenset(
 # opened at all.  Scope is the entrance camera's registry identity
 # (platform == comelit AND unique_id): no other camera gains them.
 ENTRANCE_MEDIA_STATE_ATTRIBUTES = frozenset({
-    "media_phase", "media_active", "media_recovery_admitted",
+    "media_phase", "media_active", "media_recovery_admitted", "media_preview_joinable",
 })
 DOOR_UNIQUE_IDS = {
     DOOR_ENTRANCE: MAIN_ENTRANCE_UNIQUE_ID,
@@ -652,7 +652,7 @@ class ComelitMiniAppController:
                     or getattr(manager, "phase", None) != "active"
                     or not getattr(manager, "active", False)
                     or not getattr(transport, "active", False)
-                    or not getattr(transport, "local_sdp_ready", False)
+                    or not getattr(transport, "preview_joinable", False)
                 ):
                     raise MiniAppOperationError("intercom_media_unavailable")
                 owner = getattr(transport, "preview_owner", None)
@@ -663,11 +663,8 @@ class ComelitMiniAppController:
                 and self._webcodecs_entrance_park_manager is manager
                 and self._webcodecs_entrance_park_owner is owner
             ):
-                if event_id is not None:
-                    # Repeated park requests for the same attached owner
-                    # preserve the already running warm lease deadline.
-                    return {"parked": True, "timeout_seconds": int(_WEBCODECS_ENTRANCE_PARK_SECONDS)}
-                await self._cancel_webcodecs_entrance_park_timer_locked()
+                # A second observer cannot extend a shared upstream's park.
+                return {"parked": True, "timeout_seconds": int(_WEBCODECS_ENTRANCE_PARK_SECONDS)}
             else:
                 if self._webcodecs_entrance_park_held:
                     stale_manager = self._webcodecs_entrance_park_manager
@@ -709,11 +706,14 @@ class ComelitMiniAppController:
     async def acquire_webcodecs_entrance(
         self,
         target: MiniAppWebCodecsTarget,
+        *, client_current: Callable[[], bool] = lambda: True,
     ) -> MiniAppWebCodecsEntranceLease:
         if target.kind != "entrance":
             raise MiniAppOperationError("invalid_webcodecs_target")
 
         async with self._webcodecs_entrance_lock:
+            if not client_current():
+                raise MiniAppOperationError("intercom_media_unavailable")
             manager, transport = self._webcodecs_entrance_runtime()
             owner = getattr(transport, "preview_owner", None)
 
@@ -727,7 +727,7 @@ class ComelitMiniAppController:
                 and getattr(manager, "phase", None) == "active"
                 and getattr(manager, "active", False)
                 and getattr(transport, "active", False)
-                and getattr(transport, "local_sdp_ready", False)
+                and getattr(transport, "preview_joinable", False)
             ):
                 try:
                     await manager.async_acquire(
@@ -763,7 +763,9 @@ class ComelitMiniAppController:
                         raise
                     raise MiniAppOperationError("intercom_media_busy") from exc
 
-                if viewer_owner is not None and (getattr(transport, "preview_owner", None) is not viewer_owner or not manager.active):
+                if not client_current() or not getattr(transport, "preview_joinable", False) or (
+                    viewer_owner is not None and getattr(transport, "preview_owner", None) is not viewer_owner
+                ):
                     await _release_preview_lease(manager, _WEBCODECS_ENTRANCE_VIEWER_REASON, viewer_owner)
                     raise MiniAppOperationError("intercom_media_busy")
                 return MiniAppWebCodecsEntranceLease(
@@ -786,13 +788,22 @@ class ComelitMiniAppController:
                 self._webcodecs_entrance_park_held = False
 
             try:
-                await self._await_webcodecs_manager_cleanup(manager)
-                if getattr(manager, "phase", None) != "inactive":
-                    raise MiniAppOperationError("intercom_media_busy")
-                await manager.async_acquire(
-                    panel="entrance",
-                    reason=_WEBCODECS_ENTRANCE_VIEWER_REASON,
-                )
+                if getattr(manager, "phase", None) == "active":
+                    # The manager ref-counts the exact active preview. Never start
+                    # a second native OPEN or join an uncertain release.
+                    if not getattr(transport, "preview_joinable", False):
+                        raise MiniAppOperationError("intercom_media_busy")
+                    await manager.async_acquire(
+                        panel="entrance", reason=_WEBCODECS_ENTRANCE_VIEWER_REASON,
+                        **({"expected_owner": owner} if owner is not None else {}),
+                    )
+                else:
+                    await self._await_webcodecs_manager_cleanup(manager)
+                    if getattr(manager, "phase", None) != "inactive" or not client_current():
+                        raise MiniAppOperationError("intercom_media_busy")
+                    await manager.async_acquire(
+                        panel="entrance", reason=_WEBCODECS_ENTRANCE_VIEWER_REASON,
+                    )
             except Exception as exc:
                 code = {
                     "listener_preview_not_ready": "intercom_transport_not_ready",
@@ -818,9 +829,7 @@ class ComelitMiniAppController:
             if not getattr(manager, "active", False):
                 await lease.release()
                 raise MiniAppOperationError("intercom_media_start_failed")
-            if not getattr(transport, "active", False) or not getattr(
-                transport, "local_sdp_ready", False
-            ):
+            if not client_current() or not getattr(transport, "preview_joinable", False):
                 await lease.release()
                 raise MiniAppOperationError("intercom_media_unavailable")
             return lease

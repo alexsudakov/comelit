@@ -1094,6 +1094,15 @@ class ComelitCard extends HTMLElement {
         channelState = recovered ? (previewReady ? "idle" : "connecting") : "error";
       }
     } else if (
+      phase === "active" && attributes.media_active === true &&
+      attributes.media_preview_joinable === true &&
+      this._hass?.comelitStateFresh !== false &&
+      model.callState?.state?.state === "idle" &&
+      model.callState.state.attributes?.media_attached === false &&
+      !model.callState.state.attributes?.event_id
+    ) {
+      channelState = "preview";
+    } else if (
       ["starting", "active", "stopping"].includes(phase) ||
       attributes.media_active === true
     ) {
@@ -1112,15 +1121,10 @@ class ComelitCard extends HTMLElement {
 
   _intercomChannelBusy(model) {
     const camera = this._cameraPresentation(model);
-    const call = model.callState?.state;
-    const canJoinPark =
-      Date.now() < this._entranceParkUntil &&
-      camera.channelPhase === "active" &&
-      call?.state === "idle" && call.attributes?.media_attached === false;
     return !this._intercomViewerOpen && (
       this._entranceChecking || this._entranceResuming ||
       Boolean(this._intercomViewerElement) ||
-      (!["idle", "attached"].includes(camera.channelState) && !canJoinPark)
+      !["idle", "preview", "attached"].includes(camera.channelState)
     );
   }
 
@@ -1420,7 +1424,8 @@ class ComelitCard extends HTMLElement {
     return this._wallLayout && this.isConnected && !document.hidden &&
       this._hass?.comelitStateFresh === true && this._hass?.comelitHostActive?.() !== false &&
       this._activeTab === "intercom" && this._selectedIntercomPanel === "entrance" &&
-      call.state === "ringing" && call.panel === "entrance" && call.eventId === eventId &&
+      ["ringing", "answering", "in_call"].includes(call.state) &&
+      call.panel === "entrance" && call.eventId === eventId &&
       !this._entranceIntent && !this._intercomViewerElement;
   }
 
@@ -1458,7 +1463,7 @@ class ComelitCard extends HTMLElement {
     return this._wallLayout && this.isConnected &&
       this._hass?.comelitStateFresh === true && this._wallForeground() &&
       call.state === "idle" && !call.eventId && !call.mediaAttached &&
-      camera.channelState === "idle" && !this._entranceIntent &&
+      ["idle", "preview"].includes(camera.channelState) && !this._entranceIntent &&
       !this._intercomViewerElement && this._canOpenEntrance(model);
   }
 
@@ -1817,7 +1822,7 @@ class ComelitCard extends HTMLElement {
     if (!this._canOpenEntrance(initial)) return;
     const requested = this._callPresentation();
     const refresh = this._hass.refreshComelitState;
-    if (refresh && this._cameraPresentation(initial).channelState === "idle") {
+    if (refresh && ["idle", "preview"].includes(this._cameraPresentation(initial).channelState)) {
       const generation = ++this._entranceResumeGeneration;
       this._entranceChecking = true;
       this._updateDynamicState();
@@ -1833,10 +1838,21 @@ class ComelitCard extends HTMLElement {
       if (!states) return;
     }
     const model = this._intercomModel();
-    if (!this._canOpenEntrance(model) ||
-        (this._wallLayout && (this._hass.comelitStateFresh !== true || !this._wallForeground()))) return;
     const camera = this._cameraPresentation(model);
     const call = this._callPresentation();
+    if (!this._canOpenEntrance(model) ||
+        (this._wallLayout && (this._hass.comelitStateFresh !== true || !this._wallForeground()))) {
+      // Another authenticated viewer may have started the only native OPEN
+      // while our fresh state was in flight. Preserve this explicit launch
+      // intent until the server confirms the preview is joinable.
+      if (this._wallLayout && this._wallForeground() &&
+          this._hass.comelitStateFresh === true && call.state === "idle" &&
+          !call.eventId && !call.mediaAttached &&
+          camera.channelPhase === "starting") {
+        this._wallPreviewTabRequested = true;
+      }
+      return;
+    }
     if (call.state !== requested.state || call.eventId !== requested.eventId ||
         call.mediaAttached !== requested.mediaAttached) return;
     this._entranceIntent = {

@@ -419,7 +419,7 @@ def test_unrecognized_server_error_normalizes_summary_reason(
         monkeypatch, Socket, _PausedSource()
     )
 
-    async def fail_acquire(_target):
+    async def fail_acquire(_target, *, slot, client_current):
         raise base.controller_mod.MiniAppOperationError("unexpected_state")
 
     monkeypatch.setattr(
