@@ -863,4 +863,9 @@ surveillance retains its original admission policy.
 Frontend static URLs include a deterministic content revision of the packaged
 frontend tree in addition to the manifest version. This prevents a WebView
 from reusing the previous JS/CSS after candidate installations with the same
-manifest version. The HTML and state responses retain no-store semantics.
+manifest version. The HTML and state responses retain no-store semantics. A compatibility
+alias at the canonical manifest-version path serves the same static directory
+for the paired PanelPRO host. Existing native clients intercept host.js and
+webcodecs.js at their exact query-free URLs, while the remotely served card,
+stylesheet and HLS asset receive the content revision query. This retains
+native audio interception and avoids a second frontend or transport.

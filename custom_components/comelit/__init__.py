@@ -125,14 +125,23 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     integration = await async_get_integration(hass, DOMAIN)
     revision = await hass.async_add_executor_job(_frontend_revision, _FRONTEND_DIR)
-    frontend_url = f"{_FRONTEND_URL}/{integration.version}-{revision}"
+    panel_frontend_url = f"{_FRONTEND_URL}/{integration.version}"
+    frontend_url = f"{panel_frontend_url}-{revision}"
     await hass.http.async_register_static_paths(
         [
             StaticPathConfig(
                 frontend_url,
                 str(_FRONTEND_DIR),
                 cache_headers=False,
-            )
+            ),
+            # Existing paired hosts intercept the canonical host.js and
+            # webcodecs.js paths. The alias serves the SAME directory; it
+            # is not another frontend implementation or media transport.
+            StaticPathConfig(
+                panel_frontend_url,
+                str(_FRONTEND_DIR),
+                cache_headers=False,
+            ),
         ]
     )
     add_extra_js_url(hass, f"{frontend_url}/comelit-card.js")
@@ -140,7 +149,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     domain_data = hass.data.setdefault(DOMAIN, {})
     miniapp = ComelitMiniAppController(hass, _FRONTEND_DIR)
     domain_data[DATA_MINIAPP] = miniapp
-    async_register_miniapp_views(hass, miniapp, frontend_url)
+    async_register_miniapp_views(
+        hass, miniapp, frontend_url,
+        panel_frontend_url=panel_frontend_url, frontend_revision=revision,
+    )
 
     async def handle_open_door(call: ServiceCall) -> dict[str, object]:
         domain_data = hass.data.get(DOMAIN, {})

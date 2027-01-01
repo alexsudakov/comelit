@@ -206,10 +206,13 @@ class MiniAppIndexView(_MiniAppView):
     name = "api:comelit:miniapp:index"
 
     def __init__(
-        self, controller: ComelitMiniAppController, frontend_url: str
+        self, controller: ComelitMiniAppController, frontend_url: str,
+        *, panel_frontend_url: str | None = None, frontend_revision: str | None = None,
     ) -> None:
         super().__init__(controller)
         self._frontend_url = frontend_url
+        self._panel_frontend_url = panel_frontend_url or frontend_url
+        self._frontend_revision = frontend_revision
 
     async def get(self, request: web.Request) -> web.StreamResponse:
         panel = request.query.get("host") == "panel"
@@ -227,7 +230,16 @@ class MiniAppIndexView(_MiniAppView):
 
         response = _security_headers(
             web.Response(
-                text=html.replace("__COMELIT_FRONTEND_URL__", self._frontend_url).replace(
+                text=html.replace(
+                    "__COMELIT_FRONTEND_URL__",
+                    self._panel_frontend_url if panel else self._frontend_url,
+                ).replace(
+                    # Only remotely served panel assets get a query suffix.
+                    # The APK's native host/viewer intercept requires exact
+                    # query-free URLs. Telegram already uses the revised path.
+                    "__COMELIT_EXTERNAL_ASSET_QUERY__",
+                    f"?rev={self._frontend_revision}" if panel and self._frontend_revision else "",
+                ).replace(
                     "__COMELIT_TELEGRAM_SDK__",
                     "" if panel else
                     '<script src="https://telegram.org/js/telegram-web-app.js?63"></script>',
@@ -1158,9 +1170,13 @@ def async_register_miniapp_views(
     hass: HomeAssistant,
     controller: ComelitMiniAppController,
     frontend_url: str,
+    *, panel_frontend_url: str | None = None, frontend_revision: str | None = None,
 ) -> None:
     """Register embedded Mini App views on Home Assistant's HTTP server."""
-    hass.http.register_view(MiniAppIndexView(controller, frontend_url))
+    hass.http.register_view(MiniAppIndexView(
+        controller, frontend_url,
+        panel_frontend_url=panel_frontend_url, frontend_revision=frontend_revision,
+    ))
     hass.http.register_view(MiniAppSessionView(controller))
     hass.http.register_view(MiniAppPanelSessionView(controller))
     hass.http.register_view(MiniAppPanelMuteView(controller))

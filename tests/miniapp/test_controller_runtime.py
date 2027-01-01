@@ -3758,7 +3758,8 @@ def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
     version = manifest["version"] if use_manifest_version else "99.0.0b1"
     revision = integration_mod._frontend_revision(PKG_ROOT / "frontend")
     assert re.fullmatch(r"[0-9a-f]{16}", revision)
-    frontend_url = f"/api/comelit/frontend/{version}-{revision}"
+    panel_frontend_url = f"/api/comelit/frontend/{version}"
+    frontend_url = f"{panel_frontend_url}-{revision}"
 
     async def get_integration(home_assistant, domain):
         assert home_assistant is hass
@@ -3793,7 +3794,8 @@ def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
     assert asyncio.run(integration_mod.async_setup(hass, {}))
 
     assert static_paths == [
-        ((frontend_url, str(PKG_ROOT / "frontend")), {"cache_headers": False})
+        ((frontend_url, str(PKG_ROOT / "frontend")), {"cache_headers": False}),
+        ((panel_frontend_url, str(PKG_ROOT / "frontend")), {"cache_headers": False}),
     ]
     assert modules == [f"{frontend_url}/comelit-card.js"]
     assert "/api/comelit/miniapp/attached-viewer" not in {view.url for view in registered}
@@ -3822,6 +3824,19 @@ def test_setup_registers_versioned_frontend_and_current_miniapp_routes(
     assert 'data-host="panel"' in panel_response.text
     assert "telegram.org" not in panel_response.text
     assert "telegram.org" not in panel_response.headers["Content-Security-Policy"]
+    # PanelPRO v34 intercepts local host/viewer by exact query-free path;
+    # all other assets must be refreshed without breaking that allowlist.
+    assert panel_response.headers["Cache-Control"] == "no-store"
+    panel_assets = re.findall(r'(?:href|src)="([^"]+)"', panel_response.text)
+    assert set(panel_assets) == {
+        f"{panel_frontend_url}/comelit-card.js?rev={revision}",
+        f"{panel_frontend_url}/miniapp/styles.css?rev={revision}",
+        f"{panel_frontend_url}/miniapp/vendor/hls.min.js?rev={revision}",
+        f"{panel_frontend_url}/miniapp/webcodecs.js",
+        f"{panel_frontend_url}/miniapp/host.js",
+    }
+    assert frontend_url not in panel_response.text
+
 
 
 def test_frontend_revision_changes_even_if_manifest_and_mtime_do_not(tmp_path):
