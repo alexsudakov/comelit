@@ -119,6 +119,7 @@ class WebCodecsViewerSession:
         owner_watch_task: asyncio.Task[None] | None = None
         preview_owner = None
         attached_webcodecs = False
+        viewer_fanout = False
         queued_bytes = 0
         queued_units = 0
         # The receive side is the authority for a viewer that left.  aiohttp can
@@ -167,7 +168,13 @@ class WebCodecsViewerSession:
             else:
                 raise web.HTTPForbidden
 
-        def ha_access_current() -> bool:
+        def access_current() -> bool:
+            if miniapp_session is not None:
+                try:
+                    _, current = self._require_session(request)
+                except web.HTTPException:
+                    return False
+                return current is miniapp_session
             if authorize_hangup is None:
                 return True
             try:
@@ -175,6 +182,17 @@ class WebCodecsViewerSession:
             except web.HTTPException:
                 return False
             return getattr(request.get("hass_user"), "id", None) == ha_principal
+
+        def preview_current() -> bool:
+            try:
+                manager, transport = self.controller._webcodecs_entrance_runtime()
+            except MiniAppOperationError:
+                return False
+            return bool(entrance_lease is not None
+                and entrance_lease.native_owner is preview_owner
+                and entrance_lease.manager is manager and entrance_lease.transport is transport
+                and getattr(transport, "preview_owner", None) is preview_owner
+                and transport.preview_joinable and manager.active)
 
         def audio_current() -> bool:
             if (
@@ -185,6 +203,7 @@ class WebCodecsViewerSession:
                 or (attached_webcodecs and self.controller.attached_webcodecs_owner(
                     event_id, check_sdp=False
                 ) is not audio.owner)
+                or (viewer_fanout and not attached_webcodecs and not preview_current())
             ):
                 return False
             try:
@@ -263,7 +282,7 @@ class WebCodecsViewerSession:
         sender = WebCodecsSender(
             websocket,
             peer_closed=client_closed,
-            access_current=ha_access_current,
+            access_current=access_current,
             note_peer_closed=note_peer_closed,
             timeout_seconds=lambda: webcodecs_mod.WEBCODECS_SEND_TIMEOUT_SECONDS,
             send_errors=_WEBSOCKET_SEND_ERRORS,
@@ -444,7 +463,7 @@ class WebCodecsViewerSession:
 
         def client_current() -> bool:
             nonlocal reason
-            if websocket.closed or client_closed.is_set() or not ha_access_current():
+            if websocket.closed or client_closed.is_set() or not access_current():
                 return False
             if activity_deadline_first() and not activity_current():
                 if reason == "cancelled":
@@ -492,17 +511,17 @@ class WebCodecsViewerSession:
             # never from the WebSocket command or a client-provided lane.
             attached_principal = None
             control_identity = None
-            if event_id is not None and miniapp_session is not None:
+            if target.kind == "entrance" and miniapp_session is not None:
                 if panel_session is not None:
                     attached_principal = ("panel", None)
                     control_identity = ("panel", panel_session.panel_verifier)
                 else:
                     attached_principal = ("telegram", miniapp_session.user_id)
                     control_identity = ("telegram", miniapp_session.bot_id, miniapp_session.user_id)
-            elif event_id is not None and isinstance(ha_principal, str) and ha_principal:
+            elif target.kind == "entrance" and isinstance(ha_principal, str) and ha_principal:
                 attached_principal = ("ha", ha_principal)
                 control_identity = attached_principal
-            if event_id is not None and attached_principal is None:
+            if target.kind == "entrance" and attached_principal is None:
                 await close_with_error("attached_webcodecs_bootstrap_not_ready")
                 return websocket
 
@@ -512,7 +531,10 @@ class WebCodecsViewerSession:
                     on_wait=notify_session_closing,
                     attached_principal=attached_principal,
                     attached_slots=(self.controller.attached_viewer_slots(event_id, owner)
-                                    if event_id is not None else None),
+                                    if event_id is not None else
+                                    self.controller.preview_viewer_slots() if target.kind == "entrance"
+                                    else None),
+                    preview=target.kind == "entrance" and event_id is None,
                 )
             except webcodecs_mod.WebCodecsSourceError as exc:
                 if exc.code in {"session_cleanup_timeout", "attached_webcodecs_bootstrap_not_ready"}:
@@ -544,8 +566,9 @@ class WebCodecsViewerSession:
                             attached_webcodecs = True
                         else:
                             entrance_lease = await self.controller.acquire_webcodecs_entrance(
-                                target
+                                target, slot=lease.attached_slot, client_current=client_current,
                             )
+                        viewer_fanout = True
                     except MiniAppOperationError as exc:
                         await close_with_error(str(exc))
                         return websocket
@@ -773,7 +796,7 @@ class WebCodecsViewerSession:
                                 await queue.put(("video_error", "source_unavailable"))
                         finally:
                             try:
-                                if attached_webcodecs and entrance_lease is not None:
+                                if viewer_fanout and entrance_lease is not None:
                                     await entrance_lease.retire_output()
                             finally:
                                 if unit_source is not None:
@@ -787,32 +810,34 @@ class WebCodecsViewerSession:
                             await queue.put(("eos", "source_eof"))
 
                 async def watch_native_output() -> None:
-                    if attached_webcodecs:
-                        # The sink may still be activating when its upstream
-                        # owner is lost. Both completions are independently
-                        # meaningful to this one viewer.
-                        inactive = asyncio.create_task(owner.inactive.wait())
-                        try:
-                            done, _ = await asyncio.wait(
-                                {inactive, entrance_lease.activation_task},
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            if inactive not in done:
-                                try:
-                                    await entrance_lease.wait_activation()
-                                except Exception:
+                    # Slot activation and native owner loss are independent
+                    # in both modes. Keep Ring semantics and preview EOS distinct.
+                    native_owner = owner if attached_webcodecs else preview_owner
+                    inactive = asyncio.create_task(native_owner.inactive.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            {inactive, entrance_lease.activation_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if inactive not in done:
+                            try:
+                                await entrance_lease.wait_activation()
+                            except Exception:
+                                if attached_webcodecs:
                                     attached_source_diagnostic("output_activation_failed")
-                                    await queue.put(("error", "attached_webcodecs_bootstrap_not_ready"))
-                                    return
-                                await inactive
-                        finally:
-                            inactive.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await inactive
+                                await queue.put(("error",
+                                    "attached_webcodecs_bootstrap_not_ready" if attached_webcodecs
+                                    else "intercom_media_unavailable"))
+                                return
+                            await inactive
+                    finally:
+                        inactive.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await inactive
+                    if attached_webcodecs:
                         attached_source_diagnostic("native_owner_inactive")
                         item = ("error", "attached_webcodecs_transport_closed")
                     else:
-                        await preview_owner.inactive.wait()
                         item = ("eos", "intercom_media_ended")
                     if source_task is not None and not source_task.done() and not source_task.cancelling():
                         source_task.cancel()
@@ -854,6 +879,10 @@ class WebCodecsViewerSession:
                             ) is not owner:
                                 attached_source_diagnostic("current_owner_guard_failed")
                                 await close_with_error("attached_webcodecs_transport_closed")
+                                break
+                            if (viewer_fanout and not attached_webcodecs and preview_owner is not None
+                                and not exit_queued and not preview_current()):
+                                await send_eos("call_handoff" if entrance_lease.call_handoff else "intercom_media_ended")
                                 break
                             if av_independent and not exit_queued and not independent_current():
                                 await close_with_error("intercom_media_ended")
@@ -912,16 +941,15 @@ class WebCodecsViewerSession:
                                             break
                                         elif (
                                             str(entrance_lease.local_sdp_path) != source
-                                            or (attached_webcodecs and (
-                                                self.controller.attached_webcodecs_owner(event_id, check_sdp=False) is not audio.owner
-                                                or not entrance_lease.output_retired
-                                            ))
-                                            or (not attached_webcodecs and not entrance_lease.transport.local_sdp_ready)
+                                            or (not entrance_lease.output_retired)
+                                            or (attached_webcodecs and self.controller.attached_webcodecs_owner(
+                                                event_id, check_sdp=False) is not audio.owner)
+                                            or (not attached_webcodecs and not preview_current())
                                         ):
                                             retry_error = "retry_not_ready"
                                         else:
                                             retry_error = None
-                                            if attached_webcodecs:
+                                            if viewer_fanout:
                                                 if owner_watch_task is not None:
                                                     owner_watch_task.cancel()
                                                     await asyncio.gather(owner_watch_task, return_exceptions=True)
@@ -1017,32 +1045,15 @@ class WebCodecsViewerSession:
                                             # Revalidate the authenticated session
                                             # before sending a semantic action.
                                             self._require_session(request)
-                                            if attached_webcodecs:
-                                                # App exit is always a viewer-local operation.
-                                                # Only an explicit authorized hangup may end
-                                                # the shared native call, even for its owner.
-                                                release_task = asyncio.ensure_future(
-                                                    entrance_lease.release()
-                                                )
-                                                async with asyncio.timeout(16.0):
-                                                    await asyncio.shield(release_task)
-                                                confirmed = True
-                                                local_only = True
-                                            else:
-                                                # Ordinary preview uses its existing
-                                                # owner-scoped lease release. Do not
-                                                # force-stop other HA consumers.
-                                                native_owner = entrance_lease.native_owner
-                                                release_task = asyncio.ensure_future(
-                                                    entrance_lease.release()
-                                                )
-                                                # Keep the release alive if the confirmation
-                                                # deadline or the handler cancels this wait.
-                                                async with asyncio.timeout(16.0):
-                                                    await asyncio.shield(release_task)
-                                                    if native_owner is not None:
-                                                        await native_owner.finished.wait()
-                                                        confirmed = native_owner.released
+                                            # App exit is always viewer-local. The exact
+                                            # refcount owner ends only when its last ref leaves.
+                                            release_task = asyncio.ensure_future(
+                                                entrance_lease.release()
+                                            )
+                                            async with asyncio.timeout(16.0):
+                                                await asyncio.shield(release_task)
+                                            confirmed = True
+                                            local_only = True
                                         except Exception as exc:
                                             _LOGGER.info(
                                                 "Comelit explicit app exit unconfirmed type=%s",
@@ -1122,7 +1133,7 @@ class WebCodecsViewerSession:
                             if item.codec:
                                 codec = item.codec
                             keyframe = item.keyframe
-                            if attached_webcodecs:
+                            if viewer_fanout:
                                 # WebCodecs requires a random-access first chunk.
                                 # A late RTP consumer may initially demux only
                                 # dependent pictures. Wait within the existing
@@ -1144,7 +1155,7 @@ class WebCodecsViewerSession:
                                     # SEI alone. Only the current attached owner's
                                     # compatible IDR seed may prime a fresh decoder.
                                     if (
-                                        not attached_webcodecs
+                                        not viewer_fanout
                                         or request.query.get("decoder_seed") != "idr-v1"
                                         or not independent_current()
                                     ):
@@ -1194,6 +1205,8 @@ class WebCodecsViewerSession:
                                 }
                                 if attached_webcodecs:
                                     hello_payload["attached_webcodecs"] = True
+                                if viewer_fanout:
+                                    hello_payload["viewer_fanout"] = True
                                     # Optional, authenticated panel-only decoder seed. The
                                     # real first live AU retains its sequence, PTS and bytes.
                                     # Old clients never opt in; old servers ignore the query.
@@ -1205,9 +1218,10 @@ class WebCodecsViewerSession:
                                         and entrance_lease is not None
                                         and not entrance_lease.released
                                         and client_current()
-                                        and self.controller.attached_webcodecs_owner(
+                                        and ((attached_webcodecs and self.controller.attached_webcodecs_owner(
                                             event_id, check_sdp=False
-                                        ) is entrance_lease.native_owner
+                                        ) is entrance_lease.native_owner) or
+                                            (not attached_webcodecs and preview_current()))
                                     ):
                                         self._require_session(request)
                                         seed = webcodecs_mod.compatible_decoder_seed(
@@ -1442,7 +1456,7 @@ class WebCodecsViewerSession:
                     ]
                     if owners:
                         await asyncio.gather(*owners, return_exceptions=True)
-                    if attached_webcodecs and entrance_lease is not None:
+                    if viewer_fanout and entrance_lease is not None:
                         if not await entrance_lease.ensure_output_retired():
                             log_event("output_retirement_unconfirmed")
                             return

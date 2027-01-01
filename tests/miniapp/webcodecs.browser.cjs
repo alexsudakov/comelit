@@ -1793,6 +1793,7 @@ async function main() {
             "camera.comelit_entrance": {...entrance, attributes: {
               ...entrance.attributes,
               media_phase: active ? "active" : "inactive", media_active: active,
+              media_preview_joinable: active,
             }},
           }}));
         },
@@ -2733,6 +2734,21 @@ async function main() {
     assert.equal(await panelPage.evaluate(() => window.__panel.sockets.length), 18,
       "new Ring replaces a scheduled retry; stale timer cannot reconnect old Ring");
     assert.equal(await panelPage.evaluate(() => window.__panel.viewer.eventId), "new-rejoin");
+    await setPanelCall("idle", {media_attached: false});
+
+    // A native preview-to-Ring cleanup may outlive another user's quick
+    // Answer. The still-passive viewer rejoins the same active call, without
+    // replaying Answer, microphone, or hangup.
+    const transitionCall = {...attachedCall, event_id: "preview-transition-ring"};
+    await setPanelCall("ringing", transitionCall);
+    await openPanelViewer(18);
+    await panelPage.evaluate(() => window.__panel.sockets[18].emit({
+      type: "error", code: "attached_webcodecs_bootstrap_not_ready",
+    }));
+    await setPanelCall("in_call", transitionCall);
+    await panelPage.waitForFunction(() => window.__panel.sockets[19]?.sent.length === 1);
+    assert.equal(await panelPage.evaluate(() => window.__panel.sockets.slice(18)
+      .some(s => s.sent.some(x => ["answer", "audio", "hangup", "app_exit"].includes(x.type)))), false);
     await setPanelCall("idle", {media_attached: false});
 
     // Measure the shared HA Card at its real container width on a short, wide viewport.

@@ -73,6 +73,191 @@ def test_registry_reserves_four_independent_slots_and_rejoins_only_after_retirem
     asyncio.run(run())
 
 
+def test_preview_registry_isolated_from_ring_and_rejoins_only_after_teardown():
+    async def run():
+        registry = base.webcodecs_mod.WebCodecsSessionRegistry()
+        entity = "camera.comelit_entrance"
+        viewers = await asyncio.gather(*(
+            registry.acquire(entity, attached_principal=principal, preview=True)
+            for principal in (("telegram", 101), ("telegram", 102), ("telegram", 103), ("panel", None))
+        ))
+        assert [x.attached_slot for x in viewers] == [0, 1, 2, 3]
+        for principal in (("telegram", 101), ("telegram", 104), ("ha", "user"), ("panel", None)):
+            with pytest.raises(base.webcodecs_mod.WebCodecsSourceError, match="session_limit"):
+                await registry.acquire(entity, attached_principal=principal, preview=True)
+        with pytest.raises(base.webcodecs_mod.WebCodecsSourceError, match="bootstrap_not_ready"):
+            await registry.acquire(entity, attached_principal=("telegram", 104), wait_timeout=0)
+        await viewers[1].mark_closing()
+        waiter = asyncio.create_task(registry.acquire(
+            entity, attached_principal=("telegram", 102), preview=True))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        await viewers[1].release()
+        viewers[1] = await waiter
+        assert viewers[1].attached_slot == 1
+        ring = asyncio.create_task(registry.acquire(entity, attached_principal=("panel", None)))
+        await asyncio.sleep(0)
+        for viewer in viewers[:-1]:
+            await viewer.mark_closing()
+            await viewer.release()
+            assert not ring.done()
+        await viewers[-1].mark_closing()
+        await viewers[-1].release()
+        ring_lease = await ring
+        assert not ring_lease.preview and ring_lease.attached_slot == 3
+        await ring_lease.release()
+        assert registry.active_count() == 0
+    asyncio.run(run())
+
+
+def test_four_idle_wss_viewers_share_one_preview_and_local_exit(monkeypatch):
+    controller, hass = base._controller(surveillance_label="Outside")
+    controller.set_entry(base._ConfigEntry(options={
+        "panel_enabled": True, "miniapp_enabled": True,
+        "miniapp_bot_id": "12345678",
+        "miniapp_allowed_user_ids": "424242,424243,424244,424245",
+        "miniapp_surveillance_label": "Outside",
+    }))
+    manager, transport = base._install_webcodecs_entrance_runtime(hass)
+    runtime_mod = base._load(
+        base.ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_preview_multiview_runtime"
+    )._load_component_module(str(base.ROOT), "runtime")
+    registry = base.webcodecs_mod.WebCodecsSessionRegistry()
+    monkeypatch.setattr(base.webcodecs_mod, "SESSION_REGISTRY", registry)
+    slots, opened = set(), []
+    commands = []
+    class Request(dict, base._FakeRequest):
+        def __init__(self, token):
+            base._FakeRequest.__init__(self, {}, token=token)
+            self.query = {"av_independent": "1"}
+
+    class Socket(base._CaptureWebSocket):
+        instances = []
+        next_first = base._FakeWSMessage(base.views_mod.WSMsgType.TEXT,
+                                         '{"type":"webcodecs","value":"h264"}')
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.inbox = asyncio.Queue()
+        async def __anext__(self):
+            return await self.inbox.get()
+        def command(self, value):
+            self.inbox.put_nowait(base._FakeWSMessage(
+                base.views_mod.WSMsgType.TEXT, json.dumps(value, separators=(",", ":"))))
+        def binary(self, value):
+            self.inbox.put_nowait(base._FakeWSMessage(base.views_mod.WSMsgType.BINARY, value))
+        def peer_close(self):
+            self.inbox.put_nowait(base._FakeWSMessage(base.views_mod.WSMsgType.CLOSE))
+
+    class Source(base._AsyncUnitSource):
+        async def __anext__(self):
+            await asyncio.sleep(.01)
+            return self.units[0]
+    async def open_sdp(path):
+        opened.append(path)
+        return Source([unit async for unit in base._single_webcodecs_unit(path)])
+
+    monkeypatch.setattr(base.views_mod.web, "WebSocketResponse", Socket)
+    monkeypatch.setattr(base.webcodecs_mod, "open_h264_sdp_access_unit_source", open_sdp)
+    async def wait(predicate):
+        async with asyncio.timeout(3):
+            while not (value := predicate()):
+                await asyncio.sleep(.005)
+            return value
+    def messages(sock, kind):
+        return [row for row in base._json_texts(sock) if row["type"] == kind]
+
+    async def run():
+        owner = runtime_mod.NativeMediaReservation(None, 41)
+        owner.ready, owner.audio_scope, owner.audio_tx_revision = True, "p41", 7
+        owner.audio_command = lambda cmd, data: commands.append((cmd, data)) or True
+        transport.preview_owner = owner
+        async def activate(*, owner, still_current, slot=0):
+            assert owner is transport.preview_owner and still_current() and slot not in slots
+            slots.add(slot)
+        async def deactivate(*, owner, slot=0):
+            assert owner is transport.preview_owner
+            slots.discard(slot)
+        transport.async_activate_miniapp_output = activate
+        transport.async_deactivate_miniapp_output = deactivate
+        scope = controller.panel_scope
+        store = base._PanelStore()
+        credential = await controller.panel.pair(store, scope, controller.panel.issue(scope))
+        verifier = await controller.panel.authenticate(store, scope, credential)
+        panel_token, _ = controller.sessions.panel_session(verifier)
+        tokens = [controller.sessions.create(uid, 12345678)[0] for uid in (424242, 424243, 424244, 424245)]
+        view = base.views_mod.MiniAppCameraWebCodecsView(controller)
+        tasks = []
+        async def open_view(token):
+            index = len(Socket.instances)
+            task = asyncio.create_task(view.get(Request(token), "camera.comelit_entrance"))
+            tasks.append(task)
+            sock = await wait(lambda: len(Socket.instances) > index and Socket.instances[index])
+            return task, sock
+        try:
+            # First cold OPEN plus three joins. No Ring identity or Answer.
+            clients = []
+            for token in [panel_token, *tokens[:3]]:
+                client = await open_view(token)
+                clients.append(client)
+            await wait(lambda: all(messages(sock, "hello") and sock.binaries for _, sock in clients))
+            assert slots == {0, 1, 2, 3}
+            assert len(set(opened)) == 4 and manager.start_count == 1
+            assert manager.leases == {"miniapp_webcodecs": 4}
+            assert all(messages(sock, "hello")[0].get("attached_webcodecs") is not True
+                       for _, sock in clients)
+            assert not owner.audio_mic_enabled
+            for token in (tokens[3], tokens[0]):
+                denied, sock = await open_view(token)
+                await asyncio.wait_for(denied, 2)
+                assert messages(sock, "error")[-1]["code"] == "session_limit"
+            first, second = clients[1][1], clients[2][1]
+            first.command({"type": "audio", "v": 1, "action": "claim", "binding": 7})
+            await wait(lambda: owner.audio_mic is first)
+            second.command({"type": "audio", "v": 1, "action": "claim", "binding": 7})
+            await wait(lambda: any(m.get("mic") == "busy" for m in messages(second, "audio")))
+            second.binary(b"\xa1" + bytes(320))
+            assert not any(cmd == "t" for cmd, _ in commands)
+            first.binary(b"\xa1" + bytes(320))
+            await wait(lambda: any(cmd == "t" for cmd, _ in commands))
+
+            # Exiting an observer must not wait for or stop a shared native owner.
+            observer = clients[3][1]
+            counts = {sock: len(sock.binaries) for _, sock in clients[:3]}
+            observer.command({"type": "app_exit"})
+            await asyncio.wait_for(clients[3][0], 2)
+            await wait(lambda: registry.active_count() == 3)
+            assert messages(observer, "app_exit_result")[0] == {
+                "type": "app_exit_result", "released": True, "release_scope": "viewer"}
+            assert slots == {0, 1, 3} and owner.audio_mic is first and manager.active
+            await wait(lambda: all(len(sock.binaries) > n for sock,n in counts.items()))
+            reopened = await open_view(tokens[2])
+            await wait(lambda: reopened[1].binaries and slots == {0,1,2,3})
+            assert manager.start_count == 1
+            revoked_frames = len(second.binaries)
+            controller.sessions.delete(tokens[1])
+            try:
+                await asyncio.wait_for(clients[2][0], 3)
+            except base.views_mod.web.HTTPForbidden:
+                pass
+            assert len(second.binaries) == revoked_frames
+            await wait(lambda: registry.active_count() == 3 and slots == {0,2,3})
+            assert owner.audio_mic is first and manager.active
+
+            # Native handoff revokes every preview and their slots independently.
+            owner.call_handoff = True
+            owner.inactive.set()
+            await asyncio.gather(clients[0][0], clients[1][0], reopened[0])
+            await wait(lambda: registry.active_count() == 0)
+            assert not slots and not manager.active and not owner.audio_mic_enabled
+            assert manager.start_count == 1
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    asyncio.run(run())
+
+
 def test_four_authenticated_ring_viewers_share_native_upstream_and_one_answer(monkeypatch):
     controller, hass = base._controller(surveillance_label="Outside")
     controller.set_entry(base._ConfigEntry(options={
@@ -511,11 +696,12 @@ def test_failed_sink_retirement_stays_quarantined_until_proven_off():
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux/PyAV real local RTP qualification")
-@pytest.mark.parametrize("profile", ["small", "forced_mid_fu_640x480", "cold_sole_idr_640x480"])
+@pytest.mark.parametrize("profile", ["small", "forced_mid_fu_640x480", "cold_sole_idr_640x480", "preview_small", "preview_forced_mid_fu_640x480", "preview_cold_sole_idr_640x480"])
 def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path, capsys, profile):
     """One synthetic upstream, five real receivers; no camera/HA required."""
-    forced_mid_fu = profile == "forced_mid_fu_640x480"
-    cold_start = profile == "cold_sole_idr_640x480"
+    preview = profile.startswith("preview_")
+    forced_mid_fu = profile.endswith("forced_mid_fu_640x480")
+    cold_start = profile.endswith("cold_sole_idr_640x480")
     large = forced_mid_fu or cold_start
     import av
     import struct
@@ -524,13 +710,29 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
 
     attached = base._attached_media_mod()
     wc = base.webcodecs_mod
-    ha_port = attached.MEDIA_VIDEO_HA_RTP_PORT
-    upstream_port = attached.MEDIA_VIDEO_RTP_PORT
-    audio_port = attached.MEDIA_AUDIO_RTP_PORT
-    slots = [attached._miniapp_slot(i)[0] for i in range(4)]
-    monkeypatch.setattr(attached, "_ATTACHED_RUN_DIR", tmp_path)
-    monkeypatch.setattr(attached, "_ATTACHED_LOCAL_SDP_FILE", tmp_path / "ha.sdp")
-    monkeypatch.setattr(attached, "_ATTACHED_MINIAPP_SDP_FILE", tmp_path / "miniapp.sdp")
+    if preview:
+        media = base._load(
+            base.ROOT / "tests/miniapp/tools/optionf_pr1a_replay.py", "_preview_rtp_runtime"
+        )._load_component_module(str(base.ROOT), "media_transport")
+        ha_port, upstream_port, audio_port = (
+            media._PREVIEW_VIDEO_HA_RTP_PORT, media._PREVIEW_VIDEO_RTP_PORT,
+            media._PREVIEW_AUDIO_RTP_PORT,
+        )
+        monkeypatch.setattr(media, "_MEDIA_RUN_DIR", tmp_path)
+        monkeypatch.setattr(media, "_MEDIA_LOCAL_SDP_FILE", tmp_path / "ha.sdp")
+        slots = [media._miniapp_slot(i)[0] for i in range(4)]
+        path_for = lambda slot: media._MEDIA_LOCAL_SDP_FILE if slot is None else media._miniapp_slot(slot)[1]
+        write_paths, remove_paths = media._write_preview_sdp, media._remove_local_sdp
+    else:
+        ha_port = attached.MEDIA_VIDEO_HA_RTP_PORT
+        upstream_port = attached.MEDIA_VIDEO_RTP_PORT
+        audio_port = attached.MEDIA_AUDIO_RTP_PORT
+        slots = [attached._miniapp_slot(i)[0] for i in range(4)]
+        monkeypatch.setattr(attached, "_ATTACHED_RUN_DIR", tmp_path)
+        monkeypatch.setattr(attached, "_ATTACHED_LOCAL_SDP_FILE", tmp_path / "ha.sdp")
+        monkeypatch.setattr(attached, "_ATTACHED_MINIAPP_SDP_FILE", tmp_path / "miniapp.sdp")
+        path_for = lambda slot: attached._ATTACHED_LOCAL_SDP_FILE if slot is None else attached._miniapp_slot(slot)[1]
+        write_paths, remove_paths = attached._write_local_sdps, attached._remove_local_sdps
 
     # Generate independent synthetic GOPs. No personal data, recording,
     # network other than 127.0.0.1, or external media assets.
@@ -593,16 +795,37 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
         ]
 
     async def run():
-        shim = attached.H264RecoveryRtpShim(
-            input_port=upstream_port, output_port=ha_port,
-            output_ports=(ha_port, *slots),
-            inactive_output_ports=slots, optional_output_ports=slots,
-            retain_decoder_seed=True,
-        )
-        transport = attached.ComelitAttachedRingMediaTransport(base._FakeAttachedRuntime())
-        transport._active = True
-        transport._video_recovery_shim = shim
-        attached._write_local_sdps()
+        if preview:
+            owner = types.SimpleNamespace(ready=True, process=types.SimpleNamespace(returncode=None))
+            runtime = types.SimpleNamespace(preview_viewer_current=lambda candidate: candidate is owner)
+            # The isolated HA harness installs a placeholder h264 module;
+            # use the real production shim from the existing Ring fixture.
+            monkeypatch.setattr(media, "H264RecoveryRtpShim", attached.H264RecoveryRtpShim)
+            transport = media.ComelitEntranceMediaTransport(
+                None, None, entry=None, device_uuid="", vip_token="", oauth=None, runtime=runtime)
+            transport._preview_owner = owner
+            await transport._async_start_video_recovery_shim()
+            shim = transport._video_recovery_shim
+            async def activate(slot):
+                await transport.async_activate_miniapp_output(
+                    owner=owner, slot=slot, still_current=lambda: True)
+            async def deactivate(slot):
+                await transport.async_deactivate_miniapp_output(owner=owner, slot=slot)
+        else:
+            shim = attached.H264RecoveryRtpShim(
+                input_port=upstream_port, output_port=ha_port,
+                output_ports=(ha_port, *slots),
+                inactive_output_ports=slots, optional_output_ports=slots,
+                retain_decoder_seed=True,
+            )
+            transport = attached.ComelitAttachedRingMediaTransport(base._FakeAttachedRuntime())
+            transport._active = True
+            transport._video_recovery_shim = shim
+            async def activate(slot):
+                await transport.async_activate_miniapp_output(slot=slot)
+            async def deactivate(slot):
+                await transport.async_deactivate_miniapp_output(slot=slot)
+        write_paths()
         sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         feeder = None
         readers = {}
@@ -667,7 +890,7 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
                     assert all(frame.width == width and frame.height == height for frame in decoded)
 
         async def prepare(label, slot):
-            path = attached._ATTACHED_LOCAL_SDP_FILE if slot is None else attached._miniapp_slot(slot)[1]
+            path = path_for(slot)
             task = asyncio.create_task(wc.open_h264_sdp_access_unit_source(str(path)))
             open_tasks.append(task)
             if slot is not None:
@@ -680,11 +903,11 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
                     request_mid.set()
                     try:
                         await asyncio.wait_for(at_mid.wait(), 4)
-                        await transport.async_activate_miniapp_output(slot=slot)
+                        await activate(slot)
                     finally:
                         release_mid.set()
                 else:
-                    await transport.async_activate_miniapp_output(slot=slot)
+                    await activate(slot)
                 armed.add(slot)
                 if cold_start and len(armed) == 4:
                     async with asyncio.timeout(4):
@@ -720,7 +943,7 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
             record["stop"].set()
             await asyncio.wait_for(asyncio.shield(record["task"]), timeout=5)
             if record["slot"] is not None:
-                await transport.async_deactivate_miniapp_output(slot=record["slot"])
+                await deactivate(record["slot"])
             await asyncio.wait_for(record["source"].aclose(), timeout=12)
             assert record["source"].owner_finished.done()
             if record["slot"] is not None:
@@ -728,7 +951,8 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
             return record
 
         try:
-            await shim.async_start()
+            if not preview:
+                await shim.async_start()
             assert shim.available_output_ports == (ha_port, *slots)
             feeder = asyncio.create_task(feed())
             await asyncio.gather(prepare("ha", None), *(prepare(str(i), i) for i in range(4)))
@@ -760,7 +984,7 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
                      for label, rec in readers.items()}
             with capsys.disabled():
                 print("REAL_LOOPBACK_FANOUT", json.dumps({
-                    "av": av.__version__, "output_ports": 5, "sent_frames": sent_frames,
+                    "av": av.__version__, "mode": "preview" if preview else "ring", "output_ports": 5, "sent_frames": sent_frames,
                     "initial": initial, "final": final,
                 }, sort_keys=True))
         finally:
@@ -782,7 +1006,7 @@ def test_real_h264_loopback_four_pyav_viewers_and_ha_sink(monkeypatch, tmp_path,
                 await asyncio.gather(feeder, return_exceptions=True)
             sender.close()
             await shim.async_stop()
-            attached._remove_local_sdps()
+            remove_paths()
             assert not shim.running
 
     asyncio.run(asyncio.wait_for(run(), timeout=60))

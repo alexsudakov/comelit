@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Protocol
 
 from .h264_recovery import H264RecoveryRtpShim
+from .viewer_rtp import _udp_listener_bound, async_wait_for_udp_listener, viewer_slot, viewer_video_sdp
 from .media_transport import (
     MEDIA_AUDIO_RTP_PORT,
     MEDIA_VIDEO_HA_RTP_PORT,
@@ -27,13 +27,8 @@ _ATTACHED_MINIAPP_SDP_FILE = _ATTACHED_RUN_DIR / "attached-miniapp-rtp.sdp"
 _ATTACHED_MINIAPP_RTP_PORTS = (MEDIA_VIDEO_MINIAPP_RTP_PORT, 18399, 18499, 18599)
 
 def _miniapp_slot(slot: int) -> tuple[int, Path]:
-    if type(slot) is not int or not 0 <= slot < len(_ATTACHED_MINIAPP_RTP_PORTS):
-        raise ValueError("invalid_miniapp_slot")
-    path = (_ATTACHED_MINIAPP_SDP_FILE if slot == 0 else
-            _ATTACHED_MINIAPP_SDP_FILE.with_name(
-                f"{_ATTACHED_MINIAPP_SDP_FILE.stem}-{slot}{_ATTACHED_MINIAPP_SDP_FILE.suffix}"
-            ))
-    return _ATTACHED_MINIAPP_RTP_PORTS[slot], path
+    return viewer_slot(_ATTACHED_MINIAPP_RTP_PORTS, _ATTACHED_MINIAPP_SDP_FILE, slot)
+
 _ATTACHED_MEDIA_OPEN_TIMEOUT_SECONDS = 15.0
 _ATTACHED_MEDIA_STOP_TIMEOUT_SECONDS = 10.0
 _MINIAPP_UDP_LISTENER_WAIT_TIMEOUT_SECONDS = 1.5
@@ -53,16 +48,6 @@ a=rtpmap:8 PCMA/8000/1\r
 a=recvonly\r
 """
 
-_MINIAPP_RTP_SDP = f"""v=0\r
-o=- 0 0 IN IP4 127.0.0.1\r
-s=Comelit Mini App attached inbound ring media\r
-c=IN IP4 127.0.0.1\r
-t=0 0\r
-m=video {MEDIA_VIDEO_MINIAPP_RTP_PORT} RTP/AVP 99\r
-a=rtpmap:99 H264/90000\r
-a=fmtp:99 packetization-mode=1\r
-a=recvonly\r
-"""
 
 
 class AttachedRingRuntime(Protocol):
@@ -102,9 +87,7 @@ def _write_local_sdps() -> None:
     for slot in range(len(_ATTACHED_MINIAPP_RTP_PORTS)):
         port, path = _miniapp_slot(slot)
         miniapp_tmp = path.with_suffix(".tmp")
-        miniapp_tmp.write_text(_MINIAPP_RTP_SDP.replace(
-            f"m=video {MEDIA_VIDEO_MINIAPP_RTP_PORT} ", f"m=video {port} "
-        ), encoding="ascii")
+        miniapp_tmp.write_text(viewer_video_sdp(port), encoding="ascii")
         miniapp_tmp.chmod(0o600)
         miniapp_tmp.replace(path)
 
@@ -119,60 +102,6 @@ def _remove_local_sdps() -> None:
             pass
 
 
-def _udp_listener_bound(port: int) -> bool:
-    """Prove the local SDP receiver is in this HA process, not another app.
-
-    A preflight bind is not ownership: another process may claim the port
-    before PyAV. Reject any matching UDP socket that is not one of our open
-    descriptors (including shared/reused socket cases).
-    """
-    expected = f":{port:04X}"
-    owned_inodes: set[str] = set()
-    try:
-        for fd in Path("/proc/self/fd").iterdir():
-            try:
-                link = str(fd.readlink())
-            except OSError:
-                continue
-            if link.startswith("socket:[") and link.endswith("]"):
-                owned_inodes.add(link[8:-1])
-    except OSError:
-        return False
-
-    bound_inodes: set[str] = set()
-    for path in ("/proc/net/udp", "/proc/net/udp6"):
-        try:
-            lines = Path(path).read_text(encoding="ascii").splitlines()
-        except OSError:
-            return False
-        for line in lines[1:]:
-            fields = line.split()
-            if len(fields) > 1 and fields[1].upper().endswith(expected):
-                if len(fields) <= 9 or not fields[9].isdecimal():
-                    return False
-                bound_inodes.add(fields[9])
-    return bool(bound_inodes) and bound_inodes <= owned_inodes
-
-
-async def async_wait_for_udp_listener(
-    port: int,
-    *,
-    probe: Callable[[int], bool],
-    timeout_seconds: float,
-    interval_seconds: float,
-    monotonic_clock: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> bool:
-    deadline = monotonic_clock() + timeout_seconds
-    while True:
-        try:
-            if probe(port):
-                return True
-        except OSError:
-            return False
-        if monotonic_clock() >= deadline:
-            return False
-        await sleep(min(interval_seconds, max(0.0, deadline - monotonic_clock())))
 
 
 class ComelitAttachedRingMediaTransport:

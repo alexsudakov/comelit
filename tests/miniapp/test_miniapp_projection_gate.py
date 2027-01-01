@@ -293,3 +293,24 @@ def test_p136_b02_projection_requires_literal_scoped_admission(tmp_path):
         for payload in (case["bootstrap"], case["state"]):
             assert "media_recovery_admitted" not in payload["states"][DRIVEWAY]["attributes"]
             assert "media_recovery_admitted" not in payload["states"][SPOOF]["attributes"]
+
+
+def test_shared_preview_projection_requires_positive_current_owner_proof(tmp_path):
+    active = {"friendly_name": "Entrance", "media_phase": "active", "media_active": True}
+    cases = [
+        _case("joinable", dict(active, media_preview_joinable=True)),
+        _case("missing", active),
+        _case("wrong-type", dict(active, media_preview_joinable="true")),
+        _case("stopping", dict(active, media_phase="stopping", media_preview_joinable=True)),
+        _case("ring", dict(active, media_preview_joinable=True), call_state="ringing",
+              call_attributes={"media_attached": True, "event_id": "ring-1", "panel": "entrance"}),
+        _case("uncertain", dict(active, media_preview_joinable=True), call_state="error",
+              call_attributes={"media_attached": False, "event_id": "ring-1", "panel": "entrance"}),
+    ]
+    for payload in (cases[0]["bootstrap"], cases[0]["state"]):
+        assert payload["states"][ENTRANCE]["attributes"]["media_preview_joinable"] is True
+        assert "media_preview_joinable" not in payload["states"][DRIVEWAY]["attributes"]
+    rows = {r["name"]: r for r in _run_card(cases, tmp_path)}
+    assert rows["joinable"]["before"]["disabled"] is False
+    assert rows["joinable"]["before"]["channelState"] == "preview"
+    assert all(r["before"]["disabled"] for name, r in rows.items() if name != "joinable")

@@ -822,3 +822,50 @@ start.
 - HA-native installation automations, the device launcher, remote-control mechanism, ringtone and all local credentials are external to universal Comelit. The browser does not hardcode a launcher package or arbitrary navigation target. Preserve authoritative event correlation, bounded queue/timeout, physical-action one-shot semantics, and existing recording and notification delivery. A specific old HA package example is no longer shipped; installed copies and secrets are not modified by the integration.
 
 Setup, generic launcher/event contract and acceptance limits: [wall-panel host](panelpro-setup.md).
+
+## Shared Entrance viewers in preview and Ring
+
+The entrance now admits up to three distinct authenticated general viewers
+(Telegram or signed HA WebCodecs) and one paired PanelPRO in **either** native
+mode. These are viewer slots, not doorphone connections. Ordinary labeled
+surveillance retains its original admission policy.
+
+- A fresh explicit idle preview starts the existing persistent-listener preview
+  reservation once. Subsequent viewers join the exact active owner via the
+  media manager's refcount; no additional native OPEN is sent. The camera's
+  scoped `media_preview_joinable` attribute proves the current native owner
+  and usable preview transport; an active/unknown/stopping state alone is not
+  admission. Each client owns only its WebSocket, decoder, audio subscription,
+  and local sink.
+- The same registry, source reader, receiver-proved slot activation, H.264
+  recovery shim and bounded output retirement are used for both modes.
+  Preview uses dedicated receive-only loopback video slots 18699–18999;
+  Ring retains 18099/18399/18499/18599. Their distinct local HA primary SDP
+  and audio receive paths are preserved. A viewer does not bind HA's
+  primary receive socket or change recorder ownership.
+- Different user/panel identities receive independent slots; same-principal
+  duplicates and a fifth viewer are refused. A closing slot is quarantined
+  until its sink and reader are actually retired. One viewer leaving never
+  ends another viewer's preview or Ring. Preview ends when its last
+  authoritative ref (including any HA consumer or bounded park) ends.
+- The native call/preview boundary remains authoritative. A Ring revokes the
+  preview, its viewers retire, and the authenticated viewers join the
+  attributed Ring source by event ID. The registry refuses concurrent
+  preview and Ring generations for the entrance. No fake event ID,
+  auto-answer, auto-microphone, door command, or new upstream transport is
+  introduced. In idle preview, the native microphone claim still belongs
+  to one explicit WebSocket at a time; Ring still requires one explicit
+  Answer principal, and only that principal can control the conversation.
+- The hardware, launcher, HomeAI Telegram notification and recording
+  configurations are unchanged. Physical multi-view preview and Ring
+  acceptance remain separate from loopback qualification.
+
+Frontend static URLs include a deterministic content revision of the packaged
+frontend tree in addition to the manifest version. This prevents a WebView
+from reusing the previous JS/CSS after candidate installations with the same
+manifest version. The HTML and state responses retain no-store semantics. A compatibility
+alias at the canonical manifest-version path serves the same static directory
+for the paired PanelPRO host. Existing native clients intercept host.js and
+webcodecs.js at their exact query-free URLs, while the remotely served card,
+stylesheet and HLS asset receive the content revision query. This retains
+native audio interception and avoids a second frontend or transport.

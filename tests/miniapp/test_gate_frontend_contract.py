@@ -69,7 +69,7 @@ def test_compact_rejoin_timer_is_bounded_and_only_opens_an_admitted_current_ring
         "this._wallLayout", "this.isConnected", "!document.hidden",
         "comelitStateFresh === true", "comelitHostActive?.() !== false",
         'this._activeTab === "intercom"', 'this._selectedIntercomPanel === "entrance"',
-        'call.state === "ringing"', 'call.panel === "entrance"',
+        '["ringing", "answering", "in_call"].includes(call.state)', 'call.panel === "entrance"',
         "call.eventId === eventId", "!this._entranceIntent", "!this._intercomViewerElement",
     ):
         assert condition in guard

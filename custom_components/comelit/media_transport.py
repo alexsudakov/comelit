@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from homeassistant.core import HomeAssistant
 from .h264_recovery import H264RecoveryRtpShim
+from .viewer_rtp import _udp_listener_bound, async_wait_for_udp_listener, viewer_slot, viewer_video_sdp
 from .latency_timeline import (
     CameraRequestLatencyTimeline,
     T04_TRANSPORT_START_BEGIN,
@@ -47,6 +48,11 @@ MEDIA_AUDIO_RTP_PORT = 17808
 _PREVIEW_VIDEO_RTP_PORT = 18199
 _PREVIEW_VIDEO_HA_RTP_PORT = 18299
 _PREVIEW_AUDIO_RTP_PORT = 18108
+# Distinct from the call-owned slots, including their RTCP neighbors.
+_PREVIEW_MINIAPP_RTP_PORTS = (18699, 18799, 18899, 18999)
+
+def _miniapp_slot(slot: int) -> tuple[int, Path]:
+    return viewer_slot(_PREVIEW_MINIAPP_RTP_PORTS, _MEDIA_RUN_DIR / 'miniapp-rtp.sdp', slot)
 
 _NATIVE_MARKER_LATENCY_BOUNDARIES = {
     "ICE_GATHER=PASS": T05_ICE_GATHER_DONE,
@@ -104,13 +110,17 @@ def _write_preview_sdp() -> None:
     ).replace(f"m=audio {MEDIA_AUDIO_RTP_PORT} ", f"m=audio {_PREVIEW_AUDIO_RTP_PORT} ")
     _MEDIA_RUN_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     _atomic_write(_MEDIA_LOCAL_SDP_FILE, sdp.encode("ascii"))
+    for slot in range(len(_PREVIEW_MINIAPP_RTP_PORTS)):
+        port, path = _miniapp_slot(slot)
+        _atomic_write(path, viewer_video_sdp(port).encode("ascii"))
 
 
 def _remove_local_sdp() -> None:
-    try:
-        _MEDIA_LOCAL_SDP_FILE.unlink()
-    except FileNotFoundError:
-        pass
+    for path in (_MEDIA_LOCAL_SDP_FILE, *(_miniapp_slot(slot)[1] for slot in range(4))):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 
@@ -171,6 +181,63 @@ class ComelitEntranceMediaTransport:
             and _MEDIA_LOCAL_SDP_FILE.is_file()
         )
 
+
+    @property
+    def preview_joinable(self) -> bool:
+        """Positive proof for joining the active, exact preview (never OPEN)."""
+        owner = self._preview_owner
+        return bool(
+            owner is not None and self.local_sdp_ready
+            and not self._stop_calls_in_flight
+            and self._runtime.preview_viewer_current(owner)
+        )
+
+    def miniapp_slot_sdp_path(self, slot: int) -> Path:
+        return _miniapp_slot(slot)[1]
+
+    def miniapp_slot_sdp_ready(self, slot: int) -> bool:
+        port, path = _miniapp_slot(slot)
+        shim = self._video_recovery_shim
+        return bool(self.preview_joinable and shim is not None
+                    and port in shim.available_output_ports and path.is_file())
+
+    def miniapp_decoder_seed(self, *, owner: NativeMediaReservation) -> bytes | None:
+        shim = self._video_recovery_shim
+        if not self.preview_joinable or self._preview_owner is not owner or shim is None:
+            return None
+        return shim.decoder_seed()
+
+    async def async_activate_miniapp_output(
+        self, *, owner: NativeMediaReservation, still_current: Callable[[], bool], slot: int = 0,
+    ) -> None:
+        port, _ = _miniapp_slot(slot)
+        shim = self._video_recovery_shim
+        def current() -> bool:
+            return (self._preview_owner is owner and self._video_recovery_shim is shim
+                    and self.miniapp_slot_sdp_ready(slot) and still_current())
+        if shim is None or not current():
+            raise ComelitMediaTransportError("preview_media_not_active")
+        if not await async_wait_for_udp_listener(
+            port, probe=_udp_listener_bound, timeout_seconds=1.5, interval_seconds=0.02,
+        ):
+            raise ComelitMediaTransportError("miniapp_preview_consumer_not_ready")
+        if not current():
+            raise ComelitMediaTransportError("preview_media_not_active")
+        await shim.async_activate_output_port(port, still_current=current)
+
+    async def async_deactivate_miniapp_output(
+        self, *, owner: NativeMediaReservation, slot: int = 0,
+    ) -> None:
+        port, _ = _miniapp_slot(slot)
+        shim = self._video_recovery_shim
+        if (owner is not self._preview_owner or shim is None
+            or port not in shim.available_output_ports):
+            return
+        try:
+            await shim.async_deactivate_output_port(port)
+        except RuntimeError as exc:
+            if str(exc) != "h264_recovery_rtp_shim_not_running":
+                raise
 
     @property
     def video_forwarding(self) -> bool:
@@ -556,6 +623,10 @@ class ComelitEntranceMediaTransport:
         shim = H264RecoveryRtpShim(
             input_port=_PREVIEW_VIDEO_RTP_PORT,
             output_port=_PREVIEW_VIDEO_HA_RTP_PORT,
+            output_ports=(_PREVIEW_VIDEO_HA_RTP_PORT, *_PREVIEW_MINIAPP_RTP_PORTS),
+            inactive_output_ports=_PREVIEW_MINIAPP_RTP_PORTS,
+            optional_output_ports=_PREVIEW_MINIAPP_RTP_PORTS,
+            retain_decoder_seed=True,
             on_decodable_frame=on_decodable_frame,
         )
         self._video_recovery_shim = shim

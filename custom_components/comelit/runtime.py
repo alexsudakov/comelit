@@ -2331,9 +2331,8 @@ class ComelitRingRuntime:
     def call_recovery_required(self) -> bool:
         return self._call_state_tracker().state == "error"
 
-    @property
-    def call_recovery_admission_confirmed(self) -> bool:
-        """Local admission after an unresolved call's exact transport died."""
+    def _call_recovery_transport_confirmed(self) -> bool:
+        """Prove recovery of the old call transport, independently of preview."""
         if not self.call_recovery_required:
             return False
         old = getattr(self, "_call_transport_process", None)
@@ -2355,10 +2354,29 @@ class ComelitRingRuntime:
             )
         ):
             return False
+        return True
+
+    @property
+    def call_recovery_admission_confirmed(self) -> bool:
+        """Local admission after an unresolved call's exact transport died."""
+        if not self._call_recovery_transport_confirmed():
+            return False
         preview = self._preview_owner
         return (
             preview is None or preview.released
             or self.preview_local_recovery_confirmed(preview)
+        )
+
+    def preview_viewer_current(self, owner: NativeMediaReservation) -> bool:
+        """Join only a positively admitted live preview on this exact child."""
+        return bool(
+            owner is self._preview_owner and owner.ready
+            and not owner.stopping and not owner.released
+            and not owner.finished.is_set() and not owner.inactive.is_set()
+            and not owner.call_handoff
+            and self._preview_control_ready(owner.process)
+            and not self.call_active and not self.attached_media_busy
+            and (not self.call_recovery_required or self._call_recovery_transport_confirmed())
         )
 
     @property
